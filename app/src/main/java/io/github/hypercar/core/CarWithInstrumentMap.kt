@@ -85,8 +85,25 @@ internal object CarWithInstrumentMap {
         state.isCurrent(binding.ticket) && SpikeShell.mapServiceBinder === binding.ticket.service &&
         binding.ticket.access === HyperCarRepo.instrumentMapAccess
 
-    fun verifyWrite(binding: Binding): Boolean = isCurrent(binding) &&
-        HyperCarRepo.verifyInstrumentMapAccess() === binding.ticket.access && isCurrent(binding)
+    fun verifyWrite(binding: Binding): Boolean {
+        val ticket = binding.ticket
+        if (!isCurrent(binding) || HyperCarRepo.verifyInstrumentMapAccess() !== ticket.access || !isCurrent(binding)) return false
+        // Native timeouts cannot cancel a Binder call. A late verifier may veto
+        // its frame, but must never retire a binding that discovery has renewed.
+        if (!state.verifyWindow(ticket) { SpikeShell.matchesCarWithBaiduMap(ticket.service, it) }) return false
+        if (ticket.source.xiaomiBaidu && HyperCarRepo.verifyInstrumentMapAccess() !== ticket.access) return false
+        return isCurrent(binding)
+    }
+
+    private fun retireIfCurrent(binding: Binding, captureRevision: Long) = synchronized(lifecycle) {
+        if (published === binding && state.clearAfterCapture(binding.ticket, captureRevision, revisions.get())) {
+            if (binding.ticket.source.xiaomiBaidu) probes.retire()
+            revisions.incrementAndGet()
+            published = null
+            foreground.observe(null, null)
+            nextProbe = 0L
+        }
+    }
 
     // Called under the native main-screen locks. Only check local generations here.
     fun acquireWrite(binding: Binding): Long {
@@ -101,15 +118,9 @@ internal object CarWithInstrumentMap {
     fun snapshot(binding: Binding, plan: InstrumentMapCapture): Bitmap? {
         val ticket = binding.ticket
         if (!isCurrent(binding) || HyperCarRepo.verifyInstrumentMapAccess() !== ticket.access) return null
+        val captureRevision = revisions.get()
         val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source, plan) {
-            synchronized(lifecycle) {
-                if (published === binding && state.clearIfCurrent(ticket)) {
-                    revisions.incrementAndGet()
-                    published = null
-                    foreground.observe(null, null)
-                    nextProbe = 0L
-                }
-            }
+            retireIfCurrent(binding, captureRevision)
         } ?: return null
         if (isCurrent(binding) && HyperCarRepo.verifyInstrumentMapAccess() === ticket.access && isCurrent(binding)) return frame
         frame.recycle()
@@ -197,7 +208,7 @@ internal object CarWithInstrumentMap {
                         val ticket = state.update(source, binder, access)
                         if (published?.ticket !== ticket) {
                             published = Binding(ticket)
-                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null} focused=${observation.focused} waitMs=$waitMs")
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null} focused=${observation.focused} waitMs=$waitMs map=${source.mapProvider.name}")
                         }
                     }
                 }

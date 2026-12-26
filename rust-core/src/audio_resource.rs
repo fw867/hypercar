@@ -7,6 +7,7 @@ use crate::{bplist, modes::Modes, rtsp::RtspChannel};
 pub enum PlaybackIntent {
     MediaInit,
     Play(u64),
+    CarLifeResume { receiver: u64, transport: u64 },
 }
 
 impl PlaybackIntent {
@@ -16,8 +17,28 @@ impl PlaybackIntent {
     pub fn is_current(self, generation: &AtomicU64) -> bool {
         match self {
             Self::MediaInit => true,
-            Self::Play(at_enqueue) => at_enqueue == generation.load(Ordering::Acquire),
+            Self::Play(at_enqueue) | Self::CarLifeResume { receiver: at_enqueue, .. } =>
+                at_enqueue == generation.load(Ordering::Acquire),
         }
+    }
+}
+
+/// One per engine. A new play never revives a request made before a pause.
+/// A seek or a metadata change is not a pause.
+#[derive(Default)]
+pub(crate) struct PlaybackFence {
+    paused_at: Mutex<Option<std::time::Instant>>,
+    pub(crate) transport: AtomicU64,
+}
+
+impl PlaybackFence {
+    pub(crate) fn pause(&self, at: std::time::Instant) {
+        let mut last = self.paused_at.lock();
+        *last = (*last).max(Some(at));
+    }
+
+    pub(crate) fn current(&self, at: std::time::Instant) -> bool {
+        self.paused_at.lock().is_none_or(|pause| at > pause)
     }
 }
 
@@ -30,13 +51,15 @@ pub struct AudioResource {
 }
 
 impl AudioResource {
+    #[cfg(test)]
     pub async fn request(&self, intent: PlaybackIntent) -> bool {
+        self.control.bind_modes(self.modes.clone());
         self.request_checked(intent, |_| true, None).await
     }
 
     pub(crate) async fn request_checked(&self, intent: PlaybackIntent,
         current_playback: impl Fn(&Modes) -> bool + Sync, mut box_written: Option<&mut bool>) -> bool {
-        let user_initiated = matches!(intent, PlaybackIntent::Play(_));
+        let user_initiated = intent != PlaybackIntent::MediaInit;
         let _serial=self.serial.lock().await;
         let audio_epoch = self.modes.lock().audio_change_epoch();
         for attempt in 0..2 {
@@ -56,17 +79,14 @@ impl AudioResource {
             };
             let body = claim.declaration();
             let timeout = std::time::Duration::from_secs(3);
-            let result = if let Some(sent) = box_written.as_deref_mut() {
-                let (tx, mut rx) = tokio::sync::oneshot::channel();
-                let eligible = |m: &Modes| m.audio_change_epoch() == audio_epoch &&
-                    intent.is_current(&self.receiver_audio_generation) && current_playback(m);
-                let result = self.control.request_modes_checked(&body, &eligible, timeout, Some(tx)).await;
-                *sent = rx.try_recv().is_ok();
-                result.map_err(|e| e.to_string())
-            } else {
-                self.control.request("POST", "/command", &body,
-                    "application/x-apple-binary-plist", &[], timeout).await
-            };
+            let eligible = |m: &Modes| m.audio_change_epoch() == audio_epoch &&
+                intent.is_current(&self.receiver_audio_generation) && current_playback(m);
+            let (written, mut ack) = if box_written.is_some() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                (Some(tx), Some(rx))
+            } else { (None, None) };
+            let result = self.control.request_modes_checked(&body, &eligible, timeout, written).await;
+            if let (Some(sent), Some(rx)) = (box_written.as_deref_mut(), ack.as_mut()) { *sent = rx.try_recv().is_ok(); }
             let accepted = match result {
                 Ok(reply) => {
                     let accepted = response_accepted(reply.status(), &reply.body);
@@ -78,7 +98,9 @@ impl AudioResource {
             if !accepted { return false; }
             let mut current = self.modes.lock();
             let previous = *self.control.buffered_ownership.subscribe().borrow();
-            let committed = current_playback(&current) && current.commit_audio_claim(epoch, &claim);
+            // A stale 200 is not a screen-only change and must not trigger another claim.
+            if !eligible(&current) { return false; }
+            let committed = current.commit_audio_claim(epoch, &claim);
             // A successful local reclaim (including a fresh MEDIA_INIT) cancels a pending car Take.
             if committed { crate::emit_receiver_audio_take(false); }
             // Event dispatch may have received another take while the RTSP request was in flight.
@@ -156,6 +178,92 @@ mod tests {
         }).await.unwrap();
         assert!(sent);
         assert!(!granted);
+    }
+
+    #[tokio::test]
+    async fn carlife_pause_before_commit_withdraws_a_queued_or_already_written_resume() {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (r, w) = socket.into_split();
+        let (control, _) = RtspChannel::spawn(r, w, None);
+        let modes = Arc::new(Mutex::new(Modes::initial()));
+        assert!(modes.lock().change(&receiver_take()));
+        control.bind_modes(modes.clone());
+        control.buffered_ownership.publish(false);
+        let resource = AudioResource { control, modes, owned: Arc::default(),
+            serial: Arc::default(), receiver_audio_generation: Arc::default() };
+        let epoch = AtomicU64::new(0);
+        let intent = |transport| PlaybackIntent::CarLifeResume { receiver: 0, transport };
+        assert!(!resource.request_checked(intent(0), |_| false, None).await);
+        for id in [0, 1] {
+            let receiver = async {
+                let mut data = vec![];
+                let mut chunk = [0; 4096];
+                loop {
+                    let n = peer.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    data.extend_from_slice(&chunk[..n]);
+                    if let Some(request) = crate::rtsp::parse_rtsp_messages(&mut data).unwrap().first() {
+                        if id == 0 { epoch.store(1, Ordering::Release); }
+                        let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n", request.cseq().unwrap());
+                        peer.write_all(reply.as_bytes()).await.unwrap();
+                        break;
+                    }
+                }
+            };
+            let (granted, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(resource.request_checked(intent(id), |_| epoch.load(Ordering::Acquire) == id, None), receiver)
+            }).await.unwrap();
+            assert_eq!(granted, id == 1);
+            assert_eq!(resource.modes.lock().audio_owned(), granted);
+            assert_eq!(resource.owned.load(Ordering::Acquire), granted);
+        }
+    }
+
+    #[tokio::test]
+    async fn pause_after_write_rejects_old_card_and_init_replies_but_not_new_play() {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
+        for intent in [PlaybackIntent::Play(0), PlaybackIntent::MediaInit] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let (r, w) = socket.into_split();
+            let (control, _) = RtspChannel::spawn(r, w, None);
+            let modes = Arc::new(Mutex::new(Modes::box_initial()));
+            control.bind_modes(modes.clone());
+            control.buffered_ownership.publish(false);
+            let resource = AudioResource { control, modes, owned: Arc::default(),
+                serial: Arc::default(), receiver_audio_generation: Arc::default() };
+            let fence = PlaybackFence::default();
+            let start = std::time::Instant::now();
+            for fresh in [false, true] {
+                let at = if fresh { start + std::time::Duration::from_millis(1) } else { start };
+                let receiver = async {
+                    let mut data = vec![];
+                    let mut chunk = [0; 4096];
+                    loop {
+                        let n = peer.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        data.extend_from_slice(&chunk[..n]);
+                        if let Some(request) = crate::rtsp::parse_rtsp_messages(&mut data).unwrap().first() {
+                            if !fresh { fence.pause(start); }
+                            let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n", request.cseq().unwrap());
+                            peer.write_all(reply.as_bytes()).await.unwrap();
+                            break;
+                        }
+                    }
+                };
+                let (granted, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    tokio::join!(resource.request_checked(intent, |_| fence.current(at), None), receiver)
+                }).await.unwrap();
+                assert_eq!(granted, fresh);
+                assert_eq!(resource.modes.lock().audio_owned(), fresh);
+                assert_eq!(resource.owned.load(Ordering::Acquire), fresh);
+                assert_eq!(resource.control.buffered_ownership.subscribe().borrow().owned, fresh);
+            }
+        }
     }
 
     #[tokio::test]

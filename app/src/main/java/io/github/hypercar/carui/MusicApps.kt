@@ -37,11 +37,26 @@ object MusicApps {
     )
 
     // Serialize the check and launch with a simultaneous automatic music-card projection.
-    private val launches = CANDIDATES.associateWith { Mutex() }
+    private class Launch {
+        val mutex = Mutex()
+        var unconfirmedAtNs: Long? = null
+    }
+    private val launches = CANDIDATES.associateWith { Launch() }
 
     internal suspend fun <T> withLaunchLock(pkg: String, action: suspend () -> T): T {
-        val lock = launches[pkg] ?: return action()
-        return lock.withLock { action() }
+        val launch = launches[pkg] ?: return action()
+        return launch.mutex.withLock { action() }
+    }
+
+    // Called under the package lock. An admitted start may become visible only after
+    // its caller has timed out or disconnected. Moving an existing task is still safe.
+    internal fun noteUnconfirmedLaunch(pkg: String, nowNs: Long = System.nanoTime()) {
+        launches[pkg]?.unconfirmedAtNs = nowNs
+    }
+
+    internal fun canColdStart(pkg: String, nowNs: Long = System.nanoTime()): Boolean {
+        val started = launches[pkg]?.unconfirmedAtNs ?: return true
+        return nowNs - started !in 0L until 3_000_000_000L
     }
 
     internal fun isKnownPlayer(packageName: String) = packageName in CANDIDATES

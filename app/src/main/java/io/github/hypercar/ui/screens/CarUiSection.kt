@@ -68,6 +68,7 @@ internal fun CarUiSection() {
         value = withContext(Dispatchers.IO) { MusicApps.installed(context) }
     }
     val maps = loadedMaps.orEmpty()
+    val selectedMap = MapApps.resolve(CarUiSettings.savedMap, maps)
     val musicApps = loadedMusicApps.orEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SectionLabel(text = stringResource(R.string.phone_default_apps))
@@ -80,14 +81,17 @@ internal fun CarUiSection() {
                 Text(stringResource(R.string.car_map_install), style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             } else {
                 AdaptiveChoiceGroup(
-                    hint = if (MapApps.resolve(CarUiSettings.savedMap, maps) == MapProvider.AMAP_AUTO)
-                        stringResource(R.string.car_amap_auto_hint) else null,
+                    hint = when (selectedMap) {
+                        MapProvider.AMAP_AUTO -> stringResource(R.string.car_amap_auto_hint)
+                        MapProvider.BAIDU -> stringResource(R.string.car_baidu_maps_hint)
+                        else -> null
+                    },
                     options = maps.map { it to stringResource(it.labelRes) },
-                    selected = MapApps.resolve(CarUiSettings.savedMap, maps) ?: CarUiSettings.savedMap,
+                    selected = selectedMap ?: CarUiSettings.savedMap,
                     onSelect = { CarUiSettings.updateDefaultMap(it, fromPhone = true) },
                 )
             }
-            if (MapApps.resolve(CarUiSettings.savedMap, maps) == MapProvider.AMAP_AUTO) {
+            if (selectedMap == MapProvider.AMAP_AUTO) {
                 SwitchRow(
                     title = stringResource(R.string.phone_amap_auto_gps),
                     subtitle = stringResource(R.string.phone_amap_auto_gps_hint),

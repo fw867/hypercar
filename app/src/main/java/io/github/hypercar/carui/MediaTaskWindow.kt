@@ -3,6 +3,7 @@ package io.github.hypercar.carui
 import io.github.hypercar.shizuku.ExecResult
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.shizuku.shellQuote
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -95,7 +96,7 @@ internal class MediaCardWindowState {
 internal object MediaTaskWindow {
     private val rootRow = Regex("""RootTask id=(\d+).*\bdisplayId=(\d+)\b""")
     private val taskRow = Regex("""taskId=(\d+):\s+(\S+)\s+bounds=(\S+).*\bvisible=(true|false)\b""")
-    private val topActivity = Regex("""\btopActivity=ComponentInfo\{([^/\s}]+)/""")
+    private val topActivity = Regex("""\btopActivity=ComponentInfo\{([^/\s}]+)/(?:([^/\s}]+)\})?""")
     private val windowMode = Regex("""\bmWindowingMode=(\w+)""")
     private val boundsPattern = Regex("""\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]""")
     private val windowRow = Regex("""(?m)^[ \t]*Window #\d+ Window\{([\da-fA-F]+) u\d+ ([^/\s]+)/[^\r\n]*""")
@@ -107,7 +108,7 @@ internal object MediaTaskWindow {
     data class Task(
         val id: Int, val bounds: String, val packageName: String, val displayId: Int,
         val rootId: Int, val visible: Boolean, val mode: String? = null,
-        val topPackageName: String? = null,
+        val topPackageName: String? = null, val topClassName: String? = null,
     ) {
         fun involves(packageName: String) = this.packageName == packageName || topPackageName == packageName
         fun belongsTo(packageName: String) = this.packageName == packageName && topPackageName == packageName
@@ -134,8 +135,9 @@ internal object MediaTaskWindow {
                 val match = taskRow.find(row) ?: return null
                 val id = match.groupValues[1].toIntOrNull() ?: return null
                 val packageName = match.groupValues[2].substringBefore('/', missingDelimiterValue = "")
+                val top = topActivity.find(row)
                 result.add(Task(id, match.groupValues[3], packageName, display, root, match.groupValues[4] == "true", mode,
-                    topActivity.find(row)?.groupValues?.get(1)))
+                    top?.groups?.get(1)?.value, top?.groups?.get(2)?.value))
             }
         }
         return result.takeIf { root >= 0 }
@@ -143,6 +145,10 @@ internal object MediaTaskWindow {
 
     fun visibleTask(stacks: String, displayId: Int, packageName: String): Task? =
         tasks(stacks).firstOrNull { it.displayId == displayId && it.packageName == packageName && it.visible }
+
+    private fun Task.sameWindow(other: Task) = id == other.id && rootId == other.rootId &&
+        displayId == other.displayId && packageName == other.packageName &&
+        (other.topPackageName == null || other.topPackageName == packageName)
 
     suspend fun awaitLandscapeFullscreen(
         displayId: Int, packageName: String, width: Int, height: Int, stillOpen: () -> Boolean,
@@ -185,35 +191,47 @@ internal object MediaTaskWindow {
         exec: suspend (String) -> ExecResult,
     ): ProjectionRegion? {
         val bounds = "[0,0][$width,$height]"
+        var retriesLeft = 2
+        var original: Task? = null
+        suspend fun resize(taskId: Int): Boolean {
+            val result = exec("am task resize $taskId 0 0 $width $height")
+            // A lost reply can precede the new layout. Only poll the window and input from here.
+            if (result.unconfirmed) retriesLeft = 0
+            return result.ok || result.unconfirmed
+        }
         while (stillOpen()) {
             val stacks = exec("am stack list").takeIf { it.ok } ?: return null
             if (!stillOpen()) return null
             val task = visibleTask(stacks.out, displayId, packageName)
             if (task != null) {
-                if (task.bounds != bounds && !exec("am task resize ${task.id} 0 0 $width $height").ok) return null
+                if (task.topPackageName != null && task.topPackageName != packageName) return null
+                original = task
+                if (task.bounds != bounds && !resize(task.id)) return null
                 break
             }
             delay(220)
         }
+        val initial = original ?: return null
         var lastRegion: Pair<String, ProjectionRegion>? = null
         var lastUnfilledToken: String? = null
-        var resizeRetries = 0
         while (stillOpen()) {
             val windows = exec("dumpsys window ${shellQuote(packageName)}").takeIf { it.ok }?.out
             if (!stillOpen()) return null
             val appWindow = windows?.let { visibleAppWindow(it, displayId, packageName) }
+            if (appWindow?.taskId != null && appWindow.taskId != initial.id) return null
             val token = appWindow?.takeIf { it.frame == bounds }?.token
             val unfilled = appWindow?.takeIf { token == null }
             val previousUnfilledToken = lastUnfilledToken
             lastUnfilledToken = unfilled?.token
-            if (unfilled != null && unfilled.token == previousUnfilledToken && resizeRetries < 2) {
+            if (unfilled != null && unfilled.token == previousUnfilledToken && retriesLeft > 0) {
                 // OEM window management can reapply portrait bounds after a warm launch or the first resize.
                 val liveTask = exec("am stack list").takeIf { it.ok }?.let { visibleTask(it.out, displayId, packageName) }
                 if (!stillOpen()) return null
-                if (liveTask != null && (unfilled.taskId == null || unfilled.taskId == liveTask.id)) {
-                    resizeRetries++
+                if (liveTask != null) {
+                    if (!initial.sameWindow(liveTask)) return null
+                    retriesLeft--
                     lastUnfilledToken = null
-                    exec("am task resize ${liveTask.id} 0 0 $width $height")
+                    resize(liveTask.id)
                 }
             }
             val region = token?.let {
@@ -429,15 +447,37 @@ internal object MediaTaskWindow {
         return current.filter { it.displayId == displayId }.all { it.id !in original && it.belongsTo(packageName) }
     }
 
+    /** Owned by one retired display, across attempts to restore and then release it. */
+    class ReleaseGuard(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 }) {
+        private var uncertain: List<Task>? = null
+        private var retryAt = 0L
+
+        fun noteUnknown(tasks: List<Task>, displayId: Int) {
+            uncertain = tasks.filter { it.displayId == displayId }
+            retryAt = nowMs() + 3_000L
+        }
+
+        fun mayWrite(tasks: List<Task>, displayId: Int): Boolean {
+            val previous = uncertain ?: return true
+            // A reused task or root id is not evidence that this lease owns the new task.
+            return nowMs() >= retryAt && tasks.filter { it.displayId == displayId }.all { task ->
+                previous.any { old -> old.id == task.id && old.rootId == task.rootId &&
+                    old.packageName == task.packageName && old.topPackageName == task.topPackageName &&
+                    old.topClassName == task.topClassName }
+            }
+        }
+    }
+
     suspend fun closeMusicCard(
         displayId: Int, packageName: String, previous: List<Task>?,
         closeOnRemoval: () -> String, releaseDisplay: () -> String, report: (String) -> Unit,
+        guard: ReleaseGuard = ReleaseGuard(),
         exec: suspend (String) -> ExecResult,
     ): Boolean {
         if (previous == null) return false
         val current = readTasks(exec) ?: return false
         if (current.none { it.displayId == displayId }) return releaseDisplay().startsWith("OK")
-        if (canCloseDisplayTasks(displayId, packageName, previous, current)) {
+        if (guard.mayWrite(current, displayId) && canCloseDisplayTasks(displayId, packageName, previous, current)) {
             val result = closeOnRemoval()
             report(result)
             if (!result.startsWith("UNSUPPORTED ")) return result.startsWith("OK")
@@ -446,7 +486,7 @@ internal object MediaTaskWindow {
         // Finish only exclusive roots created on this display and leave shared roots to Android.
         if (!releaseTasks(displayId, packageName, previous, closeProjectedTasks = false,
                 expectedDestinations = mutableMapOf(), reportWindow = report,
-                keepNewTasksOnDisplay = false, exec = exec, verifyRemovals = true)) return false
+                keepNewTasksOnDisplay = false, guard = guard, exec = exec, verifyRemovals = true)) return false
         val remaining = readTasks(exec) ?: return false
         if (remaining.any { it.displayId == displayId }) report("shared or unverified tasks left for Android to migrate")
         return releaseDisplay().startsWith("OK")
@@ -469,16 +509,18 @@ internal object MediaTaskWindow {
         expectedDestinations: MutableMap<Int, Int?> = mutableMapOf(),
         reportWindow: (String) -> Unit = {}, moveTasksBeforeReset: Boolean = false,
         keepNewTasksOnDisplay: Boolean = false,
+        guard: ReleaseGuard = ReleaseGuard(),
         exec: suspend (String) -> ExecResult,
     ): Boolean {
         // Unsupported wm commands are best effort. A lost broker prevents even attempting the handoff.
         var lostTransport: ExecResult? = null
         val shell: suspend (String) -> ExecResult = { command ->
-            lostTransport ?: exec(command).also { if (it.code < 0) lostTransport = it }
+            // A missing write reply can still be followed by a successful readback.
+            lostTransport ?: exec(command).also { if (it.code < 0 && !it.unconfirmed) lostTransport = it }
         }
         suspend fun restoreTasks() =
             releaseTasks(displayId, packageName, previous, closeProjectedTasks, expectedDestinations, reportWindow,
-                keepNewTasksOnDisplay, shell)
+                keepNewTasksOnDisplay, guard, shell)
 
         if (moveTasksBeforeReset && !restoreTasks()) return false
         if (restoreFullscreen) fullscreen(displayId, shell)
@@ -489,7 +531,7 @@ internal object MediaTaskWindow {
     private suspend fun releaseTasks(
         displayId: Int, packageName: String, previous: List<Task>?, closeProjectedTasks: Boolean,
         expectedDestinations: MutableMap<Int, Int?>, reportWindow: (String) -> Unit,
-        keepNewTasksOnDisplay: Boolean, exec: suspend (String) -> ExecResult, verifyRemovals: Boolean = false,
+        keepNewTasksOnDisplay: Boolean, guard: ReleaseGuard, exec: suspend (String) -> ExecResult, verifyRemovals: Boolean = false,
     ): Boolean {
         if (previous == null && !closeProjectedTasks) return false
         val current = readTasks(exec) ?: return false
@@ -503,12 +545,19 @@ internal object MediaTaskWindow {
             closeProjectedTasks, keepNewTasksOnDisplay, requireVerifiedTopForRemoval = verifyRemovals)
         val commands = commandsFor(current)
         for (command in commands) {
+            if (!guard.mayWrite(current, displayId)) break
             if (verifyRemovals && command.startsWith("am stack remove ") ||
                 MusicApps.isKnownPlayer(packageName) && command.startsWith("am display move-stack ")) {
                 val observed = readTasks(exec) ?: return false
+                if (!guard.mayWrite(observed, displayId)) break
                 if (command !in commandsFor(observed)) continue
             }
-            if (!exec(command).ok) return false
+            val result = exec(command)
+            if (result.unconfirmed) {
+                guard.noteUnknown(current, displayId)
+                break
+            }
+            if (!result.ok) return false
         }
         var lastExternal: Map<Int, Int>? = null
         repeat(4) { attempt ->
@@ -544,20 +593,27 @@ internal object MediaTaskWindow {
         return false
     }
 
-    suspend fun expand(displayId: Int, packageName: String, width: Int, height: Int): Boolean {
-        if (displayId <= 0 || width <= height) {
-            return false
-        }
-        if (findTask(displayId, packageName) == null) {
+    suspend fun expand(
+        displayId: Int, packageName: String, width: Int, height: Int,
+        current: () -> Boolean, exec: suspend (String) -> ExecResult,
+    ): Boolean {
+        if (displayId <= 0 || width <= height || !current()) return false
+        suspend fun findTask() = exec("am stack list").takeIf { it.ok && current() }
+            ?.let { visibleTask(it.out, displayId, packageName) }
+        val original = findTask() ?: run {
             delay(150)
-            if (findTask(displayId, packageName) == null) return false
+            if (!current()) return false
+            findTask() ?: return false
         }
-        if (!ShizukuTools.exec("wm set-display-windowing-mode -d $displayId 5", 2_000).ok) return false
-        val task = findTask(displayId, packageName) ?: return false
-        if (!ShizukuTools.exec("am task resize ${task.id} 0 0 $width $height", 2_000).ok) return false
-        val mode = ShizukuTools.exec("wm get-display-windowing-mode -d $displayId", 2_000)
-        return mode.ok && mode.out.contains("windowing mode=freeform") &&
-            findTask(displayId, packageName)?.bounds == "[0,0][$width,$height]"
+        if (original.topPackageName != null && original.topPackageName != packageName) return false
+        if (!current() || !exec("wm set-display-windowing-mode -d $displayId 5").ok || !current()) return false
+        val task = findTask() ?: return false
+        if (!original.sameWindow(task) || !current()) return false
+        val resize = exec("am task resize ${task.id} 0 0 $width $height")
+        if ((!resize.ok && !resize.unconfirmed) || !current()) return false
+        val mode = exec("wm get-display-windowing-mode -d $displayId")
+        return mode.ok && mode.out.contains("windowing mode=freeform") && current() &&
+            findTask()?.takeIf { original.sameWindow(it) }?.bounds == "[0,0][$width,$height]"
     }
 
     suspend fun prepareExpandedShortVideo(
@@ -613,16 +669,25 @@ internal object MediaTaskWindow {
         displayId: Int, mode: Int, name: String, exec: suspend (String) -> ExecResult,
     ): Boolean {
         if (displayId <= 0) return false
+        suspend fun attempt(command: String) = try {
+            exec(command)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        var write = true
         repeat(2) {
-            runCatching { exec("wm set-display-windowing-mode -d $displayId $mode") }
-            val result = runCatching { exec("wm get-display-windowing-mode -d $displayId") }.getOrNull()
+            val change = if (write) attempt("wm set-display-windowing-mode -d $displayId $mode") else null
+            val result = attempt("wm get-display-windowing-mode -d $displayId")
             if (result?.ok == true && result.out.contains("windowing mode=$name")) return true
+            // Retry a rejected write or a confirmed mismatch. A missing readback
+            // alone is not evidence that the accepted change needs to run twice.
+            write = change != null && !change.unconfirmed &&
+                (!change.ok || result?.ok == true && result.out.contains("windowing mode="))
         }
         return false
     }
-
-    private suspend fun findTask(displayId: Int, packageName: String): Task? =
-        readStackList()?.let { visibleTask(it, displayId, packageName) }
 
     private suspend fun readStackList(): String? =
         ShizukuTools.exec("am stack list", 2_000).let { if (it.ok) it.out else null }

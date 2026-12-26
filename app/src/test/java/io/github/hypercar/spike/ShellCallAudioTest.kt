@@ -848,7 +848,7 @@ class ShellCallAudioTest {
                     started.countDown()
                     if (inFlight) returnMute.await(2, TimeUnit.SECONDS)
                 }
-            }, authorizeRestore = { sameCall.get() })
+            }, authorizeRestore = { sameCall::get })
             val worker = Executors.newSingleThreadExecutor()
             try {
                 val confirm = worker.submit { output.confirm(650, sameCall::get) }
@@ -1322,6 +1322,146 @@ class ShellCallAudioTest {
         assertEquals(CallOutputJournal.State.CLEAR, disk.open(6).current().state)
     }
 
+    @Test fun muteReadbackFailureDoesNotDiscardRecoveryOrQueueVolumeFallback() {
+        for (lostAck in listOf(true, false)) {
+            var muted = false
+            var lastRecord = CallOutputJournal.State.CLEAR
+            val output = LocalCallMute(
+                elapsed = { 0L }, handsetRoute = { true },
+                isMuted = { if (muted) error("readback unavailable") else false },
+                setMuted = {
+                    muted = it
+                    if (it && lostAck) error("AudioService applied mute but reply was lost")
+                },
+                persist = { lastRecord = it; true },
+                reduceVolume = { _, _ -> error("unexpected fallback") },
+            )
+            output.confirm(650, approveMute)
+            assertTrue(muted)
+            assertTrue(output.needsRestore())
+            assertEquals(if (lostAck) CallOutputJournal.State.MUTE_UNCONFIRMED else CallOutputJournal.State.RESTORE, lastRecord)
+            assertEquals(!lostAck, output.restore())
+            assertFalse(muted)
+            assertEquals(if (lostAck) CallOutputJournal.State.MUTE_UNCONFIRMED else CallOutputJournal.State.CLEAR, lastRecord)
+        }
+    }
+
+    @Test fun missingPinnedApisSkipNewReductionButStillRecoverTheCurrentHandset() {
+        val change = CallVolumeReduction(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 7, 1)
+        var level = change.original
+        var reflectionAttempts = 0
+        val volume = HandsetCallVolume(
+            activeDevice = { change.device }, streamIndex = { level }, setStreamIndex = { level = it },
+            deviceIndex = { reflectionAttempts++; throw NoSuchMethodException("getDeviceVolume") },
+            setDeviceIndex = { _, _ -> error("no device API") },
+        )
+        assertNull(volume.reduction(change.device, change.minimum))
+        assertEquals(change.original, level)
+        level = change.minimum // Recover a previous offer's record.
+        assertTrue(volume.reduced(change))
+        volume.restore(change, approveMute)
+        assertFalse(volume.reduced(change))
+        assertEquals(change.original, level)
+        level = 4 // The user has changed the handset volume.
+        volume.restore(change, approveMute)
+        assertEquals(4, level)
+        assertEquals(1, reflectionAttempts)
+    }
+
+    @Test fun routeChangeDuringStreamReadRestoresOnlyTheRecordedDeviceAndRetriesUnknownReadback() {
+        val journal = legacyVolumeJournal(0x5612090100000007L).open()
+        val change = checkNotNull(journal.current().scope?.volume)
+        var route: Int? = change.device
+        var level = change.minimum
+        var failReads = false
+        val volume = HandsetCallVolume(
+            activeDevice = { route }, streamIndex = { route = null; change.minimum },
+            setStreamIndex = { error("must not change the new route") },
+            deviceIndex = { device ->
+                check(device == change.device && !failReads)
+                level
+            },
+            setDeviceIndex = { device, index -> check(device == change.device); level = index },
+        )
+        val recovery = journal.recover({ volume.reduced(change) }) { volume.restore(change, approveMute) }
+        recovery.write(0)
+        assertEquals(change.original, level)
+        failReads = true
+        assertFalse(recovery.verify())
+        assertEquals(CallOutputJournal.State.RESTORE, journal.current().state)
+        failReads = false
+        assertTrue(recovery.verify())
+        assertEquals(CallOutputJournal.State.CLEAR, journal.current().state)
+    }
+
+    @Test fun hangupDuringReductionReadbackCannotLowerTheNextCallsVolume() {
+        var sameCall = true
+        var level = 7
+        val volume = HandsetCallVolume(
+            activeDevice = { AudioDeviceInfo.TYPE_BUILTIN_EARPIECE },
+            streamIndex = { sameCall = false; level },
+            setStreamIndex = {}, // AudioService ignored the first write.
+            deviceIndex = { level }, setDeviceIndex = { _, index -> level = index },
+        )
+        val output = LocalCallMute(
+            elapsed = { 0L }, handsetRoute = { true }, isMuted = { false }, setMuted = {},
+            dispatchCurrent = { sameCall },
+            readVolumeReduction = { CallVolumeReduction(it, level, 1) },
+            reduceVolume = volume::reduce, isVolumeReduced = volume::reduced, restoreVolume = volume::restore,
+        )
+        output.confirm(650) { sameCall }
+        output.confirmPending { sameCall }
+        assertFalse(sameCall)
+        assertEquals(7, level)
+    }
+
+    @Test fun ignoredStreamReductionRetriesOnlyOnTheUnchangedHandsetAndIndex() {
+        val change = CallVolumeReduction(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, 7, 1)
+        for ((route, index, expected) in listOf(
+            Triple(change.device, 7, 1),
+            Triple(change.device, 4, 4), // Manual change while the stream write was pending.
+            Triple(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 7, 7),
+        )) {
+            var device = change.device
+            var level = change.original
+            val volume = HandsetCallVolume(
+                activeDevice = { device }, streamIndex = { device = route; level = index; level },
+                setStreamIndex = {}, deviceIndex = { level },
+                setDeviceIndex = { target, value -> check(target == change.device); level = value },
+            )
+            volume.reduce(change, approveMute)
+            assertEquals(expected, level)
+        }
+    }
+
+    @Test fun hangupDuringRestoreReadCannotRaiseTheNextCallsVolume() {
+        for (pinned in listOf(false, true)) {
+            var sameCall = true
+            var restoring = false
+            var level = 7
+            val volume = HandsetCallVolume(
+                activeDevice = { if (restoring && pinned) null else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE },
+                streamIndex = { if (restoring) sameCall = false; level }, setStreamIndex = { level = it },
+                deviceIndex = { if (restoring) sameCall = false; level }, setDeviceIndex = { _, index -> level = index },
+            )
+            val output = LocalCallMute(
+                elapsed = { 0L }, handsetRoute = { true }, isMuted = { false }, setMuted = {},
+                authorizeRestore = { { sameCall } },
+                readVolumeReduction = { CallVolumeReduction(it, level, 1) },
+                reduceVolume = volume::reduce, isVolumeReduced = volume::reduced, restoreVolume = volume::restore,
+            )
+            output.confirm(650, approveMute)
+            output.confirmPending(approveMute)
+            assertEquals(1, level)
+            restoring = true
+            output.requestRestore(retire = true)
+            output.writeRestore()
+            assertFalse(sameCall)
+            assertEquals("pinned=$pinned", 1, level)
+            assertFalse(output.restoration.verify())
+        }
+    }
+
     @Test fun localOutputFallsBackToMinimumVolumeWhenPlatformRejectsStreamMuteAndRestores() {
         var now = 0L
         var device: Int? = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
@@ -1344,9 +1484,9 @@ class ShellCallAudioTest {
             readVolumeReduction = { dev ->
                 if (streamVolume > minimum) CallVolumeReduction(dev, streamVolume, minimum) else null
             },
-            reduceVolume = { streamVolume = it.minimum },
+            reduceVolume = { change, _ -> streamVolume = change.minimum },
             isVolumeReduced = { streamVolume == it.minimum },
-            restoreVolume = { streamVolume = it.original },
+            restoreVolume = { change, _ -> streamVolume = change.original },
             persistVolume = { state, vol ->
                 when (state) {
                     CallOutputJournal.State.MUTE_UNCONFIRMED -> journal.arm(owner, firstCall.copy(volume = vol))
@@ -1428,9 +1568,9 @@ class ShellCallAudioTest {
             cancelUndispatched = { journal.abortArm(owner) },
             handsetDevice = { AudioDeviceInfo.TYPE_BUILTIN_EARPIECE },
             readVolumeReduction = { dev -> CallVolumeReduction(dev, streamVolume, 1) },
-            reduceVolume = { streamVolume = it.minimum },
+            reduceVolume = { change, _ -> streamVolume = change.minimum },
             isVolumeReduced = { streamVolume == it.minimum },
-            restoreVolume = { streamVolume = it.original },
+            restoreVolume = { change, _ -> streamVolume = change.original },
             persistVolume = { state, vol ->
                 when (state) {
                     CallOutputJournal.State.MUTE_UNCONFIRMED -> journal.arm(owner, firstCall.copy(volume = vol))

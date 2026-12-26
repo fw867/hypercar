@@ -6,15 +6,22 @@ import android.graphics.Rect
 import android.hardware.HardwareBuffer
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.SharedMemory
+import android.os.SystemClock
 import android.os.UserHandle
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.view.SurfaceControl
 import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.core.CarWithMapIdentity
+import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.carui.instrumentMapWindow
 import io.github.hypercar.carui.readInstrumentMap
 import io.github.hypercar.carui.visibleInstrumentMapWindow
+import java.io.ByteArrayOutputStream
 
 /** No composed-display readback: SurfaceFlinger filters by UID during composition. */
 internal object ShellInstrumentMap {
@@ -30,7 +37,7 @@ internal object ShellInstrumentMap {
         val trackedWindow = source?.windowToken != null
         if (!bound()) return if (trackedWindow) intArrayOf() else null
         if (pixels.size != plan.byteCount) return null
-        if (!provider.supportsAmapOutputs || source != null && provider != MapProvider.AMAP) return null
+        if (!provider.supportsInstrumentMap || source != null && provider != source.mapProvider) return null
         val pkg = provider.packageName
         val pm = context.packageManager
         val uid = pm.getApplicationInfo(pkg, 0).uid
@@ -44,7 +51,7 @@ internal object ShellInstrumentMap {
                     bound().also { current -> if (trackedWindow && !current) lostWindow = true }
                 }
             },
-            captureUid = { ownerUid -> captureLayers(id, plan, ownerUid) },
+            captureUid = { ownerUid -> captureLayers(id, plan, ownerUid, source?.xiaomiBaidu == true) },
             publish = publish@{ image ->
                 if (image.rowBytes != image.width * 4) return@publish null
                 val buffer = pixels.mapReadWrite()
@@ -60,8 +67,10 @@ internal object ShellInstrumentMap {
 
     private fun mapWindow(context: Context, id: Int, source: CarWithMapIdentity?, provider: MapProvider,
         onWindowLost: () -> Unit): io.github.hypercar.carui.InstrumentMapWindow? {
+        if (source?.xiaomiBaidu == true) return ShellCarWithMap.currentBaiduWindow(context, source, onWindowLost)
         val displays = windowDump("displays") ?: return null
-        if (source != null && (source.windowToken != null || source.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES)) {
+        if (source != null && (source.windowToken != null || source.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES ||
+                source.ownerPackage == CarWithSourceProvider.Xiaomi.packageName && hasBaiduCarTask(displays))) {
             if (source.id != id) return null
             return ShellCarWithMap.currentSystemWindow(context, source, displays, onWindowLost)
         }
@@ -70,7 +79,14 @@ internal object ShellInstrumentMap {
         }
     }
 
-    internal fun windowDump(section: String): List<String>? {
+    internal fun windowDump(section: String, baidu: Boolean = false): List<String>? {
+        if (baidu) {
+            try {
+                return baiduWindowDump(section)
+            } catch (_: Exception) {
+                // Keep the existing shell path on systems without direct service dumps.
+            }
+        }
         val process = ProcessBuilder("/system/bin/timeout", "2", "/system/bin/dumpsys", "-t", "1", "window", section)
             .redirectErrorStream(true).start()
         return try {
@@ -79,9 +95,41 @@ internal object ShellInstrumentMap {
         } finally { process.destroy() }
     }
 
-    private fun captureLayers(id: Int, plan: InstrumentMapCapture, uid: Int): Bitmap? {
-        val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
-            .invoke(null, "window") as IBinder
+    private fun windowService() = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
+        .invoke(null, "window") as IBinder
+
+    // Baidu checks fresh windows before/after capture and before sending. Read
+    // the same WMS dump without forking for each check. Never parse a partial dump.
+    internal fun baiduWindowDump(section: String, deadline: Long = SystemClock.elapsedRealtime() + 120L): List<String>? {
+        val service = windowService()
+        val (reader, writer) = ParcelFileDescriptor.createPipe()
+        reader.use {
+            writer.use {
+                if (SystemClock.elapsedRealtime() >= deadline) return null
+                service.dumpAsync(it.fileDescriptor, arrayOf(section))
+            }
+            val pipe = arrayOf(StructPollfd().apply {
+                fd = reader.fileDescriptor
+                events = OsConstants.POLLIN.toShort()
+            })
+            // A typical Xiaomi visible-apps dump is ~75 KiB. Avoid growing
+            // and copying a 64 KiB buffer for every capture and write check.
+            val data = ByteArrayOutputStream(96 * 1024)
+            val buffer = ByteArray(16 * 1024)
+            while (true) {
+                val left = (deadline - SystemClock.elapsedRealtime()).toInt()
+                if (left <= 0 || Os.poll(pipe, left) == 0) return null
+                val count = Os.read(reader.fileDescriptor, buffer, 0, buffer.size)
+                if (count == 0) break
+                if (data.size() + count > 2 * 1024 * 1024) return null
+                data.write(buffer, 0, count)
+            }
+            return data.toString("UTF-8").lines()
+        }
+    }
+
+    private fun captureLayers(id: Int, plan: InstrumentMapCapture, uid: Int, baidu: Boolean): Bitmap? {
+        val binder = windowService()
         val windowApi = Class.forName("android.view.IWindowManager")
         val wm = Class.forName("android.view.IWindowManager\$Stub").getMethod("asInterface", IBinder::class.java)
             .invoke(null, binder)
@@ -102,7 +150,9 @@ internal object ShellInstrumentMap {
             builderType.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, plan.scale)
             val args = filteredArgs(builder, uid)
             val capture = api.getMethod("captureLayers", argsType)
-            val shot = captureLatchedMirror { capture.invoke(null, args) } ?: return null
+            val shot = if (baidu) captureBaiduMirror { capture.invoke(null, args) }
+                else captureLatchedMirror { capture.invoke(null, args) }
+            if (shot == null) return null
             val shotType = shot.javaClass
             val buffer = shotType.getMethod("getHardwareBuffer").invoke(shot) as? HardwareBuffer ?: return null
             buffer.use {
@@ -119,6 +169,16 @@ internal object ShellInstrumentMap {
     internal inline fun <T> captureLatchedMirror(waitForCommit: () -> Unit = { Thread.sleep(40) }, capture: () -> T?): T? {
         capture()?.let { return it }
         waitForCommit()
+        return capture()
+    }
+
+    // A Xiaomi mirror often commits within one refresh. Try it early while
+    // retaining the same 40 ms wait budget and the original UID-filtered mirror.
+    internal inline fun <T> captureBaiduMirror(waitMs: (Long) -> Unit = { Thread.sleep(it) }, capture: () -> T?): T? {
+        capture()?.let { return it }
+        waitMs(12)
+        capture()?.let { return it }
+        waitMs(28)
         return capture()
     }
 

@@ -126,9 +126,22 @@ class MainActivity : ComponentActivity() {
         const val ACTION_SHOW_PROJECTION = "io.github.hypercar.SHOW_PROJECTION"
 
         private val resumedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        private var startedCount = 0
 
         /** True while a MainActivity instance is resumed (foreground). */
         val isResumed: Boolean get() = resumedCount.get() > 0
+    }
+
+    // Track the phone window independently of the projected CarHomeActivity. A permission
+    // dialog or a multi-window focus change can pause an activity that is still visible.
+    override fun onStart() {
+        super.onStart()
+        if (++startedCount == 1) HyperCarRepo.onPhoneUiVisibility(true)
+    }
+
+    override fun onStop() {
+        if (--startedCount == 0 && !isChangingConfigurations) HyperCarRepo.onPhoneUiVisibility(false)
+        super.onStop()
     }
 
     override fun onResume() {

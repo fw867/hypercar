@@ -139,7 +139,7 @@ impl ScreenSession {
             Some(500)
         } else {
             state.startup_declaration = Some((grant, declaration));
-            m.claim_ccnc_screen(manual)
+            m.claim_ccnc_screen()
         };
         self.owned.store(m.screen_owned(), Ordering::Release);
         self.params.pipeline.lock().screen_owned = Some(m.screen_owned());
@@ -431,7 +431,8 @@ impl ScreenSession {
         self.reconcile_resource_with_options(modes, audio_return, None, false).await
     }
 
-    pub(crate) async fn reconcile_resource_with_ui(
+    #[cfg(test)]
+    async fn reconcile_resource_with_ui(
         &self,
         modes: &Arc<Mutex<Modes>>,
         audio_return: Option<u64>,
@@ -532,21 +533,29 @@ impl ScreenSession {
                 // reverse-camera borrow/take and return; fall back to full rebuild only on TCP failure.
                 let ccnc_retained = self.params.ccnc_startup() && self.shared.is_some() && !failed && state.installed.is_some();
                 if ccnc_retained {
+                    // The event reader closes the video gate under this lock.
+                    // A late ACK must not reopen it after a newer camera Borrow.
                     let conn_id = state.installed.map_or(0, |s| s.connection_id);
-                    if !can_open {
-                        self.owned.store(false, Ordering::Release);
-                        self.params.pipeline.lock().video_stream = "WAIT_OWNERSHIP".into();
+                    {
+                        let live = modes.lock();
+                        if live.screen_grant_generation() != revision || !self.session_is_live() { continue; }
+                        let mut pipeline = self.params.pipeline.lock();
+                        if pipeline.video_stream == "FAILED" { continue; }
+                        if can_open {
+                            state.installed = Some(GrantedTransport { revision: transport, connection_id: conn_id });
+                        }
+                        self.owned.store(can_open, Ordering::Release);
+                        pipeline.video_stream = if can_open { "READY" } else { "WAIT_OWNERSHIP" }.into();
+                    }
+                    if can_open {
+                        crate::emit_log(&format!(
+                            "SCREEN-LIFECYCLE: ccNC screen returned revision={revision}; reusing live type 110 connId={conn_id}"
+                        ));
+                    } else {
                         crate::emit_log(&format!(
                             "SCREEN-LIFECYCLE: ccNC receiver holds screen revision={revision}; retaining live type 110 connId={conn_id}"
                         ));
-                        return Ok(());
                     }
-                    state.installed = Some(GrantedTransport { revision: transport, connection_id: conn_id });
-                    self.owned.store(true, Ordering::Release);
-                    self.params.pipeline.lock().video_stream = "READY".into();
-                    crate::emit_log(&format!(
-                        "SCREEN-LIFECYCLE: ccNC screen returned revision={revision}; reusing live type 110 connId={conn_id}"
-                    ));
                     return Ok(());
                 }
                 if id9_ui_rebuild {
@@ -1450,6 +1459,25 @@ pub(crate) mod tests {
         assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, first_id);
         assert!(tokio::time::timeout(Duration::from_millis(60), read(&mut f.car)).await.is_err(),
             "receiver modesChanged must not echo modesChanged or TEARDOWN");
+
+        // The receiver returns the first hold but starts parking while the
+        // return declaration is in flight. Neither requestUI nor its late ACK
+        // may resume the existing sender over the new hold.
+        f.update(end_parking);
+        let resume = f.reconcile();
+        let pending = read(&mut f.car).await;
+        assert!(pending.first_line.starts_with("POST /command "));
+        assert!(f.session.owned.load(Ordering::Acquire));
+        f.update(|m| {
+            m.response(&take_snapshot, &Default::default()).unwrap();
+            m.receiver_request_ui_at(std::time::Instant::now());
+        });
+        reply(&mut f.car, &pending, 200, &[]).await;
+        f.modes_reply_with_audio(2, 2).await;
+        resume.await.unwrap().unwrap();
+        assert!(!f.session.owned.load(Ordering::Acquire));
+        assert_eq!(f.session.params.pipeline.lock().video_stream, "WAIT_OWNERSHIP");
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, first_id);
 
         // Simulate TCP failure during reverse; receiver modesChanged return must now rebuild cleanly.
         f.session.params.pipeline.lock().video_stream = "FAILED".into();

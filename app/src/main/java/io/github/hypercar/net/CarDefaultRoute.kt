@@ -15,9 +15,10 @@ internal data class CarDefaultRoute(
 
     companion object {
         @Suppress("DEPRECATION")
-        fun read(cm: ConnectivityManager, car: Network): CarDefaultRoute? {
+        fun read(cm: ConnectivityManager, car: Network, observe: (NetworkCapabilities) -> Unit): CarDefaultRoute? {
             val active = cm.activeNetwork
             val caps = cm.getNetworkCapabilities(car) ?: return null
+            observe(caps)
             val link = cm.getLinkProperties(car) ?: return null
             val cellular = cm.allNetworks.any { n ->
                 val c = cm.getNetworkCapabilities(n) ?: return@any false

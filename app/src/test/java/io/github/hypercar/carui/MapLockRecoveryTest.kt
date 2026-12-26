@@ -8,6 +8,105 @@ class MapLockRecoveryTest {
     private val map = MapLockRecovery.Window.MAP
     private val keyguard = MapLockRecovery.Window.KEYGUARD
 
+    private fun rebuiltCard(baidu: Boolean = true) = MapLockRecovery(initiallyBlocked = true).apply {
+        assertTrue(observe(1_000, false, true, null, null))
+        invalidateEvidence(sameDisplayAndCycle = true, cardAttachedAt = 1_600, baiduCard = baidu)
+        assertTrue(observe(1_800, false, true, 1_700, null))
+    }
+
+    @Test fun oneBaiduFrameUsesTheWindowReplyTimeEvenWhenThePollRanFirst() {
+        for (age in listOf(1_999L, 2_000L, 2_001L)) {
+            val recovery = rebuiltCard()
+            assertTrue(recovery.observe(3_700, false, true, 1_700, null))
+            val reply = MapLockRecovery.Sample(2_000, map, 1_700 + age)
+            assertTrue(recovery.unlockedReady(4_200, true, 1_700, reply) == (age <= 2_000))
+            assertTrue(recovery.observe(4_200, false, true, 1_700, reply) == (age > 2_000))
+        }
+    }
+
+    @Test fun anOnTimeWindowProofCanExpireOrBeRevokedBeforeTheBaiduCardIsRestored() {
+        val recovery = rebuiltCard()
+        val sample = MapLockRecovery.Sample(2_000, map, 3_700)
+        assertFalse(recovery.unlockedReady(3_699, true, 1_700, sample))
+        assertTrue(recovery.unlockedReady(3_700, true, 1_700, sample))
+        assertFalse(recovery.unlockedReady(3_800, true, 1_700, null))
+        assertFalse(recovery.unlockedReady(3_800, false, 1_700, sample))
+        assertFalse(recovery.unlockedReady(3_800, true, 1_700, MapLockRecovery.Sample(3_800, keyguard)))
+        assertFalse(recovery.unlockedReady(3_800, true, 1_700, MapLockRecovery.Sample(1_500, map, 3_700)))
+        assertFalse(recovery.unlockedReady(3_800, true, 1_600, sample))
+        assertFalse(recovery.unlockedReady(5_001, true, 1_700, sample))
+        assertFalse(rebuiltCard(baidu = false).unlockedReady(3_700, true, 1_700, sample))
+        recovery.invalidateEvidence(sameDisplayAndCycle = false, cardAttachedAt = 3_800, baiduCard = true)
+        assertFalse(recovery.unlockedReady(3_900, true, 1_700, sample))
+        assertTrue(recovery.observe(4_000, false, true, 3_950, MapLockRecovery.Sample(3_980, map)))
+        assertTrue(recovery.observe(4_100, true, true, 4_050, MapLockRecovery.Sample(4_100, map)))
+        assertFalse(recovery.unlockedReady(4_200, true, 4_050, MapLockRecovery.Sample(4_100, map)))
+    }
+
+    @Test fun theNextMapProbeKeepsAnOnTimeReplyButAnInterveningWindowCancelsIt() {
+        val recovery = rebuiltCard()
+        val onTime = MapLockRecovery.Sample(2_400, map, 3_700)
+        val next = MapLockRecovery.Sample(3_701, map, 3_720)
+        assertTrue(recovery.unlockedReady(4_200, true, 1_700, next.following(onTime)))
+        assertFalse(recovery.unlockedReady(4_701, true, 1_700, next.following(onTime)))
+        for (other in listOf(keyguard, MapLockRecovery.Window.OTHER)) {
+            val interrupted = MapLockRecovery.Sample(3_701, other).following(onTime)
+            assertFalse(recovery.unlockedReady(4_200, true, 1_700, next.following(interrupted)))
+        }
+        assertFalse(recovery.unlockedReady(4_200, true, 1_700, next))
+    }
+
+    @Test fun deferredBaiduCardStillRequiresAFreshFrameAndWindowAfterUnlock() {
+        val recovery = MapLockRecovery(initiallyBlocked = true)
+        recovery.invalidateEvidence(cardAttachedAt = 900, baiduCard = true)
+        assertTrue(recovery.observe(1_000, false, true, 950, null))
+        assertTrue(recovery.observe(3_200, false, true, 950, MapLockRecovery.Sample(1_500, map, 2_950)))
+        assertTrue(recovery.observe(3_200, false, true, 1_100, MapLockRecovery.Sample(950, map, 3_100)))
+        assertFalse(recovery.observe(3_200, false, true, 1_100, MapLockRecovery.Sample(1_500, map, 3_100)))
+    }
+
+    @Test fun staticCardCanDrawOnceBetweenLayoutRestoreAndTheNextPoll() {
+        val recovery = MapLockRecovery(initiallyBlocked = true)
+        assertTrue(recovery.observe(1_000, false, true, null, null))
+        assertFalse(recovery.observe(1_500, false, true, 1_400, MapLockRecovery.Sample(1_300, map)))
+        recovery.invalidateEvidence(sameDisplayAndCycle = true, cardAttachedAt = 1_600)
+        assertTrue(recovery.observe(1_800, false, true, 1_700, null))
+        assertTrue(recovery.observe(1_850, false, true, 1_700, MapLockRecovery.Sample(1_500, map)))
+        val fresh = MapLockRecovery.Sample(1_900, map)
+        assertTrue(recovery.observe(1_900, false, true, 1_500, fresh))
+        assertTrue(recovery.observe(1_900, false, false, 1_700, fresh))
+        assertFalse(recovery.observe(1_900, false, true, 1_700, fresh))
+        assertTrue(recovery.observe(3_700, false, true, 1_700, fresh))
+    }
+
+    @Test fun unlockDuringAttachmentNeverAdmitsAPreUnlockOrPreviousCycleFrame() {
+        val recovery = MapLockRecovery(initiallyBlocked = true)
+        recovery.invalidateEvidence(waitingForCardSince = 1_000)
+        recovery.invalidateEvidence(sameDisplayAndCycle = true, cardAttachedAt = 900)
+        val window = MapLockRecovery.Sample(1_100, map)
+        assertTrue(recovery.observe(1_200, false, true, 990, window))
+        assertFalse(recovery.observe(1_200, false, true, 1_050, window))
+        recovery.invalidateEvidence(sameDisplayAndCycle = false, cardAttachedAt = 1_300)
+        assertTrue(recovery.observe(1_500, false, true, 1_400, MapLockRecovery.Sample(1_450, map)))
+        assertTrue(recovery.observe(1_600, false, true, 1_400, MapLockRecovery.Sample(1_600, map)))
+        assertFalse(recovery.observe(1_700, false, true, 1_650, MapLockRecovery.Sample(1_600, map)))
+    }
+
+    @Test fun onlySuccessfulDeferredCardLayoutOnTheSameDisplaySkipsRetryDelay() {
+        val display = MapPreview.ProjectionDisplay(1, 8)
+        fun output(at: Long, deferred: Boolean = false, mode: MapPresentation = MapPresentation.CARD,
+                   owner: MapPreview.ProjectionDisplay = display) =
+            MapPreview.ProjectionOutput(owner, mode, at, alwaysUnlocked = false, deferredCardLayout = deferred)
+        val pending = output(100, deferred = true)
+        assertTrue(pending.completedDeferredLayout(output(200)))
+        assertFalse(pending.completedDeferredLayout(null))
+        assertFalse(pending.completedDeferredLayout(output(200, deferred = true)))
+        assertFalse(pending.completedDeferredLayout(output(200, mode = MapPresentation.FULLSCREEN)))
+        assertFalse(pending.completedDeferredLayout(output(200, owner = MapPreview.ProjectionDisplay(2, 8))))
+        assertFalse(pending.completedDeferredLayout(output(99)))
+        assertFalse(output(100).completedDeferredLayout(output(200)))
+    }
+
     @Test fun delayedPowerRecoveryNeedsFreshWindowAndFrameAfterTheLastOff() {
         val recovery = MapLockRecovery()
         assertTrue(recovery.observe(360, true, false, 350, null, checkFrameStall = false))

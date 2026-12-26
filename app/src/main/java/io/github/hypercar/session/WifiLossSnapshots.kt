@@ -5,6 +5,8 @@ import io.github.hypercar.net.SessionSocketLease
 
 /** Android loss and native termination share the first RFCOMM cutoff for this network and attempt. */
 internal class WifiLossSnapshots<N>(val attempt: Long) {
+    // May outlive the monitor briefly: a retained request can report onLost after transport teardown.
+    @Volatile var networkTrace: SessionNetworkTrace? = null
     private data class RfcommBinding(val registration: Long, val firstPairTargetCurrent: () -> Boolean)
     private val snapshots = mutableMapOf<N, RfcommClose?>()
     private val rfcommBindings = mutableMapOf<N, RfcommBinding>()

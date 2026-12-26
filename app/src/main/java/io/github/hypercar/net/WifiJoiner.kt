@@ -68,7 +68,6 @@ class WifiJoiner(
     internal val hotspotIdentity: CarWifiRequestIdentity? get() = requestIdentity
     private val selectionOwner = android.os.Binder()
     private val selectionToken = AtomicReference<String?>(null)
-    private val approvalPromptState = WifiApprovalPromptState()
     private var hintRetryAllowed = false
 
     /** 串行化 bind/release（网络回调线程与调用方线程可能并发）。 */
@@ -138,7 +137,6 @@ class WifiJoiner(
         channelFallbackFailed = false
         lastRequestWaitStage = null
         hintRetryAllowed = false
-        approvalPromptState.beginJoin()
         // Password length alone cannot distinguish WEP from valid 10/13/26-character WPA2.
         if (isUnsupportedPassphrase(psk)) {
             lastFailureReason = "热点密码不足 8 位，无法按 WPA2 入网"
@@ -229,6 +227,7 @@ class WifiJoiner(
         var firstAttempt = true
         var usedHint = false
         val retryTraces = mutableListOf<WifiJoinDiagnostics>()
+        val approvalPromptState = WifiApprovalPromptState()
         val fallbackDecision = WifiApRetry.FallbackDecision()
         val fullScanFailure = if (retryMissingAp && android.os.Build.VERSION.SDK_INT >= 34) WifiApRetry.FallbackDecision() else null
         diagnose("join_policy declared_security=${securityType ?: "legacy"} selected_security=$security declared_channel=${channel ?: 0} protocol_frequency=${protocolFrequency ?: 0}")
@@ -298,7 +297,7 @@ class WifiJoiner(
                     preferSuccessfulAp, captureAp = preferSuccessfulAp || onRequestSubmitted != null,
                     allowShellSelection, channelCurrent, associationInProgress,
                     fallbackDecision, fullScanFailure.takeIf { !budget.repeatedFullScan && target.bssid == null && target.frequency == null },
-                    channelTrial, { retryTraces.add(it) }) as? JoinResult.Joined
+                    channelTrial, approvalPromptState, { retryTraces.add(it) }) as? JoinResult.Joined
                 if (joined != null && preferSuccessfulAp && channelSubmitted && fullScanSubmitted &&
                     ownsLiveRequest(joined.network) && channelCurrent() && credentialsCurrent())
                     joined.copy(recoveredByFullScan = true) else joined
@@ -318,7 +317,7 @@ class WifiJoiner(
                 JoinResult.Failed
             }
         } finally {
-            if (approvalPromptState.finishJoin()) WifiApprovalPrompt.dismiss(context)
+            if (approvalPromptState.finishJoin()) WifiApprovalPrompt.dismiss(context, approvalPromptState.tag)
             retryTraces.forEach { it.close() }
         }
     }
@@ -340,7 +339,7 @@ class WifiJoiner(
         preferSuccessfulAp: Boolean, captureAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
         associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
         fullScanFailure: WifiApRetry.FallbackDecision?, channelTrial: WifiChannelHistory.Trial?,
-        keepRetryTrace: (WifiJoinDiagnostics) -> Unit): JoinResult =
+        approvalPromptState: WifiApprovalPromptState, keepRetryTrace: (WifiJoinDiagnostics) -> Unit): JoinResult =
         withContext(Dispatchers.IO) {
             lastRequestWaitStage = null
             val frequency = target.frequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
@@ -371,7 +370,7 @@ class WifiJoiner(
 
             val network = awaitSpecifierHandle(request, specifier, ssid, target, budget, verifiedFallback,
                 credentialsCurrent, submitRequest, security, frequency, preferSuccessfulAp, captureAp, allowShellSelection,
-                channelCurrent, associationInProgress, fallbackDecision, fullScanFailure, channelTrial, keepRetryTrace)
+                channelCurrent, associationInProgress, fallbackDecision, fullScanFailure, channelTrial, approvalPromptState, keepRetryTrace)
                 ?: return@withContext JoinResult.Failed
             val caps = connectivityManager.getNetworkCapabilities(network)
             if (!CarWifiPolicy.canReuse(caps, ownsLiveRequest(network))) {
@@ -394,7 +393,7 @@ class WifiJoiner(
         preferSuccessfulAp: Boolean, captureAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
         associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
         fullScanFailure: WifiApRetry.FallbackDecision?, channelTrial: WifiChannelHistory.Trial?,
-        keepRetryTrace: (WifiJoinDiagnostics) -> Unit): Network? {
+        approvalPromptState: WifiApprovalPromptState, keepRetryTrace: (WifiJoinDiagnostics) -> Unit): Network? {
         val now = SystemClock.uptimeMillis()
         val timeoutMs = minOf(budget.associationWaitMs, budget.deadlineMillis - now)
         if (timeoutMs <= 0) return null
@@ -490,7 +489,6 @@ class WifiJoiner(
         // and no prompt is shown.
         val shellSelectionExpected = allowShellSelection && ShizukuTools.isReady &&
             io.github.hypercar.spike.SpikeShell.isConnected()
-        var requestSubmitted = false
         try {
             // 系统确认框和关联/DHCP 共用这一个超时窗口，不是单独计时。
             // （该重载的 timeout 参数是 Int，需从 Long 转换）
@@ -524,7 +522,7 @@ class WifiJoiner(
                     1_500L,
                     (budget.deadlineMillis - SystemClock.uptimeMillis() - 1_000L).coerceAtLeast(0),
                 )
-                trace.log("approval_prompt ${WifiApprovalPrompt.surfaceAndAwaitForeground(context, ssid, foregroundWaitMs)}")
+                trace.log("approval_prompt ${WifiApprovalPrompt.surfaceAndAwaitForeground(context, ssid, foregroundWaitMs, approvalPromptState.tag)}")
                 currentCoroutineContext().ensureActive()
             }
             synchronized(bindLock) {
@@ -538,7 +536,6 @@ class WifiJoiner(
                         connectivityManager.requestNetwork(request, cb, androidWait.toInt())
                         lastFailureReason = null
                         trace.submitted()
-                        requestSubmitted = true
                         if (budget.repeatedFullScan) trace.log("full_scan_retry=1 reason=ap_not_found remaining_ms=$androidWait")
                     }) {
                     association.cancelPending(cb)
@@ -561,10 +558,6 @@ class WifiJoiner(
             lastFailureReason = "requestNetwork 抛异常：${t.javaClass.simpleName}: ${t.message}"
             Log.i(TAG, "specifier requestNetwork 失败：${t.message}")
             return null
-        } finally {
-            // A submitted request keeps its notification until the wait below
-            // ends; every gated-out / cancelled / failed path withdraws it now.
-            if (!requestSubmitted && approvalPromptState.finishAttempt()) WifiApprovalPrompt.dismiss(context)
         }
         fun checkCredentials(): Boolean {
             if (!credentialsCurrent()) throw CredentialsSuperseded()
@@ -604,7 +597,7 @@ class WifiJoiner(
                     1_000L,
                     (budget.deadlineMillis - SystemClock.uptimeMillis() - 1_000L).coerceAtLeast(0),
                 )
-                trace.log("approval_prompt_fallback ${WifiApprovalPrompt.surfaceAndAwaitForeground(context, ssid, foregroundWaitMs)}")
+                trace.log("approval_prompt_fallback ${WifiApprovalPrompt.surfaceAndAwaitForeground(context, ssid, foregroundWaitMs, approvalPromptState.tag)}")
                 currentCoroutineContext().ensureActive()
             }
             var nextSample = SystemClock.elapsedRealtime() + 2_000
@@ -771,9 +764,6 @@ class WifiJoiner(
             return null
         } finally {
             waiting.set(false)
-            // Withdraw the notification, but keep the once-per-join bit until
-            // joinCarHotspotSilently finishes so retries stay quiet.
-            if (approvalPromptState.finishAttempt()) WifiApprovalPrompt.dismiss(context)
             stopSelection(trace.id)
             if (!keepTrace) trace.close()
             hintRetryAllowed = !hintSuperseded && CarWifiJoinPolicy.canRetryHint(trace.failureStage,

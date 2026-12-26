@@ -124,12 +124,28 @@ pub(crate) struct MainAudioLevels {
     deferred_aux: bool,
 }
 
+// Transferred once per codec call, including when several AUs complete together.
+#[derive(Default)]
+pub(crate) struct AacRecovery {
+    pub probes: u32,
+    pub probe_span: Option<crate::audio_pacing::StageSpan>,
+    pub drained: u32,
+    pub drain_errors: u32,
+    pub max_depth: u32,
+    pub max_overdue_us: u64,
+    pub expired_input_frames: u64,
+    pub trimmed_frames: u64,
+    pub saturated_frames: u64,
+    pub reset_frames: u64,
+}
+
 pub(crate) struct CodecObservation {
     input: PcmLevel,
     units: u64,
     bytes: u64,
     error: bool,
     restart: bool,
+    pub recovery: AacRecovery,
 }
 
 impl CodecObservation {
@@ -139,8 +155,16 @@ impl CodecObservation {
         let (units, bytes) = result.as_ref().map(|frames|
             (frames.len() as u64, frames.iter().map(|frame| frame.len() as u64).sum()))
             .unwrap_or((0, 0));
-        Self { input, units, bytes, error: result.is_err(), restart }
+        Self { input, units, bytes, error: result.is_err(), restart, recovery: AacRecovery::default() }
     }
+}
+
+// The last successful write can be in the previous reporting window.
+#[derive(Clone, Copy, Default)]
+struct AacRtpCursor {
+    playback: Option<u64>,
+    first_input: Option<u32>,
+    next_ts: Option<u32>,
 }
 
 #[derive(Default)]
@@ -154,11 +178,61 @@ pub(crate) struct AacLevelWindow {
     restarts: u64,
     max_call_us: u64,
     max_restart_call_us: u64,
+    max_probe_us: u64,
+    recovery: AacRecovery,
+    rtp: AacRtpCursor,
+    gap_events: u64,
+    gap_frames: u64,
+    max_gap_frames: u32,
+    expired_recovery_frames: u64,
+    expired_live_frames: u64,
 }
 
 impl AacLevelWindow {
+    fn select_generation(&mut self, generation: u64) {
+        if self.generation != Some(generation) {
+            self.rtp.next_ts = None;
+            *self = Self { generation: Some(generation), rtp: self.rtp, ..Self::default() };
+        }
+    }
+
+    pub fn select_playback(&mut self, playback: Option<u64>, input_ts: u32) {
+        if self.rtp.playback != playback {
+            // An older or mixed AU can still drain after a cut, even with FLUSH disabled.
+            self.rtp = AacRtpCursor { playback, first_input: Some(input_ts), next_ts: None };
+        }
+    }
+
+    pub fn rtp_written(&mut self, generation: u64, ts: u32) {
+        self.select_generation(generation);
+        if self.rtp.playback.is_none() || self.rtp.first_input.is_some_and(|first| (ts.wrapping_sub(first) as i32) < 0) {
+            return;
+        }
+        self.rtp.first_input = None;
+        if let Some(expected) = self.rtp.next_ts {
+            let gap = ts.wrapping_sub(expected) as i32;
+            if gap < 0 {
+                // An ambiguous/backward step cannot establish a forward gap on either side.
+                self.rtp.next_ts = None;
+                return;
+            }
+            if gap > 0 {
+                self.gap_events += 1;
+                self.gap_frames += gap as u64;
+                self.max_gap_frames = self.max_gap_frames.max(gap as u32);
+            }
+        }
+        self.rtp.next_ts = Some(ts.wrapping_add(crate::aac::FRAMES as u32));
+    }
+
+    pub fn expired_au(&mut self, generation: u64, recovery: bool) {
+        self.select_generation(generation);
+        let frames = if recovery { &mut self.expired_recovery_frames } else { &mut self.expired_live_frames };
+        *frames += crate::aac::FRAMES as u64;
+    }
+
     pub fn observe(&mut self, generation: u64, observation: CodecObservation, elapsed_ns: u64) {
-        if self.generation != Some(generation) { *self = Self { generation: Some(generation), ..Self::default() }; }
+        self.select_generation(generation);
         self.input.samples += observation.input.samples;
         self.input.nonzero += observation.input.nonzero;
         self.input.peak = self.input.peak.max(observation.input.peak);
@@ -168,17 +242,42 @@ impl AacLevelWindow {
         self.bytes += observation.bytes;
         self.errors += u64::from(observation.error);
         self.restarts += u64::from(observation.restart);
-        let peak = if observation.restart { &mut self.max_restart_call_us } else { &mut self.max_call_us };
-        *peak = (*peak).max(elapsed_ns / 1000);
+        let r = observation.recovery;
+        if let Some(span) = r.probe_span {
+            self.max_probe_us = self.max_probe_us.max(span.duration_ns() / 1000);
+        }
+        self.recovery.probes += r.probes;
+        self.recovery.drained += r.drained;
+        self.recovery.drain_errors += r.drain_errors;
+        self.recovery.max_depth = self.recovery.max_depth.max(r.max_depth);
+        self.recovery.max_overdue_us = self.recovery.max_overdue_us.max(r.max_overdue_us);
+        self.recovery.expired_input_frames += r.expired_input_frames;
+        self.recovery.trimmed_frames += r.trimmed_frames;
+        self.recovery.saturated_frames += r.saturated_frames;
+        self.recovery.reset_frames += r.reset_frames;
+        // A successful pre-reset read publishes its own output, without encoding new PCM.
+        if r.drained == 0 {
+            let peak = if observation.restart { &mut self.max_restart_call_us } else { &mut self.max_call_us };
+            *peak = (*peak).max(elapsed_ns / 1000);
+        }
     }
 
     pub fn take_report(&mut self, generation: u64) -> String {
-        if self.generation != Some(generation) { *self = Self { generation: Some(generation), ..Self::default() }; }
+        self.select_generation(generation);
         let mut window = std::mem::take(self);
         self.generation = Some(generation);
-        format!("generation={generation} {} completedCodecCalls={} producedAu={} producedBytes={} codecErrors={} queueRecoveryRestarts={} maxNormalCallUs={} maxRecoveryCallUs={}",
+        self.rtp = window.rtp;
+        format!(concat!("generation={} {} completedCodecCalls={} producedAu={} producedBytes={} codecErrors={} queueRecoveryRestarts={} maxNormalCallUs={} maxRecoveryCallUs={} ",
+            "rtpGapEvents={} rtpGapFrames={} rtpGapMaxFrames={} expiredRecoveryFrames={} expiredLiveFrames={} ",
+            "preResetProbes={} preResetDrainedAu={} preResetErrors={} preResetMaxUs={} staleMaxDepthAu={} staleMaxOverdueUs={} ",
+            "expiredInputFrames={} resetDiscardedFrames={} expiredTrimFrames={} recoveryFullFrames={}"), generation,
             window.input.take_report("codecInput"), window.calls, window.units, window.bytes, window.errors, window.restarts,
-            window.max_call_us, window.max_restart_call_us)
+            window.max_call_us, window.max_restart_call_us, window.gap_events, window.gap_frames, window.max_gap_frames,
+            window.expired_recovery_frames, window.expired_live_frames,
+            window.recovery.probes, window.recovery.drained, window.recovery.drain_errors, window.max_probe_us,
+            window.recovery.max_depth, window.recovery.max_overdue_us,
+            window.recovery.expired_input_frames, window.recovery.reset_frames,
+            window.recovery.trimmed_frames, window.recovery.saturated_frames)
     }
 }
 
@@ -283,6 +382,65 @@ mod tests {
         // Compressed zero bytes must never be interpreted as silent PCM.
         assert!(report.contains("completedCodecCalls=1 producedAu=2 producedBytes=5 codecErrors=0"), "{report}");
         assert_eq!(pcm, [1, -1]);
+    }
+
+    #[test]
+    fn a_slow_empty_probe_is_separate_from_the_following_restart_and_only_reported_once() {
+        let mut levels = AacLevelWindow::default();
+        let mut restart = CodecObservation::new(&[0, 0], true, &Ok(Vec::new()));
+        restart.recovery.probes = 1;
+        restart.recovery.probe_span = Some(crate::audio_pacing::StageSpan::from_end(90_000_000, 42_000_000, 7));
+        levels.observe(1, restart, 9_000_000);
+        let line = levels.take_report(1);
+        assert!(line.contains("maxNormalCallUs=0 maxRecoveryCallUs=9000"), "{line}");
+        assert!(line.contains("preResetMaxUs=42000"), "{line}");
+        assert!(levels.take_report(1).contains("preResetMaxUs=0"));
+    }
+
+    #[test]
+    fn aac_gaps_follow_wrapping_rtp_across_reports_and_count_non_au_aligned_holes() {
+        let mut levels = AacLevelWindow::default();
+        let first = u32::MAX - 511;
+        levels.select_playback(Some(1), first);
+        levels.rtp_written(0, first);
+        levels.rtp_written(0, 512);
+        assert!(levels.take_report(0).contains("rtpGapEvents=0 rtpGapFrames=0 rtpGapMaxFrames=0"));
+
+        levels.select_playback(Some(1), 1536);
+        let second = 1536 + 352;
+        levels.rtp_written(0, second);
+        levels.rtp_written(0, second + 1024 + 14656);
+        let report = levels.take_report(0);
+        assert!(report.contains("rtpGapEvents=2 rtpGapFrames=15008 rtpGapMaxFrames=14656"), "{report}");
+        levels.rtp_written(0, 128); // Backward, then the original cursor resumes.
+        levels.rtp_written(0, second + 2048 + 14656);
+        assert!(levels.take_report(0).contains("rtpGapEvents=0 rtpGapFrames=0 rtpGapMaxFrames=0"));
+    }
+
+    #[test]
+    fn aac_gaps_exclude_pauses_queued_old_units_and_ownership_changes() {
+        let mut levels = AacLevelWindow::default();
+        levels.select_playback(Some(1), 0);
+        levels.rtp_written(0, 0);
+        levels.select_playback(Some(2), 6000);
+        levels.rtp_written(0, 2048); // Old AU still queued at the cut.
+        levels.rtp_written(0, 8000);
+        levels.select_playback(None, 9500);
+        levels.rtp_written(0, 12000);
+        levels.rtp_written(0, 16000);
+        levels.select_playback(Some(3), 21000);
+        levels.rtp_written(0, 20900); // AU straddling resume.
+        levels.rtp_written(0, 24000);
+        assert!(levels.take_report(0).contains("rtpGapEvents=0"));
+
+        levels.rtp_written(0, 26000);
+        levels.expired_au(0, true);
+        levels.expired_au(0, false);
+        levels.rtp_written(1, 40000);
+        levels.rtp_written(1, 41024 + 352);
+        let report = levels.take_report(1);
+        assert!(report.contains("rtpGapEvents=1 rtpGapFrames=352 rtpGapMaxFrames=352"), "{report}");
+        assert!(report.contains("expiredRecoveryFrames=0 expiredLiveFrames=0"), "{report}");
     }
 
     #[test]

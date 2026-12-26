@@ -1,5 +1,6 @@
 package io.github.hypercar.core
 
+import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.navigation.CarWithClusterRoute
 import io.github.hypercar.navigation.ClusterNavigationRoute
 import io.github.hypercar.navigation.NavigationCue
@@ -32,13 +33,14 @@ internal class ClusterMapVideoState {
 
     private data class Scene(val routeRound: Long, val hasGuidance: Boolean)
 
-    class Routes(val owner: Long?, val auto: Boolean = false) {
+    class Routes(val owner: Long?, val provider: MapProvider?) {
         val self = ClusterNavigationRoute()
         val carWith = CarWithClusterRoute()
         val autoRoute = CarWithClusterRoute()
+        val baidu = CarWithClusterRoute()
     }
 
-    private var routes = Routes(null)
+    private var routes = Routes(null, null)
     private var guidance: ClusterNavigationRoute.Status? = null
     private var revision = 0L
     private var scene: Scene? = null
@@ -46,9 +48,9 @@ internal class ClusterMapVideoState {
 
     // A disconnect can lose the route end entirely. Keep continuity through page changes
     // and brief gaps in guidance only within the same projection. Never reuse frame revisions.
-    fun routesFor(owner: Long?, auto: Boolean = false): Routes {
-        if (routes.owner != owner || routes.auto != auto) {
-            routes = Routes(owner, auto)
+    fun routesFor(owner: Long?, provider: MapProvider? = MapProvider.AMAP): Routes {
+        if (routes.owner != owner || routes.provider != provider) {
+            routes = Routes(owner, provider)
             guidance = null
             scene = null
             revision++

@@ -23,6 +23,7 @@ import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.settings.VideoEncodingSelection
 import io.github.hypercar.settings.VideoHardwareCapabilities
 import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.shizuku.ShizukuAuthorization
 import io.github.hypercar.spike.SpikeCaster
 import io.github.hypercar.spike.SpikeDisplay
 import io.github.hypercar.spike.SpikeShell
@@ -88,7 +89,11 @@ object CarUiCaster {
         val map: MapPreview.ProjectionDisplay?, val mapState: String?, val details: Boolean,
         val output: MapPreview.ProjectionOutput?, val screenCycle: Long,
     )
-    private data class MapWindow(val output: MapPreview.ProjectionOutput, val screenCycle: Long, val sample: MapLockRecovery.Sample)
+    private data class MapWindow(val output: MapPreview.ProjectionOutput, val screenCycle: Long,
+                                 val grant: ShizukuAuthorization.Grant, val sample: MapLockRecovery.Sample) {
+        fun matches(target: MapPreview.ProjectionOutput?, cycle: Long) =
+            output === target && screenCycle == cycle && grant === ShizukuTools.currentGrant
+    }
     private data class HomeWindow(val displayId: Int, val screenCycle: Long, val keyguard: Boolean)
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
@@ -256,22 +261,27 @@ object CarUiCaster {
                     if (!currentDisplay()) continue
                     log("event=display_configuration sampledForMs=${sample.sampledForMs} $configuration")
                 }
+                val grant = ShizukuTools.currentGrant
                 val windows = ShizukuTools.exec("timeout 2 dumpsys window windows", timeoutMs = 2_500,
                     canStart = ::currentDisplay)
+                val confirmedAt = SystemClock.uptimeMillis()
                 if (!currentDisplay()) continue
                 val map = sample.map?.takeIf { it === MapPreview.diagnosticDisplay() }
                 if (windows.ok && sample.screenCycle == MapController.screenCycle) {
                     val home = ProjectedActivityDiagnostics.visibleWindow(windows.out, sample.displayId)
                     homeWindow.set(HomeWindow(sample.displayId, sample.screenCycle, home?.isKeyguard == true))
                     val output = sample.output
-                    if (map != null && output != null && output === MapPreview.currentProjectionOutput()) {
+                    if (map != null && output != null && output === MapPreview.currentProjectionOutput() &&
+                        grant != null && grant === ShizukuTools.currentGrant) {
                         val window = ProjectedActivityDiagnostics.visibleWindow(windows.out, map.id)
                         val kind = when {
                             window?.isKeyguard == true -> MapLockRecovery.Window.KEYGUARD
                             window != null && window.owner == MapPreview.diagnosticMapPackage() -> MapLockRecovery.Window.MAP
                             else -> MapLockRecovery.Window.OTHER
                         }
-                        mapWindow.set(MapWindow(output, sample.screenCycle, MapLockRecovery.Sample(sample.uptime, kind)))
+                        val previous = mapWindow.get()?.takeIf { it.matches(output, sample.screenCycle) }
+                        val reply = MapLockRecovery.Sample(sample.uptime, kind, confirmedAt)
+                        mapWindow.set(MapWindow(output, sample.screenCycle, grant, reply.following(previous?.sample)))
                     }
                 }
                 if (!sample.details) continue
@@ -389,7 +399,15 @@ object CarUiCaster {
                 val screenCycleChanged = observedCycle != observedScreenCycle
                 val outputChanged = output !== observedOutput || screenCycleChanged
                 if (outputChanged || map !== observedMap) {
-                    lockRecovery.invalidateEvidence(sameDisplayAndCycle = !screenCycleChanged && map === observedMap)
+                    val unlockedMap = unlocked && !keyguardShowing && map != null
+                    lockRecovery.invalidateEvidence(
+                        sameDisplayAndCycle = !screenCycleChanged && map === observedMap,
+                        cardAttachedAt = output?.takeIf {
+                            unlockedMap && it.display === map && it.mode == MapPresentation.CARD
+                        }?.attachedAt,
+                        waitingForCardSince = uptime.takeIf { unlockedMap && output == null },
+                        baiduCard = output?.mode == MapPresentation.CARD && MapPreview.projectedProvider.value == MapProvider.BAIDU,
+                    )
                     observedMap = map
                     observedOutput = output
                     observedScreenCycle = observedCycle
@@ -434,10 +452,16 @@ object CarUiCaster {
                 }
                 val mapRecoveryTarget = MapController.recoveryTarget()
                 var readyToRestore = false
+                fun currentWindow() = mapWindow.get()?.takeIf { it.matches(output, observedCycle) }?.sample
+                fun currentFrame() = output?.let { target -> mapFrameTime(target.mode)?.takeIf { it >= target.attachedAt } }
+                fun unlockedReady(): Boolean {
+                    val on = map != null && displays?.getDisplay(map.id)?.state == Display.STATE_ON
+                    val latest = currentWindow()
+                    val frame = currentFrame()
+                    return lockRecovery.unlockedReady(SystemClock.uptimeMillis(), on, frame, latest)
+                }
                 if (map != null && output != null && output.display === map) {
                     val displayOn = displays?.getDisplay(map.id)?.let { it.state == Display.STATE_ON }
-                    fun currentWindow() = mapWindow.get()?.takeIf { it.output === output && it.screenCycle == observedCycle }?.sample
-                    fun currentFrame() = mapFrameTime(output.mode)?.takeIf { it >= output.attachedAt }
                     val window = currentWindow()
                     val frameAt = currentFrame()
                     val blocked = lockRecovery.observe(uptime, keyguardShowing, displayOn, frameAt, window,
@@ -450,7 +474,7 @@ object CarUiCaster {
                             current = { active() && displayId == id && MapPreview.diagnosticDisplay() === map },
                             evidenceCurrent = { output === MapPreview.currentProjectionOutput() &&
                                 MapController.screenCycle == observedCycle && SystemClock.uptimeMillis() - uptime <= 1_000 &&
-                                (blocked || !keyguardShowing ||
+                                (blocked || if (!keyguardShowing) unlockedReady() else
                                     lockRecovery.powerRestored(SystemClock.uptimeMillis(), currentFrame(), currentWindow())) },
                             locked = { keyguard?.isKeyguardLocked == true },
                             canRestore = {
@@ -459,7 +483,7 @@ object CarUiCaster {
                                     MapPreview.diagnosticDisplay() === map && displays?.getDisplay(map.id)?.state == Display.STATE_ON &&
                                     lockRecovery.waitingForPower && currentWindow()?.window == MapLockRecovery.Window.MAP
                             },
-                            expectedRecovery = mapRecoveryTarget)
+                            expectedRecovery = mapRecoveryTarget, expectedOutput = output)
                     }
                     if (!blocked && !MapController.mapPausedForLock) {
                         lockRecovery.restored()
@@ -477,7 +501,8 @@ object CarUiCaster {
                 if (action != null && MapController.recoverMapAfterUnlock(action, canStart = {
                         MapPreview.currentProjectionOutput() === output && MapPreview.diagnosticDisplay() === map &&
                             map?.let { displays?.getDisplay(it.id)?.state } == mapPowerState &&
-                            (action == MapUnlockRecovery.Action.OFFER_RETRY || MapPreview.lastCardFrameAtMs() == cardFrame)
+                            (action == MapUnlockRecovery.Action.OFFER_RETRY || MapPreview.lastCardFrameAtMs() == cardFrame) &&
+                            !unlockedReady()
                     }) {
                         active() && id > 0 && displayId == id && MapController.screenCycle == observedCycle &&
                             phoneUnlocked() && MapController.recoveryTarget() == mapRecoveryTarget &&
@@ -586,20 +611,35 @@ object CarUiCaster {
                     mounted?.displayId == id -> home
                     else -> null
                 }
-                if (lockedEncoder == null || userService == null || pageRequest == null) {
+                val lockedInput = lockedEncoder?.encoderSurface
+                if (lockedEncoder == null || lockedInput?.isValid != true || userService == null || pageRequest == null) {
                     lockedFrames.clear()
                 } else {
-                    val target = LockedProjectionProbe.Target(sourcePage, pageRequest, lockedEncoder, mounted, output, privateHome)
-                    fun lockedOutputCurrent() = samePage() && power?.isInteractive == false &&
-                        CarHomeWindow.current === mounted && lockedEncoder.videoBinding === target.binding &&
-                        privateHome === target.presentation && output === MapPreview.currentProjectionOutput() &&
-                        !MapController.mapPausedForLock
+                    // A replacement type 110 can reuse both the encoder and its engine binding.
+                    val stream = LockedFrameCheck.Stream(pipeline.generation, pipeline.rebuilds, lockedInput)
+                    val target = LockedProjectionProbe.Target(sourcePage, pageRequest, lockedEncoder, mounted, output, privateHome, stream)
+                    fun lockedOutputCurrent(): Boolean {
+                        if (!samePage() || power?.isInteractive != false || !lockedEncoder.isRunning) return false
+                        val latest = HyperCarRepo.snapshots.value.pipeline
+                        return stream.matches(latest.generation, latest.rebuilds, lockedEncoder.encoderSurface) &&
+                            lockedInput.isValid && videoOnline(latest, SystemClock.elapsedRealtime()) &&
+                            (!sourcePage.map || MapController.fullscreenEncoder === lockedEncoder) &&
+                            CarHomeWindow.current === mounted && lockedEncoder.videoBinding === target.binding &&
+                            privateHome === target.presentation && output === MapPreview.currentProjectionOutput() &&
+                            !MapController.mapPausedForLock
+                    }
                     if (lockedFrames.poll(target, width, height, ::log, ::lockedOutputCurrent)) {
                         val sampledAt = lockedFrames.sampledAt
+                        val stage = if (lockedFrames.reconnectHome) "reconnect_home" else "redraw"
                         val refreshed = MapController.refreshLockedProjection(target, userService, lockedFrames) {
-                            SystemClock.uptimeMillis() - sampledAt in 0..1_500L && lockedOutputCurrent()
+                            LockedFrameCheck.displaysReady(id, sourcePage.map, output?.display?.id) {
+                                displays?.getDisplay(it)?.state == Display.STATE_ON
+                            } && homeWindow.get()?.let { it.displayId == id && it.screenCycle == observedCycle && it.keyguard } != true &&
+                                lockedOutputCurrent() && SystemClock.uptimeMillis() - sampledAt in 0..1_500L
                         }
-                        log("event=locked_black_recovery displayId=$id map=${sourcePage.map} refreshed=$refreshed")
+                        if (lockedOutputCurrent()) {
+                            log("event=locked_black_recovery displayId=$id map=${sourcePage.map} stage=$stage submitted=$refreshed")
+                        }
                     }
                 }
                 // Observe only the active encoder input. Never block the watchdog, request

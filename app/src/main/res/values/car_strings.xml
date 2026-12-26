@@ -103,6 +103,7 @@
     <string name="car_amap_auto_hint">AMap Auto supports cluster maps and HUD guidance on compatible vehicles. Traffic light countdowns depend on data from AMap Auto.</string>
     <string name="car_amap_auto">AMap Auto</string>
     <string name="car_baidu_maps">Baidu Maps</string>
+    <string name="car_baidu_maps_hint">Cluster maps require a compatible head unit and Shizuku access. For HUD guidance, allow Baidu Maps notifications and grant HyperCar notification access. Guidance requires a turn, remaining trip distance and ETA.</string>
     <string name="car_music_card_mode">Music card</string>
     <string name="car_music_info">Music info</string>
     <string name="car_music_project">Project app</string>

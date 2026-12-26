@@ -361,6 +361,7 @@ class CarWithMapDisplaySelectionTest {
     }
 
     internal class DisplayInfo(@JvmField val ownerPackageName: String?, source: CarWithMapIdentity) {
+        @JvmField var state = 2
         @JvmField val ownerUid = source.ownerUid
         @JvmField val uniqueId = source.uniqueId
         @JvmField val name = source.name

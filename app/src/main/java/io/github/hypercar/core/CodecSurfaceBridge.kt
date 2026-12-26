@@ -238,16 +238,16 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     }
 
     /** Wake a static map when a replacement video stream needs a fresh keyframe. */
-    fun refreshProjectionFrame(run: MapProjectionStatistics.Run, stillCurrent: () -> Boolean) {
+    fun refreshProjectionFrame(run: MapProjectionStatistics.Run, stillCurrent: () -> Boolean,
+                               dispatched: (() -> Unit)? = null): Boolean =
         worker?.post {
             synchronized(this) {
                 // The page or lock state can change while a previous eglSwapBuffers is blocked.
                 if (hasFrame && !projectionRetired && projectionStatistics?.acceptsRefresh(run, stillCurrent) == true) {
-                    renderProjection(overlayChanged = true, refreshRun = run)
+                    renderProjection(overlayChanged = true, refreshRun = run, dispatched = dispatched)
                 }
             }
-        }
-    }
+        } == true
 
     @Synchronized private fun onProjectionFrameAvailable() {
         if (projectionRetired || texture == null || failed) return
@@ -274,7 +274,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
     }
 
     private fun renderProjection(overlayChanged: Boolean, interactive: Boolean = false,
-                                 refreshRun: MapProjectionStatistics.Run? = null) {
+                                 refreshRun: MapProjectionStatistics.Run? = null, dispatched: (() -> Unit)? = null) {
         if (projectionRetired || texture == null || failed) return
         val newFrame = projectionPending
         val hadFrame = hasFrame
@@ -289,6 +289,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             worker?.removeCallbacks(drawPendingProjection)
             projectionPending = false
             if (!draw(now, newFrame, allowUnchangedMap = overlayChanged, projectionRun = run)) return
+            dispatched?.invoke()
             projectionCadence?.presented(now, immediate = overlayChanged || interactive)
             if (newFrame && (!hadFrame || projectionTimestampNs <= 0L || projectionTimestampNs != previousTimestamp)) {
                 touchFramePriority.onPresented(projectionTimestampNs, projectionPendingAtNs, now)
@@ -399,9 +400,16 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         synchronized(frameSignal) { frameSignal.notifyAll() }
     }
 
+    // Baidu can reuse the same producer through a display, engine or grant handoff.
+    // Invalidate only the cluster read, never cancel a pending main-screen draw.
+    @Synchronized fun requireAttachedMapFrame() {
+        clusterSource.retire(System.nanoTime(), requireTimestamp = true)
+        synchronized(frameSignal) { frameSignal.notifyAll() }
+    }
+
     /** True when this bridge owns a live map OES texture that can be sampled for cluster output. */
-    @Synchronized fun hasLiveMapFrame(): Boolean =
-        !projectionRetired && !failed && hasFrame && clusterSource.ready && texture != null &&
+    @Synchronized fun hasLiveMapFrame(frameFloorNs: Long = Long.MIN_VALUE): Boolean =
+        !projectionRetired && !failed && hasFrame && clusterSource.readySince(frameFloorNs) && texture != null &&
             display != EGL14.EGL_NO_DISPLAY && context != EGL14.EGL_NO_CONTEXT && textureId != 0
 
     /**
@@ -424,8 +432,9 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         overlay: Bitmap?,
         overlayVersion: Long,
         clusterMapNight: Boolean,
+        frameFloorNs: Long = Long.MIN_VALUE,
     ): Boolean {
-        if (!hasLiveMapFrame() || !output.isValid) return false
+        if (!hasLiveMapFrame(frameFloorNs) || !output.isValid) return false
         val config = eglConfig ?: return false
         if (clusterSurfaceRef !== output || clusterWindow == EGL14.EGL_NO_SURFACE) {
             if (clusterWindow != EGL14.EGL_NO_SURFACE) {

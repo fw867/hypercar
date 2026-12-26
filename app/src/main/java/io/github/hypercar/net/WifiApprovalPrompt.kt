@@ -47,7 +47,7 @@ internal object WifiApprovalPrompt {
      *
      * Returns a log-safe summary of what was surfaced.
      */
-    suspend fun surfaceAndAwaitForeground(context: Context, ssid: String, timeoutMs: Long): String {
+    suspend fun surfaceAndAwaitForeground(context: Context, ssid: String, timeoutMs: Long, tag: String): String {
         val app = context.applicationContext
         val open = Intent(app, MainActivity::class.java).addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -80,7 +80,7 @@ internal object WifiApprovalPrompt {
                 .setAutoCancel(true)
                 .setTimeoutAfter(60_000)
                 .build()
-            notified = runCatching { manager.notify(NOTIFICATION_ID, notification) }.isSuccess
+            notified = runCatching { manager.notify(tag, NOTIFICATION_ID, notification) }.isSuccess
         }
         // SYSTEM_ALERT_WINDOW (already required for auto-wake) exempts this
         // start from background-activity-launch restrictions on most ROMs.
@@ -95,10 +95,10 @@ internal object WifiApprovalPrompt {
             "foreground_ready=${MainActivity.isResumed} foreground_wait_ms=$waited"
     }
 
-    fun dismiss(context: Context) {
+    fun dismiss(context: Context, tag: String) {
         runCatching {
             context.applicationContext.getSystemService(NotificationManager::class.java)
-                ?.cancel(NOTIFICATION_ID)
+                ?.cancel(tag, NOTIFICATION_ID)
         }
     }
 }

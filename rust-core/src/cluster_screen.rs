@@ -613,6 +613,7 @@ trait MapSource: Send + Sync + 'static {
     fn is_current(&self) -> bool { true }
     fn verification_gate(&self) -> Option<&Arc<tokio::sync::Semaphore>> { None }
     fn verify_write(&self) -> bool { true }
+    fn baidu_window_required(&self) -> bool { false }
     fn supports_card_rebind(&self) -> bool { false }
     fn rebind_card(&self, _card: u64) -> bool { false }
     fn with_current_card<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
@@ -663,6 +664,9 @@ impl MapSource for Encoder {
     fn verification_gate(&self) -> Option<&Arc<tokio::sync::Semaphore>> { self.1.as_ref() }
     fn verify_write(&self) -> bool {
         crate::with_env(|env| env.call_method(self.0.as_obj(), "verifyCardWrite", "()Z", &[])?.z()) == Some(true)
+    }
+    fn baidu_window_required(&self) -> bool {
+        crate::with_env(|env| env.call_method(self.0.as_obj(), "baiduWindowRequired", "()Z", &[])?.z()) == Some(true)
     }
     fn set_presentation(&self, presentation: Presentation) -> bool {
         let [x, y, w, h] = presentation.safe;
@@ -2680,7 +2684,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
                     retirement.wrote_idr = match written {
                         Err(error) if error.get_ref().is_some_and(|cause| cause.is::<InstrumentFirstWriteTimeout>()) &&
                             selection_changed(&rx.borrow()) => false,
-                        result => result.map_err(|error| error.to_string())?,
+                        result => result.map_err(|error| error.to_string())?.written(),
                     };
                     if retirement.wrote_idr {
                         let completed_at = Instant::now();
@@ -2827,24 +2831,31 @@ async fn map_write_allowed(source: &Arc<impl MapSource>, rx: &watch::Receiver<Re
     }
 }
 
+enum MapWrite { Unverified, Checked(bool) }
+
+impl MapWrite {
+    fn written(self) -> bool { matches!(self, Self::Checked(true)) }
+}
+
 async fn send_map_frame(source: &Arc<impl MapSource>, sender: &mut ScreenSender, frame: &[u8], check: crate::rtsp::CheckedWrite<'_>,
-    budget: Duration, rx: &watch::Receiver<Request>, withdrawn: impl Fn(&Request) -> bool) -> io::Result<bool> {
+    budget: Duration, rx: &watch::Receiver<Request>, withdrawn: impl Fn(&Request) -> bool) -> io::Result<MapWrite> {
     let started = Instant::now();
-    if !map_write_allowed(source, rx, budget, &withdrawn).await { return Ok(false); }
+    if !map_write_allowed(source, rx, budget, &withdrawn).await { return Ok(MapWrite::Unverified); }
     let budget = budget.saturating_sub(started.elapsed());
-    if budget.is_zero() { return Ok(false); }
+    if budget.is_zero() { return Ok(MapWrite::Checked(false)); }
     let mut selection = rx.clone();
     let send = sender.send_instrument_map_while(frame, crate::timing::monotonic_nanos()/1000, check, budget);
     tokio::pin!(send);
     tokio::select! {
         biased;
-        result = &mut send => return result,
+        result = &mut send => return result.map(MapWrite::Checked),
         _ = selection.wait_for(withdrawn) => (),
     }
     // Finish a started record if the receiver still reads. A stopped receiver
     // may never drain it. Retire that socket without ever resuming its cipher.
     tokio::time::timeout(STOP_RECORD_DRAIN, send).await
         .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "type111 withdrawn during video write"))?
+        .map(MapWrite::Checked)
 }
 
 async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver<Request>, grant: &Arc<AtomicBool>,
@@ -3184,7 +3195,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     let blank = MapFrame { bytes, options_revision, guidance, sampled_at, keyframe: next_key };
                     let check = |write: &mut dyn FnMut() -> io::Result<usize>| check_frame(write, &blank, true, None, frame_source);
                     blank_written = send_map_frame(&encoder, sender, &blank.bytes, &check, Duration::from_millis(500),
-                        rx, withdrawn).await.map_err(StreamError::VideoWrite)?;
+                        rx, withdrawn).await.map_err(StreamError::VideoWrite)?.written();
                 }
             }
             let render_revision = (options_revision, guidance, next_key);
@@ -3304,13 +3315,30 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             }
             let budget = deadline.map_or(remaining, |at| remaining.min(at.saturating_duration_since(Instant::now())));
             let written = send_map_frame(&encoder, sender, &frame.bytes, &check_live_frame, budget, rx, withdrawn).await;
+            if matches!(&written, Ok(MapWrite::Unverified)) && source_card.is_some() && grant_current() &&
+                encoder.baidu_window_required() {
+                // No bytes attempted. Never retry this image after a missing Baidu window
+                // proof. Share the display-loss deadline until a fresh IDR reaches the peer.
+                if !rebind.carwith {
+                    crate::emit_log(&format!("{log_tag}: Baidu window unverified connection={connection} holding type111 for fresh IDR"));
+                }
+                rebind.carwith = true;
+                rebind.since.get_or_insert(write_started.into());
+                sample = None;
+                needs_idr = true;
+                tokio::select! {
+                    _ = keyframe_requests.wait_for(withdrawn) => break,
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => (),
+                }
+                continue;
+            }
             write_wait += write_started.elapsed();
             let written = match written {
                 Err(error) if error.get_ref().is_some_and(|cause| cause.is::<InstrumentFirstWriteTimeout>()) &&
                     (!before_first_idr_deadline(deadline) || !authorized() || !source_current(frame_source) ||
                         frame.keyframe != rx.borrow().keyframe ||
                         !frame.is_current(rx.borrow().options_revision, map_status().guidance)) => false,
-                result => result.map_err(StreamError::VideoWrite)?,
+                result => result.map_err(StreamError::VideoWrite)?.written(),
             };
             if !written {
                 if frame.expired() {
@@ -6835,6 +6863,80 @@ mod tests {
         assert!(timeout(Duration::from_millis(40), f.car.read(&mut byte)).await.is_err());
         assert!(commands.handle("stopUI", &command(AUX, "")));
         let teardown = timeout(Duration::from_secs(3), read(&mut f.car)).await.unwrap();
+        assert!(teardown.first_line.starts_with("TEARDOWN "));
+        reply(&mut f.car, &teardown, 200, &[]).await;
+        drop(commands);
+        workers.pop().unwrap().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn baidu_window_timeouts_drop_the_sample_and_recover_on_the_original_socket() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{net::TcpListener, time::timeout};
+        struct WindowMap {
+            gate: Arc<tokio::sync::Semaphore>,
+            samples: AtomicUsize,
+        }
+        impl MapSource for WindowMap {
+            fn supports_card_rebind(&self) -> bool { true }
+            fn verification_gate(&self) -> Option<&Arc<tokio::sync::Semaphore>> { Some(&self.gate) }
+            fn baidu_window_required(&self) -> bool { true }
+            fn sample(&self, request: Sample) -> Option<Vec<u8>> {
+                let marker = match request {
+                    Sample::First(_) => 1,
+                    Sample::Next(sync, _) => {
+                        let n = self.samples.fetch_add(1, Ordering::Relaxed);
+                        if n < 3 { 9 } else if sync { 2 } else { 8 }
+                    }
+                    Sample::Clear(_) => 7,
+                };
+                Some([SAMPLE, &[marker]].concat())
+            }
+            fn verify_write(&self) -> bool {
+                if matches!(self.samples.load(Ordering::Relaxed), 1..=3) {
+                    // Three missed 300ms checks exceed the real socket write budget.
+                    // A late success for a discarded sample must not authorize the next.
+                    std::thread::sleep(Duration::from_millis(330));
+                }
+                true
+            }
+        }
+        let (mut f, info, _main, _peer) = fixture_with_live_main(false).await;
+        let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(111)), ("uuid", Value::str(AUX)),
+            ("dataPort", Value::int(video.local_addr().unwrap().port().into())),
+        ])]))]));
+        let mut workers = Vec::new();
+        let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+            |_| true, |_, _, _| Some(WindowMap {
+                gate: Arc::new(tokio::sync::Semaphore::new(1)), samples: AtomicUsize::new(0),
+            }), ready_map);
+        assert!(commands.handle("showUI", &command(AUX, MAP_URL)));
+        let setup = read(&mut f.car).await;
+        let body = bplist::parse(&setup.body).unwrap();
+        let connection = setup_stream::select(&body, 111, false).unwrap()
+            .get("streamConnectionID").and_then(Value::as_int).unwrap();
+        let key = airplay::stream_key(f.session.shared.as_ref().unwrap(), connection as u64);
+        reply(&mut f.car, &setup, 200, &allocated).await;
+        let (mut peer, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+        assert_eq!(read_instrument_packet(&mut peer).await.0[4], 1);
+        for (nonce, marker) in [1, 2].into_iter().enumerate() {
+            // The fixture's one-second frame interval plus three missed checks
+            // exceeds the packet reader's two-second I/O deadline.
+            let (mut video_byte, mut control) = ([0], [0]);
+            tokio::select! {
+                result = timeout(Duration::from_secs(5), peer.peek(&mut video_byte)) => assert_eq!(result.unwrap().unwrap(), 1),
+                _ = f.car.peek(&mut control) => panic!("window query retired a healthy type 111 connection"),
+            }
+            let (header, body) = read_instrument_packet(&mut peer).await;
+            assert_eq!(header[4], 0);
+            let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(nonce as u64), &body, &header).unwrap();
+            assert_eq!(plain[4] & 31, 5);
+            assert_eq!(plain.last(), Some(&marker));
+        }
+        assert!(commands.handle("stopUI", &command(AUX, "")));
+        let teardown = read(&mut f.car).await;
         assert!(teardown.first_line.starts_with("TEARDOWN "));
         reply(&mut f.car, &teardown, 200, &[]).await;
         drop(commands);

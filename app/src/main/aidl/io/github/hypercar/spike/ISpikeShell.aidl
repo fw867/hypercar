@@ -130,4 +130,12 @@ interface ISpikeShell {
     boolean sameShortVideoTarget(IBinder first, IBinder second);
     String restoreCurrentProjectionPower(IBinder owner, int displayId, IMapCardTouchAdmission admission);
     String detachMapSurface(IBinder owner, int displayId, IMapCardTouchAdmission admission);
+    /** Visible guidance fields from the caller's dedicated Baidu map display only. */
+    String readBaiduGuidance(IBinder owner, int displayId);
+    /** Read-only final check of a previously identified Xiaomi CarWith Baidu surface. */
+    boolean matchesCarWithBaiduMap(IBinder owner, in String[] identity);
+    /** Second-stage recovery only for an owned, isolated home display. */
+    String reconnectLockedHomeSurface(IBinder owner, int displayId, in Surface surface, IMapCardTouchAdmission admission);
+    /** Re-submit only the current home or fullscreen map output, without resizing it. */
+    boolean refreshLockedProjectionSurface(IBinder owner, int displayId, in Surface surface, boolean map, IMapCardTouchAdmission admission);
 }

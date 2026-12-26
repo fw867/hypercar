@@ -127,6 +127,8 @@ class Iap2LinkEngine(
             val precedingPeerAcknowledgement: Int? = null,
             val receivedAtMillis: Long = 0,
             val firstIngressAtMillis: Long = receivedAtMillis,
+            /** First byte of this link packet, before reassembly and sequence reordering. */
+            val ingressOrder: Long = 0L,
         ) : Event()
 
         class Dead(
@@ -192,7 +194,8 @@ class Iap2LinkEngine(
     } == true
 
     internal fun socketWriteFinished(ticket: Long, writtenAt: Long?, sourceRevoked: Boolean = false) {
-        if (state == State.DEAD) return
+        if (state == State.DEAD || ticket <= 0L) return
+        diagnostics?.completed(ticket, writtenAt != null)
         if (rfcommWriteFeedback && state == State.NEGOTIATING && synchronizationEcho?.writeTicket == ticket) {
             if (writtenAt != null && syncEchoDeadline == null) syncEchoDeadline = writtenAt + retryTimeoutMillis
             return
@@ -202,6 +205,7 @@ class Iap2LinkEngine(
         if (start != null && start.packet.writeTicket == ticket) {
             pendingStart = null
             val packet = start.packet
+            packet.writeTicket = 0L
             val group = checkNotNull(packet.bulk)
             if (writtenAt == null) {
                 val tail = sendBacklog.filter { it.bulk === group }
@@ -238,6 +242,9 @@ class Iap2LinkEngine(
             return
         }
         unacknowledged.firstOrNull { it.writeTicket == ticket }?.let {
+            // The packet stays in the ACK window, but this write has settled. A duplicate
+            // completion must not clear or reschedule its deadline before the peer ACKs.
+            it.writeTicket = 0L
             val retryDue = it.retryDueAt
             it.retryDueAt = null
             if (retryDue != null && writtenAt != null) it.retransmissions++
@@ -305,8 +312,11 @@ class Iap2LinkEngine(
     private var lastFireAndForgetSequence: Int? = null
     private var lastReceivedInOrder = 0
     private enum class InputLane { EVENT, CONTROL, STANDALONE_EVENT, STANDALONE_CONTROL }
+    // A pending fragment can contain pairing data without an identifiable CSM header.
     private data class Received(val session: Int, val bytes: ByteArray, val acknowledgement: Int?,
-        val receivedAtMillis: Long, val lane: InputLane?, val firstIngressAtMillis: Long)
+        val receivedAtMillis: Long, val lane: InputLane?, val firstIngressAtMillis: Long, val ingressOrder: Long) {
+        override fun toString() = "Received(session=$session, bytes=${bytes.size})"
+    }
     private val outOfOrder = mutableMapOf<Int, Received>()
     val awaitingOrderedControl: Boolean get() = outOfOrder.values.any { it.session == controlSessionId() }
     private var zeroAckGapDeadline: Long? = null
@@ -349,6 +359,13 @@ class Iap2LinkEngine(
 
     /** 诊断：每个入向链路帧的摘要，真车排查用。 */
     var onFrameReceived: ((control: Int, sequence: Int, ack: Int, sessionId: Int, size: Int) -> Unit)? = null
+    private var diagnostics: Iap2LinkDiagnostics? = null
+    internal var onLinkDiagnostic: ((String) -> Unit)?
+        get() = diagnostics?.log
+        set(value) { diagnostics = value?.let(::Iap2LinkDiagnostics) }
+
+    internal fun endLinkDiagnostics(reason: String) { diagnostics?.finish(reason) }
+
     internal var onId9SyncReply: ((String) -> Unit)? = null
     internal var onWifiSynAckConfirmation: ((String) -> Unit)? = null
 
@@ -386,6 +403,9 @@ class Iap2LinkEngine(
     private val trackPacketWrites = socketWriteFeedback || rfcommWriteFeedback
     private val receive = ReceiveBuffer(trackWrittenSynAck = trackPacketWrites, trackFirstIngress = reliableTransport)
     private var controlReceive: ReceiveBuffer? = null
+    // One byte counter across lanes and restarts. OOB diagnostics only, never an ACK or timer.
+    internal var ingressOrder = 0L
+        private set
     private var rfcommControlPrefixOffset: Long? = null
     private var rfcommControlPrefixDeadline = 0L
     private var rfcommFilePrefix = false
@@ -498,6 +518,8 @@ class Iap2LinkEngine(
     ) {
         if (state == State.DEAD) return
         if (bytes.isNotEmpty()) cancelSilentDetect()
+        val ingressBase = ingressOrder
+        ingressOrder += bytes.size
         // A complete reply may arrive between two request fragments on the same
         // socket. Only request streams keep partial link records across callbacks.
         val lane = when {
@@ -524,7 +546,7 @@ class Iap2LinkEngine(
                 return
             }
             val count = minOf(room, bytes.size - offset)
-            input.append(bytes, offset, count, writtenSynAck, receivedAtMillis)
+            input.append(bytes, offset, count, writtenSynAck, receivedAtMillis, ingressBase)
             offset += count
             if (!input.consumeRetiredSuffix()) continue
             while (parseAvailable(input, nowMillis, gapRetries, receivedAtMillis, lane) && state != State.DEAD) {
@@ -534,7 +556,7 @@ class Iap2LinkEngine(
         // RFCOMM writes after ingest. A later frame in this read may already cover the gap
         // or reset the link. Serialize only retries still outstanding in the current window.
         gapRetries?.forEach { packet ->
-            if (state == State.NORMAL && packet in unacknowledged) retransmit(packet, nowMillis)
+            if (state == State.NORMAL && packet in unacknowledged) retransmit(packet, nowMillis, fromEak = true)
         }
         if (rfcommHudWriteFeedback || rfcommWriteFeedback) {
             val offset = if (state == State.NORMAL && (receive.size < 2 || u8(receive[1]) == 0x5a)) {
@@ -882,6 +904,7 @@ class Iap2LinkEngine(
         }
         val writtenSynAck = receive.headWrittenSynAck
         val firstIngressAtMillis = receive.headIngressAtMillis ?: receivedAtMillis
+        val packetOrder = receive.headIngressOrder
         val frame = receive.take(length)
         val payloadWithChecksum = frame.copyOfRange(HEADER_BYTES, length)
         if (payloadWithChecksum.isNotEmpty() && !checksumValid(payloadWithChecksum)) {
@@ -903,6 +926,7 @@ class Iap2LinkEngine(
             nowMillis = nowMillis,
             receivedAtMillis = receivedAtMillis,
             firstIngressAtMillis = firstIngressAtMillis,
+            packetOrder = packetOrder,
             lane = lane,
             writtenSynAck = writtenSynAck,
             gapRetries = gapRetries,
@@ -920,6 +944,7 @@ class Iap2LinkEngine(
 
     private fun restartLink(nowMillis: Long, trigger: String) {
         onLinkRetiring?.invoke()
+        endLinkDiagnostics("link_reset")
         reportDiscardedMfi("link_reset")
         state = State.NEGOTIATING
         passiveNegotiation = true
@@ -971,6 +996,7 @@ class Iap2LinkEngine(
         nowMillis: Long,
         receivedAtMillis: Long,
         firstIngressAtMillis: Long,
+        packetOrder: Long,
         lane: InputLane?,
         writtenSynAck: Long,
         gapRetries: MutableList<Packet>?,
@@ -990,11 +1016,16 @@ class Iap2LinkEngine(
             if (sessionId != 0) return
             if (reliableTransport && control != CONTROL_SYNCHRONIZE &&
                 control != (CONTROL_SYNCHRONIZE or CONTROL_ACKNOWLEDGEMENT)) return
-            val sync = payload?.let { SynchronizationPayload.decode(it) } ?: return
+            val sync = payload?.let { SynchronizationPayload.decode(it) }
+            if (sync == null) {
+                diagnostics?.syn(payload, sequence, control, decoded = false)
+                return
+            }
             // **只有纯 SYN（不带 ACK 位）才回 SYN|ACK**：SYN|ACK 说明对端在回应我们的
             // 发起方 SYN，属于「它已应答」的信号，再回一条就会形成双方互回 SYN|ACK
             // 的无限乒乓（单测暴露：两个引擎互相喂帧时协商永不收敛、CPU 空转）。
             val isPureSyn = (control and CONTROL_ACKNOWLEDGEMENT) == 0
+            if (!isPureSyn) diagnostics?.syn(payload, sequence, control, decoded = true)
             if (!isPureSyn && reliableTransport && passiveNegotiation && acceptWifiSynAckConfirmation) {
                 if (state != State.NEGOTIATING) return
                 val echo = synchronizationEcho ?: return
@@ -1035,6 +1066,7 @@ class Iap2LinkEngine(
                 }
             }
             if (isPureSyn && state == State.NEGOTIATING) {
+                diagnostics?.syn(payload, sequence, control, decoded = true)
                 val firstAdoption = adoptPeerSynchronization(sync)
                 lastReceivedInOrder = sequence
                 // **每次**纯 SYN 都只回一帧 SYN|ACK（不回裸 ACK）：SYN|ACK 自带确认位与
@@ -1096,13 +1128,24 @@ class Iap2LinkEngine(
                     distance in 1 until furthest && distance !in received &&
                         !it.retriedForGap && it.deadlineMillis != null
                 }
+                diagnostics?.eakRx(ack, received.size, reportedWindow, gaps.size)
                 for (missing in gaps) {
                     missing.retriedForGap = true
-                    if (gapRetries != null) gapRetries += missing else retransmit(missing, nowMillis)
+                    if (gapRetries != null) gapRetries += missing else retransmit(missing, nowMillis, fromEak = true)
                     if (isDead) return
                 }
                 drainSendWindow(nowMillis)
+            } else {
+                diagnostics?.ignored(ack, "outside_window")
             }
+        } else if (control == (CONTROL_ACKNOWLEDGEMENT or CONTROL_EXTENDED_ACKNOWLEDGEMENT)) {
+            diagnostics?.ignored(ack, when {
+                sessionId != 0 -> "wrong_session"
+                state != State.NORMAL -> "not_ready"
+                zeroRetryAndAckMode -> "no_ack"
+                payload == null || payload.isEmpty() -> "empty"
+                else -> "stale_ack"
+            })
         }
         val isDataFrame =
             payload != null &&
@@ -1115,7 +1158,7 @@ class Iap2LinkEngine(
             // 序号属于整条链路；控制、EA、文件会话共同推进接收水位后再分派。
             // Early session data cannot bypass the ACK gate above.
             if (sessionId == controlSessionId()) completeNegotiationIfPending(nowMillis)
-            handleData(sequence, payload!!, sessionId, receivedAtMillis, lane, firstIngressAtMillis)
+            handleData(sequence, payload!!, sessionId, receivedAtMillis, lane, firstIngressAtMillis, packetOrder)
         }
     }
 
@@ -1296,13 +1339,17 @@ class Iap2LinkEngine(
         receivedAtMillis: Long,
         lane: InputLane?,
         firstIngressAtMillis: Long,
+        packetOrder: Long,
     ) {
         val distance = sequenceDistance(sequence, lastReceivedInOrder)
         if (distance !in 1..declaredMaxOutgoing) {
             sendAcknowledgement() // 重复或过期：重新确认当前序号
             return
         }
-        if (zeroRetryAndAckMode && sequence in outOfOrder) return
+        if (zeroRetryAndAckMode && sequence in outOfOrder) {
+            diagnostics?.reorder(sequence, lastReceivedInOrder, outOfOrder.keys, duplicate = true, noAck = true)
+            return
+        }
         val singleInOrderFrame = distance == 1 && outOfOrder.isEmpty()
         if (zeroRetryAndAckMode) {
             val deadline = zeroAckGapDeadline
@@ -1317,10 +1364,12 @@ class Iap2LinkEngine(
                 return
             }
         }
-        val received = Received(sessionId, payload, lastSentAcknowledged, receivedAtMillis, lane, firstIngressAtMillis)
+        val received = Received(sessionId, payload, lastSentAcknowledged, receivedAtMillis, lane, firstIngressAtMillis, packetOrder)
         if (distance > 1) {
-            outOfOrder.putIfAbsent(sequence, received)
+            val duplicate = outOfOrder.putIfAbsent(sequence, received) != null
+            diagnostics?.reorder(sequence, lastReceivedInOrder, outOfOrder.keys, duplicate, zeroRetryAndAckMode)
         } else {
+            val bufferedCount = outOfOrder.size
             lastReceivedInOrder = sequence
             deliver(received)
             while (state == State.NORMAL) {
@@ -1329,6 +1378,8 @@ class Iap2LinkEngine(
                 lastReceivedInOrder = next
                 deliver(buffered)
             }
+            if (bufferedCount > outOfOrder.size && state == State.NORMAL)
+                diagnostics?.drain(lastReceivedInOrder, bufferedCount - outOfOrder.size, outOfOrder.size)
         }
         if (state != State.NORMAL) return
         if (outOfOrder.isEmpty()) {
@@ -1345,6 +1396,7 @@ class Iap2LinkEngine(
             val sequences = outOfOrder.keys.sortedBy { sequenceDistance(it, lastReceivedInOrder) }.take(payloadLimit)
             writePacket(ByteArray(sequences.size) { sequences[it].toByte() }, sentSequence,
                 CONTROL_ACKNOWLEDGEMENT or CONTROL_EXTENDED_ACKNOWLEDGEMENT, 0)
+            diagnostics?.eakTx(lastReceivedInOrder, sequences.size, outOfOrder.size)
         }
     }
 
@@ -1356,7 +1408,7 @@ class Iap2LinkEngine(
                 return
             }
             pendingEvents += if (sessionId == controlSessionId()) {
-                Event.Control(payload, acknowledgement, receivedAtMillis, frame.firstIngressAtMillis)
+                Event.Control(payload, acknowledgement, receivedAtMillis, frame.firstIngressAtMillis, frame.ingressOrder)
             } else Event.FileTransfer(payload, receivedAtMillis)
         } else {
             // 上层不消费该会话，仍须累计确认且对重复帧去重，不能让对端窗口被占满。
@@ -1480,7 +1532,7 @@ class Iap2LinkEngine(
         retransmit(next, nowMillis)
     }
 
-    private fun retransmit(next: Packet, nowMillis: Long) {
+    private fun retransmit(next: Packet, nowMillis: Long, fromEak: Boolean = false) {
         if (next.optional && next.retransmissions >= 1) {
             // Artwork has its own bounded business timeout. Its loss must not kill CarPlay.
             unacknowledged.remove(next)
@@ -1500,6 +1552,7 @@ class Iap2LinkEngine(
             next.deadlineMillis = nowMillis + retryTimeoutMillis
         }
         writeDataPacket(next, needsCompletion = trackPacketWrites, cancellable = socketWriteFeedback)
+        if (fromEak) diagnostics?.queued(next.sequence, if (trackPacketWrites) next.writeTicket else 0L)
         updateRetransmitDeadline()
     }
 
@@ -1644,6 +1697,7 @@ class Iap2LinkEngine(
         if (state == State.DEAD) return
         reportDiscardedMfi("link_ended")
         state = State.DEAD
+        endLinkDiagnostics("link_ended")
         outOfOrder.clear()
         zeroAckGapDeadline = null
         markerDeadline = null
@@ -1674,7 +1728,8 @@ class Iap2LinkEngine(
 
     private class ReceiveBuffer(private val trackWrittenSynAck: Boolean, private val trackFirstIngress: Boolean,
         capacity: Int = MAX_PACKET_BYTES + 8) {
-        private class IngressSpan(var endsAt: Long, val writtenSynAck: Long, val receivedAtMillis: Long)
+        private class IngressSpan(var endsAt: Long, val writtenSynAck: Long, val receivedAtMillis: Long,
+                                  val laneOffset: Long)
         private val bytes = ByteArray(capacity)
         private val ingress = ArrayDeque<IngressSpan>()
         private var head = 0
@@ -1686,6 +1741,8 @@ class Iap2LinkEngine(
         val hasPartialInput: Boolean get() = size > 1 || (size == 1 && get(0) == 0xff.toByte())
         val headWrittenSynAck: Long get() = ingress.firstOrNull()?.writtenSynAck ?: 0L
         val headIngressAtMillis: Long? get() = if (trackFirstIngress) ingress.firstOrNull()?.receivedAtMillis else null
+        // RFCOMM has one lane, so its local byte offset already is the global offset.
+        val headIngressOrder: Long get() = offset + (ingress.firstOrNull()?.laneOffset ?: 0L) + 1L
 
         var retiredSuffix = 0
         private val candidateHeaders = ArrayDeque<Long>()
@@ -1741,6 +1798,7 @@ class Iap2LinkEngine(
             count: Int,
             writtenSynAck: Long,
             receivedAtMillis: Long,
+            ingressBase: Long,
         ) {
             source.copyInto(bytes, tail, offset, offset + count)
             tail += count
@@ -1749,10 +1807,12 @@ class Iap2LinkEngine(
                 val synAck = if (trackWrittenSynAck) writtenSynAck else 0L
                 val arrival = if (trackFirstIngress) receivedAtMillis else 0L
                 val end = this.offset + size
+                val laneOffset = ingressBase + offset + count - end
                 val previous = ingress.lastOrNull()
-                if (previous != null && previous.writtenSynAck == synAck && previous.receivedAtMillis == arrival) {
+                if (previous != null && previous.writtenSynAck == synAck && previous.receivedAtMillis == arrival &&
+                    previous.laneOffset == laneOffset) {
                     previous.endsAt = end
-                } else ingress.addLast(IngressSpan(end, synAck, arrival))
+                } else ingress.addLast(IngressSpan(end, synAck, arrival, laneOffset))
             }
         }
 

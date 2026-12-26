@@ -199,7 +199,7 @@ class Iap2Bluetooth internal constructor(
         val thread: Thread,
         val links: LinkDialBudget?,
     ) {
-        val ccncRevision = AtomicLong()
+        val ccncLink = CcncLink()
         val accepted = AtomicLong()
         val rejected = AtomicLong()
         val outboundRetry = ArrayBlockingQueue<Unit>(1)
@@ -307,7 +307,7 @@ class Iap2Bluetooth internal constructor(
         val admittable = current && sessions.admitInbound(acceptedTicket) != null && acceptsTarget
         if (admittable && !(profileId == HeadUnitProfiles.BMW_ID6.id && tag == "BT-MARKER" && isSessionActive)) {
             worker.links?.inbound(peerAddress, carSelection ?: outboundCarSelection())
-            if (ccnc) worker.ccncRevision.incrementAndGet()
+            if (ccnc) worker.ccncLink.restart(peerAddress)
             noteInboundAdmission(arrival)
         }
         if (current) onBluetoothStep(arrival, if (acceptsTarget) BluetoothStep.INBOUND else BluetoothStep.INBOUND_OTHER_TARGET)
@@ -672,6 +672,7 @@ class Iap2Bluetooth internal constructor(
         iap2ServiceCache.clear()
         skippedNoService.clear()
         acceptWorker?.links?.reset()
+        if (ccnc) acceptWorker?.ccncLink?.restart(null)
         releaseSupersededFirstPair()
         // Other admitted sessions stay in place. Cancel an unfinished outbound dial.
         rfcomm.pending.getAndSet(null)?.let(::cancelAdmittedSocket)
@@ -752,7 +753,7 @@ class Iap2Bluetooth internal constructor(
         }
         if (promoted) {
             worker.links?.inbound(peerAddress, outboundCarSelection())
-            if (ccnc) worker.ccncRevision.incrementAndGet()
+            if (ccnc) worker.ccncLink.restart(peerAddress)
             noteInboundAdmission(arrival.copy(uptime = SystemClock.uptimeMillis()))
         }
         cancelBmwProbe("inbound $tag")
@@ -1136,15 +1137,21 @@ class Iap2Bluetooth internal constructor(
     }
 
     @SuppressLint("MissingPermission")
+    private fun ccncTarget(device: BluetoothDevice, peer: String, selection: RfcommCarSelection): Boolean {
+        selection.target?.let { return it.equals(peer, true) }
+        val candidate = autoPeer(device, SettingsStore.isCarPaired(peer))
+        return CcncLink.automaticCar(candidate.copy(cachedIap2 = hasCachedIap2Service(device)))
+    }
+
+    @SuppressLint("MissingPermission")
     private fun refreshCcncBond(worker: AcceptWorker, device: BluetoothDevice, peer: String) {
         val selection = outboundCarSelection() ?: return
         val ticket = sessions.ticket() ?: return
-        if (selection.target != null && !selection.target.equals(peer, true)) return
-        if (selection.target == null && !autoPeer(device, SettingsStore.isCarPaired(peer)).eligible) return
-        val revision = worker.ccncRevision.incrementAndGet()
+        if (!ccncTarget(device, peer, selection) || !selection.isCurrent(outboundCarSelection())) return
+        val revision = worker.ccncLink.restart(peer)
         worker.outboundRetry.offer(Unit)
         val baseline = sessionStartCount
-        fun current() = running && acceptWorker === worker && worker.ccncRevision.get() == revision &&
+        fun current() = running && acceptWorker === worker && worker.ccncLink.revision == revision &&
             sessions.allowsOutbound(ticket) && selection.isCurrent(outboundCarSelection()) &&
             sessionStartCount == baseline && !isSessionActive && !sessionInFlight()
         Thread({
@@ -1183,10 +1190,8 @@ class Iap2Bluetooth internal constructor(
     private fun noteCcncAclConnected(worker: AcceptWorker, device: BluetoothDevice, peer: String) {
         if (acceptWorker !== worker) return
         val selection = outboundCarSelection() ?: return
-        if (selection.target != null && !selection.target.equals(peer, true)) return
-        if (selection.target == null && !autoPeer(device, SettingsStore.isCarPaired(peer)).eligible) return
-        worker.ccncRevision.incrementAndGet()
-        worker.outboundRetry.offer(Unit)
+        if (ccncTarget(device, peer, selection) && selection.isCurrent(outboundCarSelection()) &&
+            worker.ccncLink.connected(peer)) worker.outboundRetry.offer(Unit)
     }
 
     private fun connectLoop(worker: AcceptWorker) {
@@ -1240,7 +1245,9 @@ class Iap2Bluetooth internal constructor(
                         if (linkDial) signalLink(worker, peer, LinkDialBudget.Event.CONNECTED)
                         if (ccnc) noteCcncAclConnected(worker, device, peer)
                     }
-                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> if (linkDial) synchronized(this@Iap2Bluetooth) {
+                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> if (ccnc) {
+                        worker.ccncLink.disconnected(peer)
+                    } else if (linkDial) synchronized(this@Iap2Bluetooth) {
                         if (acceptWorker !== worker) return
                         worker.links?.disconnect(peer)
                         io.github.hypercar.bluetooth.CarProfileGuard.onCorsairDisconnected(peer)
@@ -1317,7 +1324,7 @@ class Iap2Bluetooth internal constructor(
             val explicitTarget = selection.target
             val preferred = preferredProvider()
             val baseline = sessionStartCount
-            val round = fallback?.let { CcncFallback.Round(ticket, selection, stamp.attempt, baseline, worker.ccncRevision.get()) }
+            val round = fallback?.let { CcncFallback.Round(ticket, selection, stamp.attempt, baseline, worker.ccncLink.revision) }
             if (fallback != null && round != null) {
                 val delay = fallback.remaining(round, SystemClock.elapsedRealtime())
                 if (delay > 0 || !fallback.available(round) || sessionInFlight()) {
@@ -1325,11 +1332,13 @@ class Iap2Bluetooth internal constructor(
                     continue
                 }
             }
-            fun current() = running && acceptWorker === worker && !Thread.currentThread().isInterrupted &&
+            fun candidateCurrent(dialling: String?) = running && acceptWorker === worker && !Thread.currentThread().isInterrupted &&
                 sessions.allowsOutbound(ticket) && !isSessionActive && sessionStartCount == baseline &&
                 selection.isCurrent(outboundCarSelection()) &&
-                preferredProvider() == preferred &&
-                (round == null || worker.ccncRevision.get() == round.linkRevision && !sessionInFlight())
+                (if (round == null) preferredProvider() == preferred else
+                    CcncLink.preferenceCurrent(preferred, preferredProvider(), dialling) &&
+                        worker.ccncLink.revision == round.linkRevision && !sessionInFlight())
+            fun current() = candidateCurrent(null)
             // Explicit selections already identify the peer. Read its system bond directly;
             // SDP and the adapter's bonded-device list are only needed for auto discovery.
             val targetDevice = explicitTarget?.let { runCatching { adapter.getRemoteDevice(it) }.getOrNull() }
@@ -1424,12 +1433,14 @@ class Iap2Bluetooth internal constructor(
                 if (fallback != null && round != null) {
                     val present = awaitIap2Service(device, stamp, ::current)
                     if (!fallback.claim(round, SystemClock.elapsedRealtime(), present, ::current)) continue
+                    if (!worker.ccncLink.beginDial(round.linkRevision, device.address)) break
                     log("BT-CCNC: inbound_grace_elapsed=true accessory_sdp=present fallback=1/1 preserve_hfp_a2dp=true")
                 }
                 val socket = tryConnect(device, ticket, worker, selection, restart, stamp,
-                    stillCandidate = { eligible() && current() }) {
+                    stillCandidate = { eligible() && candidateCurrent(if (ccnc) device.address else null) }) {
                     lastFailureAt = SystemClock.elapsedRealtime()
                 }
+                if (round != null) worker.ccncLink.finishDial(round.linkRevision, connected = socket != null)
                 if (socket != null) {
                     connected = socket
                     reconnect = restart
@@ -1447,7 +1458,7 @@ class Iap2Bluetooth internal constructor(
                 }
             }
             if (connected != null) runSession(connected, "BT-C", ticket, socketWorker = worker,
-                outboundSelection = selection, outboundStamp = stamp, reconnect = reconnect)
+                outboundSelection = selection, outboundStamp = stamp, reconnect = reconnect, ccncRound = round)
             // Any SDP work after the last failed dial uses the existing retry interval.
             val retryDelay = if (connected != null) RETRY_DELAY_MILLIS else lastFailureAt?.let {
                 (RETRY_DELAY_MILLIS - (SystemClock.elapsedRealtime() - it)).coerceAtLeast(0)
@@ -1898,6 +1909,7 @@ class Iap2Bluetooth internal constructor(
         outboundStamp: RfcommStamp? = null,
         linkedDial: LinkDialBudget.Link? = null,
         reconnect: T113Reconnect.Round? = null,
+        ccncRound: CcncFallback.Round? = null,
     ) {
         val socket = transport.socket
         val workerEndpoints = Iap2RfcommEndpointState()
@@ -1928,6 +1940,9 @@ class Iap2Bluetooth internal constructor(
                 !running -> "not-running"
                 outboundSelection != null && (socketWorker !== acceptWorker || rfcomm.pending.get() !== transport ||
                     !outboundSelection.isCurrent(outboundCarSelection())) -> "outbound-target-expired"
+                ccncRound != null && (socketWorker?.ccncLink?.revision != ccncRound.linkRevision ||
+                    sessionStartCount != ccncRound.starts || sessionInFlight() || !sessions.allowsOutbound(ticket)) ->
+                    "ccnc-outbound-superseded"
                 linkedDial != null && (socketWorker?.links?.current(linkedDial, outboundCarSelection()) != true ||
                     sessionInFlight()) -> "corsair-link-expired"
                 inboundAt != null && socketWorker != null && generation.get() != socketWorker.generation -> "stale-worker-generation"
@@ -2226,11 +2241,18 @@ private class RfcommLinkChannel(
     private val lock = Any()
     private val openedAt = SystemClock.elapsedRealtime()
     private var socketReadBytes = 0L
+    // The reader can finish a read before acquiring the engine lock. Include those
+    // bytes in the diagnostic boundary without changing the I/O counters or handshake.
+    @Volatile private var readerIngressOrder = 0L
+    @Volatile override var oobIdentificationBoundary = Long.MAX_VALUE
+        private set
+    override var controlIngressOrder = 0L
+        private set
     private var socketWriteBytes = 0L
     private val files = java.util.concurrent.ArrayBlockingQueue<Iap2LinkEngine.Event.FileTransfer>(64)
     val mediaOutput = RfcommMediaOutput(engine, lock, ::workerCanSendLocked,
         Iap2NowPlayingSource::liveTrack, Iap2NowPlayingSource::liveStatus)
-    private val controls = LinkedBlockingQueue<ByteArray?>()
+    private val controls = LinkedBlockingQueue<Iap2LinkEngine.Event.Control>()
     private var readyLatch = CountDownLatch(1)
     @Volatile private var workerGeneration: Long? = null
     // Endpoint commits can hold the application inbox lock. Keep that lock order
@@ -2270,6 +2292,7 @@ private class RfcommLinkChannel(
         engine.onLinkRestart = { trigger ->
             transport.restartEndpointSource()
             linkGeneration++
+            oobIdentificationBoundary = Long.MAX_VALUE
             transport.discardPendingMfiFailure()
             log("LINK: $trigger restart; retain RFCOMM, clear old control queue and sequence/window state")
             readyLatch.countDown()
@@ -2279,6 +2302,7 @@ private class RfcommLinkChannel(
             // Empty payload is an ordered CSM parser boundary, distinct from POISON by identity.
             controls.offer(RESTART)
         }
+        engine.onLinkDiagnostic = { log("LINK: transport=bt $it") }
         engine.onPeerSynchronizationAdopted = { sync ->
             log(
                 "LINK: 采纳对端会话表 maxOutgoing=${sync.maxOutgoing} maxLen=${sync.maxLength} " +
@@ -2286,14 +2310,8 @@ private class RfcommLinkChannel(
             )
         }
         engine.onUnknownSessionData = { sessionId, payload ->
-            // 只 dump 前 96 字节：EA 会话的报文结构（BMW 私有协议）从这几行就能看出
-            // 是 TLV 还是明文文本；ACK 已由链路层回掉，不影响对端窗口。
-            val shown = payload.take(96).joinToString("") { "%02x".format(it) }
-            val tail = if (payload.size > 96) "…" else ""
-            log(
-                "LINK: 会话 $sessionId 数据 ${payload.size}B 已 ACK 未处理（EA/私有通道）=" +
-                    shown + tail,
-            )
+            // A session-table change can leave a pairing fragment without its message header.
+            log("LINK: 会话 $sessionId 数据 ${payload.size}B 已 ACK 未处理（内容已省略）")
         }
         engine.onFrameReceived = { control, sequence, ack, sessionId, size ->
             if (sessionId != 0 && size > 0) peerDataFrames++
@@ -2374,17 +2392,28 @@ private class RfcommLinkChannel(
 
     override fun sendRequestAtBoundary(bytes: ByteArray, awaitAck: Boolean, mfi: Boolean): Long? = synchronized(lock) {
         // The session is the sole consumer. processEventsLocked cannot enqueue between snapshot and send.
-        val pending = controls.sumOf { it?.size?.toLong() ?: 0L }
-        super.sendRequestAtBoundary(bytes, awaitAck, mfi)?.let { pending }
+        val pending = controls.sumOf { it.bytes.size.toLong() }
+        if (mfi) return@synchronized super.sendRequestAtBoundary(bytes, awaitAck, true)?.let { pending }
+        // Only the final 1D00 fragment uses the non-MFi boundary. The send window
+        // may be full, so the diagnostic cutover is at sequence assignment.
+        val generation = linkGeneration
+        oobIdentificationBoundary = Long.MAX_VALUE
+        val sent = sendControlLocked(bytes, awaitAck, 0) {
+            if (generation == linkGeneration) oobIdentificationBoundary = maxOf(engine.ingressOrder, readerIngressOrder)
+        }
+        if (sent) pending else null
     }
 
-    override fun sendHudControl(bytes: ByteArray, awaitAck: Boolean, messageId: Int): Boolean {
-        synchronized(lock) {
-            if (!workerCanSendLocked()) return false
-            val accepted = engine.sendControl(bytes, nowMillis(), awaitAck, hudMessageId = messageId)
-            drainOutputLocked()
-            return accepted
-        }
+    override fun sendHudControl(bytes: ByteArray, awaitAck: Boolean, messageId: Int): Boolean =
+        synchronized(lock) { sendControlLocked(bytes, awaitAck, messageId) }
+
+    private fun sendControlLocked(bytes: ByteArray, awaitAck: Boolean, messageId: Int,
+                                  onSequenceAssigned: ((Int) -> Unit)? = null): Boolean {
+        if (!workerCanSendLocked()) return false
+        val accepted = engine.sendControl(bytes, nowMillis(), awaitAck, hudMessageId = messageId,
+            onSequenceAssigned = onSequenceAssigned)
+        drainOutputLocked()
+        return accepted
     }
 
     override val hasQueuedHudMessages: Boolean get() = synchronized(lock) { engine.hasHudControl }
@@ -2440,7 +2469,9 @@ private class RfcommLinkChannel(
                 Thread.currentThread().interrupt()
                 return null
             }
-        return if (polled == null || polled === POISON || !transport.firstPairTargetIsCurrent) null else polled
+        if (polled == null || polled === POISON || !transport.firstPairTargetIsCurrent) return null
+        controlIngressOrder = polled.ingressOrder
+        return polled.bytes
     }
 
     override fun close() {
@@ -2466,6 +2497,7 @@ private class RfcommLinkChannel(
                     throw IOException("RFCOMM 对端关闭（EOF）")
                 }
                 if (count == 0) continue
+                readerIngressOrder += count
                 firstByte?.received()
                 val ingressSynAck = transport.synchronizationAtRead()
                 transport.setSocketReadPending(true)
@@ -2534,7 +2566,7 @@ private class RfcommLinkChannel(
             val event = engine.pollEvent() ?: return
             when (event) {
                 is Iap2LinkEngine.Event.Control -> {
-                    if (!controls.offer(event.bytes)) {
+                    if (!controls.offer(event)) {
                         engine.feedEof()
                         return
                     }
@@ -2597,6 +2629,7 @@ private class RfcommLinkChannel(
             }
             engine.reportDiscardedMfi(if (isCancelled) "local_cancel" else "transport_ended")
             engine.endHudTrace("transport_ended")
+            engine.endLinkDiagnostics("transport_ended")
             engine.endBootstrapTrace(if (isCancelled) "local_cancel" else "transport_ended")
             files.clear()
             controls.offer(POISON) // 哨兵：唤醒阻塞的接收方（LBQ 不接受 null）
@@ -2616,7 +2649,7 @@ private class RfcommLinkChannel(
         const val FRAME_LOG_LIMIT = 128
 
         /** 链路终结哨兵；真实控制载荷至少包含一段 CSM 帧，不会为空。 */
-        val POISON = ByteArray(0)
-        val RESTART = ByteArray(0)
+        val POISON = Iap2LinkEngine.Event.Control(ByteArray(0))
+        val RESTART = Iap2LinkEngine.Event.Control(ByteArray(0))
     }
 }

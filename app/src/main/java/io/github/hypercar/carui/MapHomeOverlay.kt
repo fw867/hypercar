@@ -39,9 +39,9 @@ internal class MapHomeOverlay(
     val inputSurface get() = bridge.input
     internal val gpuBridge: CodecSurfaceBridge get() = bridge
     fun prioritizeAfterTouch(issuedAtNs: Long) = bridge.prioritizeProjectionAfterTouch(issuedAtNs)
-    fun refreshFrame(current: () -> Boolean = { true }) {
-        val run = performance.currentRun ?: return
-        if (current()) bridge.refreshProjectionFrame(run, current)
+    fun refreshFrame(dispatched: (() -> Unit)? = null, current: () -> Boolean = { true }): Boolean {
+        val run = performance.currentRun ?: return false
+        return current() && bridge.refreshProjectionFrame(run, current, dispatched)
     }
     fun retireFrames() {
         stopPerformanceSampling()

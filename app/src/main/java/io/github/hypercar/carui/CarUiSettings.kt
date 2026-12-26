@@ -119,6 +119,7 @@ object CarUiSettings {
         MapApps.resetLaunchSession()
         io.github.hypercar.navigation.AmapNavigation.clear()
         io.github.hypercar.navigation.GoogleNavigation.clear()
+        io.github.hypercar.navigation.BaiduNavigation.clear()
     }
 
     fun updateDefaultMusicPackage(packageName: String) {

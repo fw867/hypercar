@@ -772,6 +772,36 @@ class CarWithHudTripTest {
         assertEquals(source, join.enrich(source, 1000, 1000, link, 20000, 20000, 20000))
     }
 
+    @Test fun lateLinkNeverReplacesCurrentTurnOrRestartsCancelledGatewayGuidance() {
+        for (path in listOf("generic", "system", "carPlus")) {
+            val car = CarWithNavigationState()
+            val token = car.begin()
+            fun poll(now: Long, start: Long = 1100): NavigationCue? {
+                val trip = CarPlusLinkTrip(link, start, start, now, null, null)
+                return when (path) {
+                    "system" -> car.systemHudSnapshot(now, trip)
+                    "carPlus" -> car.carPlusSnapshot(now, trip, true)
+                    else -> car.snapshot(now, ClusterRouteObservation(link, start, null,
+                        guidanceAt = now, routeGeneration = start), true)
+                }
+            }
+            assertNull(poll(1100))
+            car.update(token, source.copy(maneuver = 7), 1110)
+            assertEquals(7, poll(1120)?.maneuver)
+            assertNull(poll(1120)?.remainingDistanceMeters)
+            car.update(token, source.copy(nextRoad = "新路"), 1130)
+            assertEquals("新路", poll(1140)?.nextRoad)
+            car.update(token, source.copy(state = 0), 1150)
+            assertNull(poll(1160))
+            car.update(token, source, 1200, startsRoute = true)
+            assertNull(poll(1210)?.remainingDistanceMeters)
+            assertEquals(3200L, poll(1250, 1240)?.remainingDistanceMeters)
+            car.reset(token)
+            car.update(token, source, 1300, replaySampledAt = 1270)
+            assertNull(poll(1310, 1240)?.remainingDistanceMeters)
+        }
+    }
+
     @Test fun stateCannotEnrichAReplacementRouteFromThePreviouslyMatchedLinkSnapshot() {
         val state = CarWithNavigationState()
         val token = state.begin()

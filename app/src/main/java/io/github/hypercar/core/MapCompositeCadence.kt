@@ -19,19 +19,37 @@ internal class MapCompositeCadence(fps: Int) {
 }
 
 // Virtual displays normally use a monotonic clock. Allow predicted presentation timestamps.
+private const val MAX_PREDICTION_NS = 50_000_000L
 private fun mapFrameTime(timestampNs: Long, arrivedAtNs: Long) = if (timestampNs > 0L &&
-    timestampNs >= arrivedAtNs - 1_000_000_000L && timestampNs <= arrivedAtNs + 50_000_000L
+    timestampNs >= arrivedAtNs - 1_000_000_000L && timestampNs <= arrivedAtNs + MAX_PREDICTION_NS
 ) timestampNs else arrivedAtNs
 
 /** A reused texture may still contain the previous display, even after a late redraw. */
 internal class ClusterSourceFrame {
     @Volatile private var retiredAt = Long.MIN_VALUE
+    private var attachedAt: Long? = null
     private var lastTimestamp = 0L
     val ready get() = retiredAt == Long.MIN_VALUE
 
-    fun retire(nowNs: Long) { retiredAt = nowNs }
+    fun readySince(floorNs: Long) = ready &&
+        (floorNs == Long.MIN_VALUE || lastTimestamp > floorNs + MAX_PREDICTION_NS)
+
+    fun retire(nowNs: Long, requireTimestamp: Boolean = false) {
+        retiredAt = nowNs
+        attachedAt = nowNs.takeIf { requireTimestamp }
+    }
 
     fun latched(timestampNs: Long, arrivedAtNs: Long) {
+        attachedAt?.let { start ->
+            // An old callback can arrive late, and its producer can have predicted
+            // a future presentation time. Only share pixels demonstrably newer
+            // than this attachment. Untimed producers keep UID-filtered capture.
+            val fresh = timestampNs > start + MAX_PREDICTION_NS &&
+                timestampNs <= arrivedAtNs + MAX_PREDICTION_NS
+            retiredAt = if (fresh) Long.MIN_VALUE else start
+            lastTimestamp = timestampNs
+            return
+        }
         // A pending draw from the previous attachment must not consume the timestamp
         // of the first buffer delivered to the new attachment.
         if (arrivedAtNs <= retiredAt) return

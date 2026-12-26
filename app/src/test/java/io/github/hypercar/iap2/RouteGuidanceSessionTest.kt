@@ -1,6 +1,8 @@
 package io.github.hypercar.iap2
 
 import io.github.hypercar.navigation.AmapAutoNavigationState
+import io.github.hypercar.navigation.BaiduGuidance
+import io.github.hypercar.navigation.BaiduRoute
 import io.github.hypercar.navigation.HudSignal
 import io.github.hypercar.navigation.AmapTrafficSignal
 import io.github.hypercar.R
@@ -235,6 +237,41 @@ class RouteGuidanceSessionTest {
         assertEquals(listOf(0x5204, 0x5202, 0x5201), frames.getValue(44).map { it.messageId })
         assertEquals(2, Iap2Csm.parseParams(frames.getValue(44).first().body).count { it.id == 2 })
     }
+    @Test fun baiduManeuverRequiresMatchingTripBeforePublishingToHud() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        val turn = BaiduGuidance.parse(listOf("300米 左转", "进入建设路"), 1_000)!!
+        assertTrue(session.updates(0, true, turn).none { it.messageId == 0x5202 })
+        val complete = BaiduGuidance.enrich(turn, mapOf(
+            "nsdk_rg_v2_guide_panel_dist" to "300米",
+            "nsdk_rg_v2_guide_panel_next_road_name" to "建设路",
+            "bnav_rg_toolbox_remain_time_and_dist" to "4.3公里 13分钟",
+        ), 1_000)!!
+        val frames = session.updates(1_000, true, complete)
+        assertEquals(listOf(0x5202, 0x5201), frames.map { it.messageId })
+        assertArrayEquals(byteArrayOf(1), fields(frames.first())[3])
+        val status = fields(frames.last())
+        assertArrayEquals(byteArrayOf(1), status[1])
+        assertEquals(4_300, java.nio.ByteBuffer.wrap(status.getValue(7)).int)
+        assertEquals(1_780L, java.nio.ByteBuffer.wrap(status.getValue(5)).long)
+        val stop = session.updates(2_000, true, null).single()
+        assertArrayEquals(byteArrayOf(0), fields(stop)[1])
+    }
+
+    @Test fun identicalBaiduTurnAfterReplanCannotStartThePreviousHudWrite() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        val route = BaiduRoute()
+        val cue = BaiduGuidance.parse(listOf("300米 左转", "进入建设路", "4.3公里 13分钟"), 1_000)!!
+        route.post("a", 100, cue, 1)
+        val old = session.queuedUpdates(2, true, route.snapshot(2), liveCue = { true to route.snapshot(10) })
+        assertEquals(listOf(0x5202, 0x5201), old.map { it.frame.messageId })
+        assertTrue(old.all { it.canStart() })
+        route.post("a", 101, BaiduGuidance.parse(listOf("正在重新规划路线"), 1_001), 3)
+        route.post("a", 102, cue, 4)
+        assertTrue(old.none { it.canStart() || it.liveSourceAllowsFirstWrite?.invoke() == true })
+    }
+
     @Test fun sharedHudRequiresBothTripFieldsAndOnlyResendsDescriptionWhenNeeded() {
         val session = RouteGuidanceSession {}
         session.handle(start(42))

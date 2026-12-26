@@ -150,7 +150,9 @@ private fun CarHomeContent(
         Modifier.absoluteOffset(rect.x.toDp(), rect.y.toDp())
             .requiredSize(rect.width.toDp(), rect.height.toDp()).clipToBounds()
     }
-    val music by MusicBridge.state.collectAsStateWithLifecycle()
+    // HomeSplitRow subcomposes its children. Keep the player, artwork and actions
+    // on the same snapshot even if another session takes over before measurement.
+    val music = MusicBridge.state.collectAsStateWithLifecycle().value
     val selectedPlayer by MusicBridge.preferredPlayer.collectAsStateWithLifecycle()
     var apps by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
@@ -1268,17 +1270,8 @@ private fun MusicCard(
             }
         }
       } else {
-        // Players can update a mutable bitmap in place. Rebind both the sharp
-        // image and the sampled glass together, but keep them across lyric toggles.
         val etched = cover != null && !showLyrics
-        val contrast = key(cover, music.artworkGeneration) {
-            val sample = rememberGlassSample(cover, 14)
-            val tones = rememberCoverContrast(sample, themeDark)
-            if (cover != null) {
-                MusicCardGlass(cover, sample, showLyrics, if (etched) tones.detailsDark else themeDark)
-            }
-            tones
-        }
+        val contrast = MusicCardBackdrop(cover, music.artworkGeneration, showLyrics, themeDark)
         val dark = if (etched) contrast.detailsDark else themeDark
         val headerDark = if (etched) contrast.headerDark else themeDark
         val ink = if (dark) White else Color(0xFF1B1730)

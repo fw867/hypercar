@@ -103,6 +103,7 @@
     <string name="car_amap_auto_hint">高德车机版支持仪表地图和 HUD 导航，需车机支持。红绿灯倒计时以高德实际提供的数据为准。</string>
     <string name="car_amap_auto">高德车机版</string>
     <string name="car_baidu_maps">百度地图</string>
+    <string name="car_baidu_maps_hint">仪表地图需车机支持和 Shizuku 授权。使用 HUD 还需允许百度地图发送通知，并授予 HyperCar「通知使用权」。转向、全程剩余距离和预计到达时间齐全时才显示提示。</string>
     <string name="car_music_card_mode">音乐卡内容</string>
     <string name="car_music_info">原生信息卡</string>
     <string name="car_music_project">投屏应用</string>

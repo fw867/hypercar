@@ -75,6 +75,10 @@ interface Iap2LinkChannel {
     /** 取下一个控制载荷；空数组表示同一传输上的链路重建边界，null 表示超时或结束。 */
     fun recvControl(timeoutMillis: Long): ByteArray?
 
+    /** Diagnostic only. Zero means the channel has no physical ordering metadata. */
+    val controlIngressOrder: Long get() = 0L
+    val oobIdentificationBoundary: Long get() = 0L
+
     val isAlive: Boolean
 
     /** 传输层保留的关闭原因；不包含认证报文或密钥。 */
@@ -176,10 +180,12 @@ class Iap2SenderSession internal constructor(
 ) {
     internal val deviceUuidLink = Iap2DeviceUuid.link()
     private var parser = Iap2Csm.Parser()
+    private var pendingOobOrder = 0L
+    // Count both parsed and queued bytes before the final fragment of StartIdentification.
+    private var identificationStart = Long.MAX_VALUE
     private inner class VisteonV1Replies {
         // Before a request is sent no frame can be its reply. Offsets count from this link's first byte.
         private var challengeStart = Long.MAX_VALUE
-        private var identificationStart = Long.MAX_VALUE
 
         fun sendRequest(part: ByteArray, awaitAck: Boolean, challenge: Boolean): Boolean {
             // Include unread RFCOMM payloads but never a reply queued by the send itself.
@@ -235,6 +241,7 @@ class Iap2SenderSession internal constructor(
         observeCalls = { callStateSource?.setSubscribed(it) },
         phoneLists = Iap2AndroidPhoneLists.session(context, ::canSendPhoneLists))
     @Volatile private var phaseName = "IDLE"
+    private val oob = OobPairingDiagnostics("bt", log)
     private val confirmsCredentialIdentification: Boolean
         get() = profile.id == HeadUnitProfiles.BMW_ID6.id || profile.id == HeadUnitProfiles.BMW_ID9.id
     private var phaseStarted = nanoTime()
@@ -310,8 +317,7 @@ class Iap2SenderSession internal constructor(
     }
     private var pokeCount = 0
 
-    /** 已 dump 过原始体的消息 id（每个 id 一次，未知消息的报文结构只能靠它定谳）。 */
-    private val bodyDumped = HashSet<Int>()
+    private val loggedFrameSizes = HashSet<Int>()
 
     /** 车机最近一次识别结果（保活期重探按能力清单决定发哪条，不能硬塞）。 */
     @Volatile private var peerIdentification: Iap2Messages.Identification? = null
@@ -320,7 +326,6 @@ class Iap2SenderSession internal constructor(
     private var verifiedAppsV1Required = false
     @Volatile private var linkGeneration = 0L
     @Volatile private var endpointGeneration = channel.endpointGeneration(linkGeneration)
-    private var id9IdentificationStart = Long.MAX_VALUE
     private var latestId9Frame: Iap2Csm.Frame? = null
     private var bringUpTimeoutMillis = 60_000L
 
@@ -351,9 +356,6 @@ class Iap2SenderSession internal constructor(
 
         /** 0xEA00 没被 0xEA03 确认时最多补开几轮（再多会变成骚扰车机）。 */
         const val EA_REOPEN_ATTEMPTS = 6
-
-        /** 未知消息体 dump 上限（够看清 TLV 结构，又不刷屏）。 */
-        const val BODY_DUMP_BYTES = 256
 
         /** 初次等待 0x6800 StartHID 的窗口；媒体组件在完整会话期持续处理。 */
         const val HID_WAIT_NANOS = 1_500_000_000L
@@ -973,8 +975,7 @@ class Iap2SenderSession internal constructor(
             if (bmwCredentialRecovery != null && pendingFrames.isEmpty() && receivedFrames.isEmpty()) {
                 pokeWhileWaiting()
             }
-            // 未知消息的报文结构只能靠原始体定谳；每个 id 只 dump 一次
-            dumpBodyOnce(frame)
+            logFrameSizeOnce(frame)
             if (frame.messageId == lastLoggedId) {
                 repeatCount++
                 if (repeatCount % 100 != 0) continue
@@ -993,19 +994,11 @@ class Iap2SenderSession internal constructor(
         log("SESSION 保活结束（链路断开）")
     }
 
-    /** 每个消息 id 的原始体只记一次（车机私有消息的结构/长度只能靠它定谳）。 */
-    private fun dumpBodyOnce(frame: Iap2Csm.Frame) {
-        if (frame.messageId == Iap2MessageIds.CARPLAY_START_SESSION ||
-            frame.messageId == Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION) return
-        if (frame.messageId in 0x4154..0x4156 || frame.messageId in 0xfffa..0xfffc) return
-        if (!bodyDumped.add(frame.messageId)) return
-        if (frame.body.isEmpty()) return
-        val shown = if (frame.body.size <= BODY_DUMP_BYTES) frame.body else frame.body.copyOf(BODY_DUMP_BYTES)
-        val truncated = if (frame.body.size > shown.size) "（前 ${shown.size}/${frame.body.size} 字节）" else ""
-        log(
-            "iap2 0x${frame.messageId.toString(16).padStart(4, '0')} 原始体$truncated=" +
-                shown.joinToString("") { "%02x".format(it) },
-        )
+    // After a reset an orphaned fragment can look like another CSM header. Never dump its bytes.
+    private fun logFrameSizeOnce(frame: Iap2Csm.Frame) {
+        if (Iap2MessageIds.sensitiveBody(frame.messageId)) return
+        if (frame.body.isEmpty() || !loggedFrameSizes.add(frame.messageId)) return
+        log("iap2 0x${frame.messageId.toString(16).padStart(4, '0')} bytes=${frame.body.size}")
     }
 
     /**
@@ -1278,7 +1271,7 @@ class Iap2SenderSession internal constructor(
                 "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
                     "(${Iap2MessageIds.nameOf(frame.messageId)})，非预期，暂存待后续消费",
             )
-            dumpBodyOnce(frame)
+            logFrameSizeOnce(frame)
             pendingFrames += frame
             if (pendingFrames.size > maxPendingFrames) pendingFrames.removeFirst()
         }
@@ -1895,12 +1888,15 @@ class Iap2SenderSession internal constructor(
             val sent = when (messageId) {
                 Iap2MessageIds.MFI_REQUEST_CHALLENGE ->
                     replies?.sendRequest(part, awaitAck, challenge = true) ?: channel.sendMfiControl(part, awaitAck)
-                Iap2MessageIds.START_IDENTIFICATION ->
-                    if (profile.id == HeadUnitProfiles.BMW_ID9.id && end == frame.size) {
+                Iap2MessageIds.START_IDENTIFICATION -> when {
+                    replies != null -> replies.sendRequest(part, awaitAck, challenge = false)
+                    end < frame.size -> channel.sendControl(part, awaitAck)
+                    else -> {
                         val pending = channel.sendRequestAtBoundary(part, awaitAck, false)
-                        if (pending != null) id9IdentificationStart = parser.receivedBytes + pending
+                        if (pending != null) identificationStart = parser.receivedBytes + pending
                         pending != null
-                    } else replies?.sendRequest(part, awaitAck, challenge = false) ?: channel.sendControl(part, awaitAck)
+                    }
+                }
                 Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED -> channel.sendMfiResult(part, awaitAck)
                 0x5201, 0x5202, 0x5204 -> channel.sendHudControl(part, awaitAck, messageId)
                 else -> channel.sendControl(part, awaitAck)
@@ -2014,9 +2010,7 @@ class Iap2SenderSession internal constructor(
                 "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
                     "(${Iap2MessageIds.nameOf(frame.messageId)})，非预期，暂存待后续消费",
             )
-            // bring-up 期间的非预期消息（BMW 0x4C00/0xAE00/0xEA03..）也要留原始体：
-            // 车机若在识别后立刻把凭据塞进私有消息，日志里只有长度是查不出结构的。
-            dumpBodyOnce(frame)
+            logFrameSizeOnce(frame)
             stashPendingFrame(frame)
         }
     }
@@ -2127,18 +2121,38 @@ class Iap2SenderSession internal constructor(
                 continue
             }
             if (bytes.isEmpty()) throw LinkRestart()
+            // A reassembled CSM may span link frames delivered out of physical
+            // arrival order. A tail received early must not adopt a later identity.
+            val previous = parser.pendingFrameOffset
+            val ingress = channel.controlIngressOrder
+            fun orderOf(offset: Long): Long {
+                val current = if (ingress > 0L) ingress else offset + 1L
+                return if (offset == previous) minOf(pendingOobOrder, current) else current
+            }
             parser.offerWithOffsets(bytes) { frame, offset ->
+                // A DETECT can retire this read while an earlier frame is being handled.
+                ensureCurrentLink()
                 // MFi can defer a valid update and discard a later malformed one.
                 // Revoke in wire order, before either frame reaches those queues.
                 if (frame.messageId == Iap2MessageIds.IDENTIFICATION_INFORMATION &&
                     profile.id == HeadUnitProfiles.BMW_ID9.id) {
                     endpointGeneration.invalidateId9Model()
-                    latestId9Frame = frame.takeIf { offset >= id9IdentificationStart }
+                    latestId9Frame = frame.takeIf { offset >= identificationStart }
                 }
                 if (visteonReplies?.arrivedEarly(frame.messageId, offset) == true) {
                     log("VISTEON-AUTH: ignored 0x${frame.messageId.toString(16)} started before request")
                     return@offerWithOffsets
                 }
+                // MFi may defer identification. Observe in wire order so a following OOB
+                // frame uses this declaration, without queuing its payload or replying.
+                if (frame.messageId == Iap2MessageIds.IDENTIFICATION_INFORMATION) {
+                    // A v1 declaration can straddle 1D00. Preserve its existing ACK policy
+                    // without adopting OOB flags that predate the current request.
+                    val order = orderOf(offset)
+                    if (offset >= identificationStart && order > channel.oobIdentificationBoundary) {
+                        oob.identify(Iap2Messages.parseIdentification(frame.body), order)
+                    }
+                } else if (oob.observe(frame, phaseName, orderOf(offset))) return@offerWithOffsets
                 if (tracedReceivedFrames++ < 192) {
                     log("RX phase=$phaseName id=0x${frame.messageId.toString(16)} bytes=${frame.body.size}（不记录凭据/签名内容）")
                 } else if (tracedReceivedFrames == 193) {
@@ -2146,12 +2160,15 @@ class Iap2SenderSession internal constructor(
                 }
                 receivedFrames += frame
             }
+            pendingOobOrder = parser.pendingFrameOffset?.let(::orderOf) ?: 0L
         }
     }
 
     private fun resetBusinessLink() {
+        oob.reset()
+        pendingOobOrder = 0L
         latestId9Frame = null
-        id9IdentificationStart = Long.MAX_VALUE
+        identificationStart = Long.MAX_VALUE
         parser = Iap2Csm.Parser()
         visteonReplies = null
         pendingHudStopOffset = null
@@ -2323,7 +2340,8 @@ class Iap2SenderSession internal constructor(
                     (ident.declaresSend(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION)?.let { if (it) "会发" else "不发" } ?: "未知"),
             )
         }
-        log("iap2 0x1d01 原始体=" + frame.body.joinToString("") { "%02x".format(it) })
+        log("iap2 0x1d01 bytes=${frame.body.size} complete=${ident.completeIdentification} " +
+            "bluetoothComponents=${ident.bluetoothComponents.size}")
     }
 
     private fun remainingMillis(deadlineNanos: Long): Long {

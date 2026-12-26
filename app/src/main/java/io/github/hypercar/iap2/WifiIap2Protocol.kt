@@ -156,6 +156,8 @@ internal class WifiIap2Protocol(
     private val deferredIdentifications = ArrayDeque<Iap2Messages.Identification>()
     private var awaitingPostAuthIdentification = false
     private var identificationRequestSequence: Int? = null
+    private var oobRequestBoundary = Long.MAX_VALUE
+    private var pendingControlIngressOrder = 0L
     private var pendingControlAcknowledgement: Int? = null
     private var pendingControlStart = 0L
     private var pendingControlArrival = 0L
@@ -236,6 +238,7 @@ internal class WifiIap2Protocol(
     }
     private val seen = mutableSetOf<Int>()
     private val unknown = mutableSetOf<Int>()
+    private val oob = OobPairingDiagnostics("wifi", log)
     val ready: Boolean get() = phase == "READY" && !failed && (readyReported || engine.queuedControlPackets == 0)
     private var readyReported = false
     private var nativeBarrierObserved = false
@@ -306,6 +309,8 @@ internal class WifiIap2Protocol(
             deferredIdentifications.clear()
             awaitingPostAuthIdentification = false
             identificationRequestSequence = null
+            oobRequestBoundary = Long.MAX_VALUE
+            pendingControlIngressOrder = 0L
             pendingControlAcknowledgement = null
             pendingControlStart = 0L
             pendingControlArrival = 0L
@@ -325,8 +330,10 @@ internal class WifiIap2Protocol(
             retriedCertificate = false
             seen.clear()
             unknown.clear()
+            oob.reset()
         }
         // Metadata only: never log CSM certificate/challenge/signature payloads.
+        engine.onLinkDiagnostic = { log("LINK transport=wifi $it") }
         engine.onFrameReceived = { ctl, seq, ack, session, size -> trace("RX", ctl, seq, ack, session, size) }
         engine.onId9SyncReply = { sessions ->
             if (tracedFrames <= 128) log("LINK ID9 SYN|ACK reply_sessions=$sessions")
@@ -425,9 +432,11 @@ internal class WifiIap2Protocol(
         callCommandGeneration = null
         revokeDestinationTransport()
         deferredIdentifications.clear()
+        oob.reset()
         subscriptions.reset()
         location.reset()
         engine.endHudTrace("transport_ended")
+        engine.endLinkDiagnostics("transport_ended")
     }
 
     fun revokeDestinationTransport() {
@@ -602,6 +611,12 @@ internal class WifiIap2Protocol(
         val previousStart = pendingControlStart
         val previousArrival = pendingControlArrival
         val previousIngressStart = pendingCallCommandIngressStart
+        val previousOrder = pendingControlIngressOrder
+        // Arrival order spans both RTSP readers. An earlier tail may have waited in
+        // the sequence gap buffer, even when all arrivals have the same timestamp.
+        fun ingressOrder(offset: Long): Long = if (offset == previousOffset) {
+            minOf(previousOrder, event.ingressOrder)
+        } else event.ingressOrder
         fun start(offset: Long): Long = if (offset == previousOffset) previousStart else event.receivedAtMillis
         fun ingressStart(offset: Long): Long = if (offset == previousOffset) {
             minOf(previousIngressStart, event.firstIngressAtMillis)
@@ -611,7 +626,7 @@ internal class WifiIap2Protocol(
         parser.offerWithOffsets(event.bytes) { frame, offset ->
             // Correlate a split frame with the ACK that accompanied its first fragment.
             val acknowledgement = if (offset == previousOffset) previousAcknowledgement else event.precedingPeerAcknowledgement
-            handle(frame, acknowledgement, completion(offset), start(offset), ingressStart(offset))
+            handle(frame, acknowledgement, completion(offset), start(offset), ingressStart(offset), ingressOrder(offset))
         }
         pendingControlAcknowledgement = parser.pendingFrameOffset?.let { offset ->
             if (offset == previousOffset) previousAcknowledgement else event.precedingPeerAcknowledgement
@@ -619,6 +634,7 @@ internal class WifiIap2Protocol(
         pendingControlStart = parser.pendingFrameOffset?.let(::start) ?: 0L
         pendingControlArrival = parser.pendingFrameOffset?.let(::completion) ?: 0L
         pendingCallCommandIngressStart = parser.pendingFrameOffset?.let(::ingressStart) ?: 0L
+        pendingControlIngressOrder = parser.pendingFrameOffset?.let(::ingressOrder) ?: 0L
     }
 
     private fun updateDestinationFragments(linkOffsets: List<Long>) {
@@ -696,7 +712,7 @@ internal class WifiIap2Protocol(
     }
 
     private fun handle(frame: Iap2Csm.Frame, acknowledgement: Int?, completedAtMillis: Long, startedAtMillis: Long,
-        firstIngressAtMillis: Long) {
+        firstIngressAtMillis: Long, ingressOrder: Long) {
         if (failed || authenticationFailure != null) return
         val id = frame.messageId
         val handshakeResponse = when (phase) {
@@ -710,6 +726,7 @@ internal class WifiIap2Protocol(
             return
         }
         lastReceivedMessage = id
+        if (oob.observe(frame, phase, ingressOrder)) return
         if (id == 0x415a && !callControlEnabled) log("CALL-DIAL: id=0x415a result=control_disabled")
         if (callControlEnabled && Iap2CallCommand.handles(id)) {
             val generation = callCommandGeneration
@@ -770,8 +787,8 @@ internal class WifiIap2Protocol(
         if (handled) return
         when (id) {
             0x1d01 -> when (phase) {
-                "IDENTIFICATION", "READY" -> acceptIdentification(frame.body, acknowledgement)
-                "CERTIFICATE", "CHALLENGE", "POST_AUTH" -> deferIdentification(frame.body)
+                "IDENTIFICATION", "READY" -> acceptIdentification(frame.body, acknowledgement, ingressOrder)
+                "CERTIFICATE", "CHALLENGE", "POST_AUTH" -> deferIdentification(frame.body, ingressOrder)
             }
             0xaa06 -> if (phase == "CERTIFICATE" && !retriedCertificate) {
                 retriedCertificate = true
@@ -855,13 +872,23 @@ internal class WifiIap2Protocol(
     private fun requestIdentification(postAuth: Boolean = false) {
         awaitingPostAuthIdentification = postAuth
         identificationRequestSequence = null
+        oobRequestBoundary = Long.MAX_VALUE
         phase = "IDENTIFICATION"
         deadline = now + 15_000
         send(0x1d00)
     }
 
-    private fun deferIdentification(body: ByteArray) {
+    private fun observeOobDeclaration(peer: Iap2Messages.Identification, ingressOrder: Long) {
+        // A cumulative ACK can advance on the other reader while a link packet is
+        // incomplete. Only restrict diagnostics here, not the peer's normal 1D02.
+        if (ingressOrder > oobRequestBoundary) oob.identify(peer, ingressOrder)
+    }
+
+    private fun deferIdentification(body: ByteArray, ingressOrder: Long) {
         val peer = Iap2Messages.parseIdentification(body)
+        // OOB diagnostics follow CSM order even when MFi defers the 1D02 reply.
+        // In control v1 the solicited identity still has to arrive after 1D00.
+        if (identification != null) observeOobDeclaration(peer, ingressOrder)
         if (body.isEmpty() || !peer.validMessageLists) return
         if (deferredIdentifications.size >= 64) {
             fail("too many identification updates during authentication")
@@ -903,7 +930,7 @@ internal class WifiIap2Protocol(
         if (serialSupported) send(0xaa00, Iap2Csm.param(0, ByteArray(0))) else send(0xaa00)
     }
 
-    private fun acceptIdentification(body: ByteArray, acknowledgement: Int?) {
+    private fun acceptIdentification(body: ByteArray, acknowledgement: Int?, ingressOrder: Long) {
         val peer = Iap2Messages.parseIdentification(body)
         val requestAcknowledged = identificationRequestSequence?.let { request ->
             acknowledgement != null && ((acknowledgement - request) and 255) < 128
@@ -918,6 +945,7 @@ internal class WifiIap2Protocol(
             return
         }
         if (!peer.validMessageLists) {
+            observeOobDeclaration(peer, ingressOrder)
             if (phase != "READY" && !bmwId85 && engine.controlSessionVersion == 1 && !peer.completeIdentification) {
                 fail("invalid identification parameters")
             } else if (unknown.add(Iap2MessageIds.IDENTIFICATION_INFORMATION)) {
@@ -927,6 +955,7 @@ internal class WifiIap2Protocol(
         }
         send(0x1d02)
         if (failed) return
+        observeOobDeclaration(peer, ingressOrder)
         awaitingPostAuthIdentification = false
         identificationRequestSequence = null
         declareBluetoothUpdateSupport(peer)
@@ -1034,7 +1063,10 @@ internal class WifiIap2Protocol(
                     challengeSequence = sequence
                     log("AUTH AA02 final_seq=$sequence")
                 }
-                id == 0x1d00 && awaitingPostAuthIdentification -> { sequence -> identificationRequestSequence = sequence }
+                id == 0x1d00 -> { sequence ->
+                    oobRequestBoundary = engine.ingressOrder
+                    if (awaitingPostAuthIdentification) identificationRequestSequence = sequence
+                }
                 else -> null
             }
             val onWritten: (() -> Unit)? = if (requireBmwChallengeProof && id == 0xaa02 && end == frame.size) {
@@ -1085,6 +1117,7 @@ internal class WifiIap2Protocol(
         failed = true
         callCommandGeneration = null
         deferredIdentifications.clear()
+        oob.reset()
         destinationTarget = null
         destination.reset()
         location.reset()

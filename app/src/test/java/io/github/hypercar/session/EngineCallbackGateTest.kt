@@ -77,6 +77,10 @@ class EngineCallbackGateTest {
                 }
             }
             assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            // Shell/UI admission checks must remain available during delivery while
+            // actually replacing the engine must still wait for that delivery to end.
+            val check = executor.submit<Boolean> { gate.isCurrent(old) }
+            assertTrue(check.get(1, java.util.concurrent.TimeUnit.SECONDS))
             val next = executor.submit<Long> { gate.begin() }
             assertThrows(java.util.concurrent.TimeoutException::class.java) {
                 next.get(100, java.util.concurrent.TimeUnit.MILLISECONDS)

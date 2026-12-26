@@ -3,6 +3,7 @@ package io.github.hypercar.carui
 import android.content.Context
 import android.os.SystemClock
 import io.github.hypercar.R
+import kotlinx.coroutines.delay
 
 enum class MapPresentation(val mode: Int) { CARD(2), FULLSCREEN(1) }
 
@@ -41,12 +42,20 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
     YANDEX("yandex", R.string.car_yandex_navi, "ru.yandex.yandexnavi");
 
     internal val supportsAmapOutputs: Boolean get() = this == AMAP || this == AMAP_AUTO
-    internal fun instrumentSource(nativeLayout: Boolean) = this == AMAP_AUTO || this == AMAP && nativeLayout
+    internal val supportsInstrumentMap: Boolean get() = supportsAmapOutputs || this == BAIDU
+    internal fun instrumentSource(nativeLayout: Boolean) = this == AMAP_AUTO || supportsInstrumentMap && nativeLayout
     internal val usesCarInterface: Boolean get() = this == AMAP || this == BAIDU
 
-    // Amap handles its own map palette, including its native night rendering.
+    // Both UCar activities use the native palette. Baidu's welcome screen can
+    // succeed on the wrong display, so wait for this attachment's task check.
+    internal fun acceptsUcarNight(nativeLayout: Boolean, baidu: BaiduMapAccess?) = nativeLayout && when (this) {
+        AMAP -> baidu == null
+        BAIDU -> baidu?.confirmed == true && baidu.current()
+        else -> false
+    }
+
     internal fun needsNightShade(night: Boolean?) =
-        this != AMAP && this != AMAP_AUTO && night == true
+        !usesCarInterface && this != AMAP_AUTO && night == true
 
     // AMap's activity relaunches on a density change, even when Android keeps its task ID.
     internal fun projectionDensityDpi(defaultDpi: Int, canvasHeight: Int, liveDpi: Int? = null): Int {
@@ -82,6 +91,7 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
     companion object {
         /** 高德车机版主界面。 */
         internal const val AUTO_MAIN_ACTIVITY = "com.autonavi.amapauto.MainMapActivity"
+        internal const val BAIDU_MAP_ACTIVITY = "com.baidu.hicar.HiCarMapsActivity"
         /** Yandex 导航主界面（其 LAUNCHER filter 不含 CATEGORY_DEFAULT，需显式组件启动）。 */
         internal const val YANDEX_MAIN_ACTIVITY = "ru.yandex.yandexnavi.core.NavigatorActivity"
     }
@@ -176,8 +186,8 @@ internal class MapLaunchSession(retainedPhone: Boolean = false) {
         if (preferred == MapProvider.AMAP_AUTO && actual == MapProvider.AMAP) phone.value = PhoneFallback.BOUND
     }
 
-    fun fallbackToPhone(installed: List<MapProvider>): Boolean {
-        if (phone.value != PhoneFallback.NONE || MapProvider.AMAP !in installed) return false
+    fun fallbackToPhone(installed: List<MapProvider>, unconfirmed: Boolean = false): Boolean {
+        if (unconfirmed || phone.value != PhoneFallback.NONE || MapProvider.AMAP !in installed) return false
         phone.value = PhoneFallback.REQUESTED
         return true
     }
@@ -216,10 +226,32 @@ object MapApps {
         return launchSession.resolve(CarUiSettings.defaultMap, providers)
     }
 
-    internal fun hasAutoTask(tasks: List<MediaTaskWindow.Task>, displayId: Int): Boolean =
-        displayId > 0 && tasks.any {
-            it.displayId == displayId && it.visible && it.belongsTo(MapProvider.AMAP_AUTO.packageName)
+    internal fun hasMapTask(tasks: List<MediaTaskWindow.Task>, displayId: Int, provider: MapProvider): Boolean {
+        if (displayId <= 0) return false
+        val visible = tasks.filter { it.displayId == displayId && it.visible }
+        if (provider == MapProvider.BAIDU) {
+            // HiCar's launcher, consent page and map share a package and task.
+            val task = visible.singleOrNull() ?: return false
+            return task.belongsTo(provider.packageName) && task.topClassName == MapProvider.BAIDU_MAP_ACTIVITY
         }
+        return visible.any { it.belongsTo(provider.packageName) }
+    }
+
+    internal suspend fun confirmMapDisplay(displayId: Int, provider: MapProvider, current: () -> Boolean,
+                                          snapshot: suspend () -> List<MediaTaskWindow.Task>?): Boolean {
+        // HiCar can spend several seconds at its welcome screen. Its independent worker
+        // can back off without blocking the card. Keep Auto's synchronous launch budget.
+        val baidu = provider == MapProvider.BAIDU
+        val waits = if (baidu) longArrayOf(0, 250, 250, 500, 1000, 2000, 4000) else longArrayOf(0, 250, 250, 250, 250, 250)
+        for (wait in waits) {
+            delay(wait)
+            if (!current()) return false
+            val tasks = snapshot()
+            if (tasks == null && !baidu) return false
+            if (tasks != null && hasMapTask(tasks, displayId, provider)) return current()
+        }
+        return false
+    }
 
     internal fun supportsAmapOutputs(context: Context): Boolean = selectedForNavigation(context)?.supportsAmapOutputs == true
 

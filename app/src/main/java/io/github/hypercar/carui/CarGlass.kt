@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -75,27 +76,49 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
         }
     }
     val wallpaper = cached ?: decoded
-    val lights = rememberFrost(wallpaper, bounds, rememberGlassSample(wallpaper, 64))
+    val lights = rememberFrost(wallpaper, bounds, remember(wallpaper) { glassSample(wallpaper, 64) })
     HyperCarTheme(if (dark) AppThemeMode.Dark else AppThemeMode.Light) {
         GlassLightSource(lights, frosted = true) { content(wallpaper) }
     }
 }
 
 // Sample a static bitmap once, never a live projection or the text drawn on top.
-@Composable
-internal fun rememberGlassSample(source: Bitmap?, maxSide: Int): Bitmap? =
-    remember(source, maxSide) {
-        source?.takeUnless { it.isRecycled }?.let {
-            val scale = minOf(1f, maxSide.toFloat() / maxOf(it.width, it.height))
-            glassOrNull {
-                Bitmap.createScaledBitmap(it, (it.width * scale).roundToInt().coerceAtLeast(1),
-                    (it.height * scale).roundToInt().coerceAtLeast(1), true)
-            }
+private fun glassSample(source: Bitmap?, maxSide: Int): Bitmap? =
+    source?.takeUnless { it.isRecycled }?.let {
+        val scale = minOf(1f, maxSide.toFloat() / maxOf(it.width, it.height))
+        glassOrNull {
+            Bitmap.createScaledBitmap(it, (it.width * scale).roundToInt().coerceAtLeast(1),
+                (it.height * scale).roundToInt().coerceAtLeast(1), true)
         }
     }
+
+// Some players mutate a Bitmap in place. Refresh the image, tint and shader together,
+// even when createScaledBitmap returns the original small bitmap.
+private class MusicCardArtwork(val cover: Bitmap) {
+    val image = cover.asImageBitmap()
+    val sample = glassSample(cover, 14)
+}
+
+// A session ending can remove the artwork, transport controls and expand button
+// in one pass. Keep the first layout child stable instead of moving a keyed group
+// in front of those siblings (Compose 1.7 can then remove an invalid node).
 @Composable
-private fun rememberFrost(source: Bitmap?, bounds: DisplayRect, frost: Bitmap?): Shader? {
-    return remember(source, frost, bounds) {
+internal fun BoxScope.MusicCardBackdrop(
+    cover: Bitmap?, generation: Int, lyrics: Boolean, themeDark: Boolean,
+): CoverContrast {
+    // A player can recycle a cached cover without publishing a new generation.
+    val liveCover = cover?.takeUnless { it.isRecycled }
+    val artwork = remember(liveCover, generation) { liveCover?.let(::MusicCardArtwork) }
+    val contrast = rememberCoverContrast(artwork, themeDark)
+    Box(Modifier.matchParentSize()) {
+        if (artwork != null) MusicCardGlass(artwork, lyrics, if (lyrics) themeDark else contrast.detailsDark)
+    }
+    return contrast
+}
+
+@Composable
+private fun rememberFrost(source: Bitmap?, bounds: DisplayRect, frost: Bitmap?, identity: Any? = source): Shader? {
+    return remember(identity, frost, bounds) {
         if (source == null || frost == null || bounds.width <= 0 || bounds.height <= 0) null else glassOrNull {
             val crop = wallpaperCrop(source.width, source.height, bounds)
             BitmapShader(frost, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
@@ -133,8 +156,8 @@ internal fun coverContrast(pixels: IntArray, width: Int, height: Int, dark: Bool
 }
 
 @Composable
-internal fun rememberCoverContrast(sample: Bitmap?, dark: Boolean): CoverContrast = remember(sample, dark) {
-    sample?.let {
+private fun rememberCoverContrast(artwork: MusicCardArtwork?, dark: Boolean): CoverContrast = remember(artwork, dark) {
+    artwork?.sample?.let {
         glassOrNull {
             val w = it.width
             val h = it.height
@@ -174,10 +197,12 @@ private fun coverFrost(frost: Shader, height: Int, band: CoverBand) = ComposeSha
 
 /** Keep a single cover sample and lens across lyric toggles. */
 @Composable
-internal fun MusicCardGlass(cover: Bitmap, sample: Bitmap?, lyrics: Boolean, dark: Boolean) {
+private fun MusicCardGlass(artwork: MusicCardArtwork, lyrics: Boolean, dark: Boolean) {
     BoxWithConstraints(Modifier.fillMaxSize().graphicsLayer()) {
+        // This subcomposition can run later, during layout.
+        if (artwork.cover.isRecycled) return@BoxWithConstraints
         val bounds = DisplayRect(0, 0, constraints.maxWidth, constraints.maxHeight)
-        val lights = rememberFrost(cover, bounds, sample)
+        val lights = rememberFrost(artwork.cover, bounds, artwork.sample, artwork)
         if (lights == null && lyrics) {
             Box(Modifier.fillMaxSize().carGlass(22.dp, CarGlass.Page))
             return@BoxWithConstraints
@@ -188,8 +213,8 @@ internal fun MusicCardGlass(cover: Bitmap, sample: Bitmap?, lyrics: Boolean, dar
         val frost = remember(lights, bounds.height, band) {
             lights?.let { glassOrNull { ShaderBrush(if (band == null) it else coverFrost(it, bounds.height, band)) } }
         }
-        if (band != null && !cover.isRecycled) {
-            Image(cover.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        if (band != null && !artwork.cover.isRecycled) {
+            Image(artwork.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
         GlassLightSource(lights, frosted = false) {
             val tint = if (band != null) Color.Transparent else if (dark) Color(0xBB071121) else Color(0xBDF0F7FF)

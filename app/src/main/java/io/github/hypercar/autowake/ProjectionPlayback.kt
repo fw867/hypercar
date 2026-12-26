@@ -32,14 +32,57 @@ internal object ProjectionHeartbeat {
     fun gap(before: Clock, now: Clock): Gap? =
         Gap(now.elapsedMs - before.elapsedMs, now.uptimeMs - before.uptimeMs).takeIf { it.elapsedMs >= 1_200L }
 
-    suspend fun monitor(onGap: (Gap) -> Unit) {
-        fun sample() = Clock(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis())
-        var previous = sample()
-        while (true) {
-            delay(500)
-            val now = sample()
-            gap(previous, now)?.let(onGap)
-            previous = now
+    class Session(
+        val engine: Long,
+        private val logEpoch: () -> Long?,
+        private val enqueue: (String, Long) -> Unit,
+        private val onObserved: (Session, String, Long, Long) -> Unit = { _, _, _, _ -> },
+        private val clock: () -> Clock = { Clock(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis()) },
+    ) {
+        val main = Monitor("main")
+        val worker = Monitor("worker")
+
+        // Capture the tail before cancelling the jobs. A blocked dispatcher may only
+        // run its finally block after another projection has already started.
+        fun finish() {
+            main.sample(ending = true)
+            worker.sample(ending = true)
+        }
+
+        inner class Monitor(private val scheduler: String) {
+            private var previousEpoch = logEpoch()
+            private var previous = clock()
+            private var finished = false
+
+            suspend fun watch(current: () -> Boolean) {
+                try {
+                    while (true) {
+                        delay(500)
+                        if (!current()) return
+                        sample(ending = false)
+                    }
+                } finally {
+                    sample(ending = true)
+                }
+            }
+
+            @Synchronized
+            internal fun sample(ending: Boolean) {
+                if (finished) return
+                finished = ending
+                val epoch = logEpoch()
+                val now = clock()
+                val interval = if (epoch != null && previousEpoch == epoch) gap(previous, now) else null
+                previousEpoch = epoch
+                previous = now
+                if (epoch == null || interval == null) return
+                // A delayed heartbeat is evidence of a scheduling gap, not proof of OS freezing.
+                val phase = if (ending) "tail" else "observed"
+                enqueue("FREEZE: engine=$engine scheduler=$scheduler evidence=heartbeat_gap phase=$phase " +
+                    "elapsed_ms=${now.elapsedMs} elapsed_gap_ms=${interval.elapsedMs} " +
+                    "uptime_gap_ms=${interval.uptimeMs} suspend_ms=${interval.suspendMs}", epoch)
+                if (!ending) onObserved(this@Session, scheduler, now.elapsedMs, epoch)
+            }
         }
     }
 }

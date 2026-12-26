@@ -166,6 +166,8 @@ private fun NavigationSettings() {
         )
         if (selectedMap == MapProvider.AMAP_AUTO) {
             Text(carString(R.string.car_amap_auto_hint), color = CarMuted, fontSize = 12.sp)
+        } else if (selectedMap == MapProvider.BAIDU) {
+            Text(carString(R.string.car_baidu_maps_hint), color = CarMuted, fontSize = 12.sp)
         }
         if (selectedMap?.usesCarInterface == true) {
             Spacer(Modifier.height(8.dp))

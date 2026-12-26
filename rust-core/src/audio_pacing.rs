@@ -231,12 +231,14 @@ pub(crate) struct PacingTrace {
     pub expired_media: u64,
     pub expired_aac: u64,
     pub aac_input_overflow: u64,
+    reported_aac_overflow: u64,
     pub costs: WindowCosts,
     pub dropped: DroppedFrames,
     expired_ingress_fragment: Option<(ExpiredIngressScope, usize)>,
     previous: DroppedFrames,
     last_report: Instant,
     window_start_ns: u64,
+    pump_start: PumpClock,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -404,6 +406,14 @@ pub(crate) struct WindowCosts {
 }
 
 impl WindowCosts {
+    fn stalled(&self) -> bool {
+        // A shutdown can interrupt a slow send before the next tick counts a recovery.
+        const STALL_US: u128 = 100_000;
+        self.sync_us.max(self.mix_us).max(self.send_us) >= STALL_US ||
+            [self.wake.0, self.pcm_dispatch.0, self.pcm_enqueue.0, self.mix.0, self.aac.0, self.udp.0]
+                .into_iter().flatten().any(|span| u128::from(span.duration_ns()) >= STALL_US * 1_000)
+    }
+
     pub fn observe_mix(&mut self, span: StageSpan, cpu_ns: Option<u64>) {
         if self.mix.0.is_none_or(|previous| span.duration_ns() > previous.duration_ns()) {
             self.mix_us = u128::from(span.duration_ns() / 1_000);
@@ -417,6 +427,31 @@ pub(crate) fn thread_cpu_ns() -> Option<u64> {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 { return None; }
     Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+}
+
+#[derive(Clone, Copy)]
+struct PumpClock {
+    tid: i32,
+    cpu_ns: Option<u64>,
+}
+
+impl PumpClock {
+    fn current() -> Self { Self { tid: thread_id(), cpu_ns: thread_cpu_ns() } }
+
+    // Measure on the pump itself. By the time a queued diagnostic reaches Android,
+    // its thread may no longer exist or its tid may belong to another engine.
+    fn append_tail(self, line: &mut String, end: Self, costs: &WindowCosts, nice: impl FnOnce() -> Option<i32>) {
+        use std::fmt::Write;
+        if self.tid <= 0 || self.tid != end.tid ||
+            [costs.wake.0, costs.mix.0, costs.udp.0].into_iter().flatten().any(|s| s.tid != self.tid) {
+            line.push_str(" pumpTid=NA pumpNice=NA pumpCpuUs=NA");
+            return;
+        }
+        let cpu_us = end.cpu_ns.zip(self.cpu_ns).and_then(|(now, start)| now.checked_sub(start)).map(|ns| ns / 1_000);
+        let _ = write!(line, " pumpTid={} pumpNice={} pumpCpuUs={}", self.tid,
+            nice().map_or_else(|| "NA".into(), |n| n.to_string()),
+            cpu_us.map_or_else(|| "NA".into(), |n| n.to_string()));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -493,15 +528,17 @@ impl PacingTrace {
         Self { stream_id: None, rtsp: None, first_media_mono_ns: None,
             startup: MissedTicks::default(), playback: MissedTicks::default(),
             navigation_only: MissedTicks::default(), speech_without_media: MissedTicks::default(),
-            recovered: 0, expired_media: 0, expired_aac: 0, aac_input_overflow: 0,
+            recovered: 0, expired_media: 0, expired_aac: 0, aac_input_overflow: 0, reported_aac_overflow: 0,
             costs: WindowCosts::default(), dropped: Default::default(), expired_ingress_fragment: None, previous: Default::default(),
-            last_report: Instant::now(), window_start_ns: crate::timing::monotonic_nanos() }
+            last_report: Instant::now(), window_start_ns: crate::timing::monotonic_nanos(), pump_start: PumpClock::current() }
     }
 
     pub fn select_stream(&mut self, rtsp: Option<u64>, stream_id: Option<i64>) -> Option<String> {
         if (self.rtsp, self.stream_id) == (rtsp, stream_id) { return None; }
         let now = crate::timing::monotonic_nanos();
         let tail = self.final_sample(now);
+        // sample() advances the baseline only when the old stream emitted a report.
+        if tail.is_none() { self.pump_start = PumpClock::current(); }
         self.rtsp = rtsp;
         self.stream_id = stream_id;
         self.first_media_mono_ns = None;
@@ -513,6 +550,7 @@ impl PacingTrace {
         self.expired_media = 0;
         self.expired_aac = 0;
         self.aac_input_overflow = 0;
+        self.reported_aac_overflow = 0;
         self.costs = WindowCosts::default();
         self.dropped = DroppedFrames::default();
         self.expired_ingress_fragment = None;
@@ -520,6 +558,13 @@ impl PacingTrace {
         self.last_report = Instant::now();
         self.window_start_ns = now;
         tail
+    }
+
+    // The sender's counter is already consumed on every mixer tick. The one-second
+    // rate report needs its own cursor, independent of the five-second trace.
+    pub fn take_aac_overflow_delta(&mut self) -> u64 {
+        let previous = std::mem::replace(&mut self.reported_aac_overflow, self.aac_input_overflow);
+        self.aac_input_overflow.saturating_sub(previous)
     }
 
     pub fn note_expired_ingress(&mut self, source_epoch: u64, grant: Option<u64>, (rate, channels): (u32, u8), bytes: usize) {
@@ -557,11 +602,13 @@ impl PacingTrace {
     fn final_sample(&mut self, now: u64) -> Option<String> {
         (self.stream_id.is_some() || self.startup.recoveries > 0 || self.playback.recoveries > 0
             || self.navigation_only.recoveries > 0 || self.speech_without_media.recoveries > 0
-            || self.dropped != DroppedFrames::default() || self.expired_aac > 0 || self.aac_input_overflow > 0)
+            || self.dropped != DroppedFrames::default() || self.expired_aac > 0 || self.aac_input_overflow > 0
+            || self.costs.stalled())
             .then(|| self.sample("retired", now))
     }
 
     fn sample(&mut self, reason: &str, now: u64) -> String {
+        let pump_start = std::mem::replace(&mut self.pump_start, PumpClock::current());
         let rtsp = self.rtsp.map_or_else(|| "unknown".into(), |n| n.to_string());
         let stream_id = self.stream_id.map_or_else(|| "unknown".into(), |n| n.to_string());
         let label = format!("RTSP#{rtsp} streamConnectionID={stream_id}");
@@ -574,7 +621,7 @@ impl PacingTrace {
         let anchor = boot_clock_anchor().map_or_else(|| "NA".into(), |(mono, boot)| format!("{mono},{boot}"));
         let first_media = self.first_media_mono_ns.map_or_else(|| "NA".into(), |ns| ns.to_string());
         self.last_report = Instant::now();
-        format!(concat!("AUDIO-PACING: {} monoNs={} windowStartMonoNs={} reason={} recoveries={} ",
+        let mut line = format!(concat!("AUDIO-PACING: {} monoNs={} windowStartMonoNs={} reason={} recoveries={} ",
             "skipped_source_frames={} dropped_media_frames={} tts_overflow_frames={} voice_overflow_frames={} ",
             "recovered_source_frames={} expired_media_frames={} expired_aac_frames={} aac_queue_dropped_frames={} ",
             "max_late_us={} dropped_media_frames_delta={} tts_overflow_frames_delta={} voice_overflow_frames_delta={} ",
@@ -596,7 +643,13 @@ impl PacingTrace {
             self.navigation_only.recoveries, self.navigation_only.skipped, self.navigation_only.max_late_us,
             self.speech_without_media.recoveries, self.speech_without_media.skipped, self.speech_without_media.max_late_us,
             anchor, costs.wake, costs.pcm_dispatch, costs.pcm_enqueue, costs.mix, costs.aac, costs.udp,
-            costs.mix_cpu_us.map_or_else(|| "NA".into(), |n| n.to_string()))
+            costs.mix_cpu_us.map_or_else(|| "NA".into(), |n| n.to_string()));
+        // A long stall can itself make the five-second report due. Capture it before
+        // the window resets, even if the pump is stopped immediately afterwards.
+        if reason == "retired" || costs.stalled() {
+            pump_start.append_tail(&mut line, self.pump_start, &costs, crate::audio_thread::current_nice);
+        }
+        line
     }
 }
 
@@ -907,6 +960,23 @@ mod tests {
     }
 
     #[test]
+    fn aac_rate_log_does_not_consume_the_pacing_total_or_repeat_a_retired_stream() {
+        let mut trace = PacingTrace::new();
+        trace.select_stream(Some(5), Some(7));
+        trace.aac_input_overflow += 8 * 352;
+        assert_eq!(trace.take_aac_overflow_delta(), 2816);
+        assert_eq!(trace.take_aac_overflow_delta(), 0);
+        trace.aac_input_overflow += 352;
+        assert!(trace.sample("periodic", 5_000).contains("aac_queue_dropped_frames=3168 "));
+        assert_eq!(trace.take_aac_overflow_delta(), 352);
+        trace.aac_input_overflow += 352;
+        trace.select_stream(Some(5), Some(8));
+        assert_eq!(trace.take_aac_overflow_delta(), 0);
+        trace.aac_input_overflow += 352;
+        assert_eq!(trace.take_aac_overflow_delta(), 352);
+    }
+
+    #[test]
     fn mixed_auxiliary_slots_have_separate_diagnostics_even_after_media_started() {
         let mut trace = PacingTrace::new();
         trace.select_stream(Some(7), Some(8));
@@ -977,6 +1047,80 @@ mod tests {
         assert!(first.contains("wake=22000,30000,44"));
         let next = trace.sample("periodic", 50_000);
         assert!(next.contains("aac=NA") && next.contains("wake=NA"));
+    }
+
+    #[test]
+    fn tail_cpu_uses_only_the_same_pump_clock_and_preserves_a_valid_negative_nice() {
+        let start = PumpClock { tid: 41, cpu_ns: Some(10_000_000) };
+        let end = PumpClock { tid: 41, cpu_ns: Some(10_042_999) };
+        let mut costs = WindowCosts::default();
+        costs.aac.observe(StageSpan::from_end(20_000, 2_000, 42)); // Dedicated worker.
+        let mut text = String::new();
+        start.append_tail(&mut text, end, &costs, || Some(-1));
+        assert_eq!(text, " pumpTid=41 pumpNice=-1 pumpCpuUs=42");
+        for cpu_ns in [None, Some(9_999_999)] {
+            text.clear();
+            start.append_tail(&mut text, PumpClock { cpu_ns, ..end }, &costs, || None);
+            assert_eq!(text, " pumpTid=41 pumpNice=NA pumpCpuUs=NA");
+        }
+        text.clear();
+        start.append_tail(&mut text, PumpClock { tid: 43, ..end }, &costs, || panic!("wrong pump"));
+        assert_eq!(text, " pumpTid=NA pumpNice=NA pumpCpuUs=NA");
+        text.clear();
+        costs.wake.observe(StageSpan::from_end(40_000, 4_000, 43));
+        start.append_tail(&mut text, end, &costs, || panic!("stale wake peak"));
+        assert_eq!(text, " pumpTid=NA pumpNice=NA pumpCpuUs=NA");
+    }
+
+    #[test]
+    fn tail_keeps_an_isolated_stall_once_without_repeating_the_periodic_window() {
+        for wake in [true, false] {
+            let mut trace = PacingTrace::new();
+            let peak = if wake { &mut trace.costs.wake } else { &mut trace.costs.udp };
+            peak.observe(StageSpan::from_end(200_000_000, 99_999_999, 41));
+            assert!(trace.final_sample(210_000_000).is_none());
+            let peak = if wake { &mut trace.costs.wake } else { &mut trace.costs.udp };
+            peak.observe(StageSpan::from_end(310_000_000, 100_000_000, 41));
+            let line = trace.final_sample(320_000_000).unwrap();
+            assert!(line.contains("reason=retired"));
+            assert!(line.contains(if wake { " wake=210000000,310000000,41" } else { " udp=210000000,310000000,41" }));
+            assert!(line.contains(" pumpTid=") && line.contains(" pumpNice=") && line.contains(" pumpCpuUs="));
+            assert!(trace.final_sample(330_000_000).is_none());
+            trace.costs.send_us = 2_247_506;
+            let periodic = trace.sample("periodic", 3_000_000_000);
+            assert!(periodic.contains(" pumpTid=") && periodic.contains(" pumpCpuUs="));
+            assert!(trace.final_sample(3_000_000_001).is_none());
+            assert!(!trace.sample("periodic", 8_000_000_000).contains(" pumpTid="));
+        }
+    }
+
+    #[test]
+    fn stall_at_periodic_boundary_survives_immediate_retirement_once() {
+        let mut trace = PacingTrace::new();
+        trace.select_stream(Some(3), Some(8));
+        let now = crate::timing::monotonic_nanos();
+        trace.costs.wake.observe(StageSpan::from_end(now, 2_241_000_000, thread_id()));
+        trace.last_report -= Duration::from_secs(5);
+        let periodic = trace.periodic().unwrap();
+        assert!(periodic.contains(" pumpCpuUs=") && !periodic.contains(" wake=NA"));
+        let tail = trace.select_stream(Some(3), None).unwrap();
+        assert!(tail.contains(" wake=NA") && tail.contains("reason=retired"));
+    }
+
+    #[test]
+    fn pump_baseline_restarts_on_silent_stream_selection_periodic_report_and_replacement() {
+        let mut trace = PacingTrace::new();
+        trace.pump_start.tid = -1;
+        assert!(trace.select_stream(Some(1), Some(2)).is_none());
+        assert_eq!(trace.pump_start.tid, thread_id());
+        trace.pump_start.tid = -1;
+        trace.sample("periodic", 100);
+        assert_eq!(trace.pump_start.tid, thread_id());
+        trace.pump_start.tid = -1;
+        let tail = trace.select_stream(Some(1), Some(3)).unwrap();
+        assert!(tail.contains("streamConnectionID=2 ") && tail.ends_with(" pumpTid=NA pumpNice=NA pumpCpuUs=NA"));
+        assert_eq!(trace.pump_start.tid, thread_id());
+        assert!(trace.select_stream(Some(1), Some(3)).is_none());
     }
 
     #[test]

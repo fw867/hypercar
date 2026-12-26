@@ -9,6 +9,7 @@ import android.view.Surface
 import io.github.hypercar.R
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.shizuku.ExecResult
+import io.github.hypercar.shizuku.ShellDispatchCancelled
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.SpikeDisplay
 import io.github.hypercar.spike.SpikeShell
@@ -70,6 +71,7 @@ internal class MediaCardProjection(
         // Accessed only under changes. A rejected mode must not trigger repeated changes.
         var fitAttempted = false
         var ownershipChecks = 0
+        var launchUnconfirmed = false
     }
     // Each attachment publishes its own mapping, including two successive surfaces of equal size.
     class WindowViewport(
@@ -134,8 +136,9 @@ internal class MediaCardProjection(
                 try {
                     if (display?.owner?.asBinder()?.isBinderAlive == false) releaseDisplay()
                     val reusePlayerMode = window.reusePlayerMode(isMusicPlayer, inMusicCard, viewport)
-                    val collapseFailed = displayId > 0 && !request.expanded && !reusePlayerMode &&
-                        !window.collapse(displayId)
+                    val compact = display
+                    val collapseFailed = compact != null && !request.expanded && !reusePlayerMode &&
+                        !window.collapse(compact.id, windowShell(request, compact))
                     if (collapseFailed && !isMusicPlayer) {
                         if (!isCurrent(request)) return@withLock
                         HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$displayId rebuilding for compact viewport")
@@ -191,6 +194,11 @@ internal class MediaCardProjection(
         if (packageName == ProjectionApps.WECHAT_PACKAGE && request.expanded && !weChatTabletFailed) {
             if (tryOpen(request, surface, weChatTablet = true)) return true
             if (!isCurrent(request)) return false
+            if (request.launchUnconfirmed) {
+                // The tablet start may still publish a task. Do not launch a second copy.
+                error.value = R.string.car_projection_app_failed
+                return false
+            }
             weChatTabletFailed = true
             HyperCarRepo.log("VIDEO-CARD: package=$packageName tablet layout unavailable; retrying landscape")
         }
@@ -262,21 +270,39 @@ internal class MediaCardProjection(
         var confirmedPlayer = false
         // The owner and launch lock survive a pane change. Keep observing the
         // original display, but only issue a start/move for a live view.
-        fun handingOffPlayer() = isMusicPlayer && !closed && sessionCurrent() &&
-            display === created && created.owner.asBinder().isBinderAlive &&
-            surfaceHandoff.isPending(request.texture) && allowsInteraction(CarReceiverUi.state.value.limits)
+        fun handingOffPlayer(): Boolean {
+            val next = desired
+            return isMusicPlayer && next !== request && !closed && sessionCurrent() &&
+                display === created && created.owner.asBinder().isBinderAlive &&
+                surfaceHandoff.canObserve(request.texture, next?.takeIf(::isCurrent)?.texture) &&
+                allowsInteraction(CarReceiverUi.state.value.limits)
+        }
         try {
             fun active() = isCurrent(request) && display === created && created.owner.asBinder().isBinderAlive
             fun confirming() = active() || handingOffPlayer()
-            fun canLaunch() = active() || (handingOffPlayer() && desired?.let(::isCurrent) == true)
+            fun canLaunch() = active() || (surfaceHandoff.isPending(request.texture) &&
+                handingOffPlayer() && desired?.let(::isCurrent) == true)
             if (!confirming()) return false
             if (stabilizeExpandedWindow && request.expanded && !prepareExpandedWindow(request)) return false
             if (!confirming()) return false
-            suspend fun launchApp() = SpikeDisplay.amStartLauncherOnDisplay(
-                id, component.flattenToShortString(), window.customFreeform,
-                newFullscreenTask = weChatTablet, retry = !isMusicPlayer,
-                canStart = { canLaunch() && !videoRestricted(request) },
-            )
+            suspend fun launchApp(): SpikeDisplay.LaunchResult {
+                if (isMusicPlayer && !MusicApps.canColdStart(packageName)) {
+                    return SpikeDisplay.LaunchResult(false, "previous launch pending", unconfirmed = true)
+                }
+                val result = try {
+                    SpikeDisplay.amStartLauncherOnDisplay(
+                        id, component.flattenToShortString(), window.customFreeform,
+                        newFullscreenTask = weChatTablet, retry = !isMusicPlayer,
+                        canStart = { canLaunch() && !videoRestricted(request) },
+                    )
+                } catch (e: ShellDispatchCancelled) {
+                    if (isMusicPlayer) MusicApps.noteUnconfirmedLaunch(packageName)
+                    throw e.cancellation
+                }
+                request.launchUnconfirmed = result.unconfirmed
+                if (isMusicPlayer && result.unconfirmed) MusicApps.noteUnconfirmedLaunch(packageName)
+                return result
+            }
             var windowUsable = true
             suspend fun confirmApp(): Boolean {
                 val confirmed = MediaTaskWindow.confirmLaunch(id, packageName, stillOpen = ::confirming, player = isMusicPlayer) {
@@ -312,7 +338,7 @@ internal class MediaCardProjection(
             }
             // ActivityManager can accept a move/start even when the shell result is lost.
             // Confirm the task instead of issuing another launcher intent.
-            var confirmed = (result.ok || isMusicPlayer) && confirming() && confirmApp()
+            var confirmed = (result.ok || result.unconfirmed || isMusicPlayer) && confirming() && confirmApp()
             if (confirmed && reuse != null) {
                 val tasks = MediaTaskWindow.snapshot { ShizukuTools.exec(it, 2_000, ::confirming) }
                 confirmed = tasks?.let { MediaTaskWindow.exclusiveProjectedTask(it, id, packageName) }?.id == reuse.id
@@ -455,6 +481,11 @@ internal class MediaCardProjection(
         return receiver.limits.keepMediaSurface(packageName, dialer, request.inMusicCard, CarUiSettings.videoAudio)
     }
 
+    private fun windowShell(request: Request, target: SpikeShell.MediaCardDisplay): suspend (String) -> ExecResult =
+        { command -> ShizukuTools.exec(command, 2_000) {
+            isCurrent(request) && display === target && target.owner.asBinder().isBinderAlive
+        } }
+
     private suspend fun fitPlayer(
         request: Request, target: SpikeShell.MediaCardDisplay, region: ProjectionRegion,
     ): ProjectionRegion {
@@ -568,12 +599,16 @@ internal class MediaCardProjection(
             return ready
         }
         if (shortVideo && window.shortVideo?.ready != true) return true
+        val target = display ?: return false
+        fun current() = isCurrent(request) && display === target && target.owner.asBinder().isBinderAlive
+        val exec = windowShell(request, target)
         val viewport = request.size
         window.needsFullscreenReset = true
         val expanded = runCatching {
-            MediaTaskWindow.expand(displayId, packageName, viewport.width, viewport.height)
+            MediaTaskWindow.expand(target.id, packageName, viewport.width, viewport.height, ::current, exec)
         }.getOrDefault(false)
-        val usable = expanded || window.resetFullscreen(displayId)
+        if (!current()) return false
+        val usable = expanded || window.resetFullscreen(target.id, exec)
         HyperCarRepo.log("VIDEO-CARD: package=$packageName display=$displayId expandedWindow=$expanded")
         return usable || !stabilizeExpandedWindow
     }
@@ -594,6 +629,7 @@ internal class MediaCardProjection(
         val orientation = window.shortVideo?.restoreIgnoreOrientation?.takeUnless { closeTasks || finishCardTasks }
         val moveTasksBeforeReset = window.customFreeform || closeMusicCard
         val expectedDestinations = mutableMapOf<Int, Int?>()
+        val guard = MediaTaskWindow.ReleaseGuard()
         val shell: suspend (String) -> ExecResult = { command ->
             ShizukuTools.exec(command, 2_000) { target.owner.asBinder().isBinderAlive }
         }
@@ -615,7 +651,7 @@ internal class MediaCardProjection(
                     target.id, pkg, previous, fullscreen, orientation, closeTasks, expectedDestinations,
                     reportWindow = { HyperCarRepo.log("VIDEO-CARD: package=$pkg restored window differs: $it") },
                     moveTasksBeforeReset = moveTasksBeforeReset,
-                    keepNewTasksOnDisplay = policy.keepNewTasks, exec = shell,
+                    keepNewTasksOnDisplay = policy.keepNewTasks, guard = guard, exec = shell,
                 )
             },
             release = {
@@ -623,7 +659,7 @@ internal class MediaCardProjection(
                     closeOnRemoval = { target.owner.closeMediaCardDisplay(target.id) },
                     releaseDisplay = { target.owner.releaseDisplayById(target.id) },
                     report = { HyperCarRepo.log("VIDEO-CARD: package=$pkg display=${target.id} close $it") },
-                    exec = shell,
+                    guard = guard, exec = shell,
                 ) else target.owner.releaseDisplayById(target.id).startsWith("OK")
                 if (released) HyperCarRepo.log("VIDEO-CARD: package=$pkg display=${target.id} released")
                 released
@@ -711,6 +747,11 @@ internal class MediaCardHandoffs {
         }
     }
 }
+
+// A resize can replace the view request without destroying its texture. Only keep
+// observing a launch on the old display. This is not permission to issue a start.
+internal fun <T : Any> ProjectionSurfaceHandoff<T>.canObserve(texture: T, replacement: T?): Boolean =
+    texture === replacement || isPending(texture)
 
 /** Each retired display keeps its creating service and task snapshot until release is acknowledged. */
 internal class MediaCardRelease(

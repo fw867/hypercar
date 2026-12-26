@@ -25,6 +25,9 @@ object Iap2Csm {
         override fun equals(other: Any?): Boolean = other is Frame && other.messageId == messageId && other.body.contentEquals(body)
 
         override fun hashCode(): Int = messageId * 31 + body.contentHashCode()
+
+        // A generated data class string would expand the entire byte array, including pairing data.
+        override fun toString() = "Frame(messageId=${Iap2MessageIds.nameOf(messageId)}, bytes=${body.size})"
     }
 
     fun encode(
@@ -108,6 +111,8 @@ object Iap2Csm {
         override fun equals(other: Any?): Boolean = other is Param && other.id == id && other.value.contentEquals(value)
 
         override fun hashCode(): Int = id * 31 + value.contentHashCode()
+
+        override fun toString() = "Param(id=$id, bytes=${value.size})"
     }
 
     fun param(

@@ -15,6 +15,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import io.github.hypercar.net.SessionSocketLease
+import io.github.hypercar.session.SessionNetworkTrace.Event as NetworkEvent
 import io.github.hypercar.headunit.HeadUnitActivationPolicy
 import io.github.hypercar.headunit.HeadUnitProfile
 import io.github.hypercar.headunit.HeadUnitProfiles
@@ -149,7 +150,9 @@ object HyperCarRepo {
     val snapshots: StateFlow<SessionSnapshot> = _snapshots.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val audioScheduling = AudioScheduling()
+    private val audioScheduling = AudioScheduling { attempt, engine ->
+        connectionAttemptId == attempt && engineCallbacks.projectionOwner.value == engine
+    }
     private lateinit var diskLogs: SessionLogFile
     private val logWriter: SessionLogWriter = SessionLogWriter(
         logcat = AsyncLogcat::write,
@@ -371,6 +374,11 @@ object HyperCarRepo {
                     }
                 }
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
+                    private val audioOrigin = AudioScheduling.Origin(attempt, callbackOwner, assessmentSource)
+                    override fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) {
+                        audioOrigin.forward(mediaLog, line, eventWallMs)
+                    }
+
                     override fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? {
                         if (assessmentSource != "system_carlife" || !carWithEntries.samsungTrackKeys(attempt)) return null
                         val context = appContext() ?: return null
@@ -942,11 +950,14 @@ object HyperCarRepo {
                 }
             }
             observeBluetoothState(app)
+            observeSessionScreen(app)
             scope.launch {
                 audioScheduling.run { line, epoch ->
-                    if (logRecording && epoch == logs.epoch) audioScheduling.observe(line, System.nanoTime())?.let {
+                    if (logRecording && epoch == logs.epoch) audioScheduling.observe(line, System.nanoTime(), epoch)?.let {
                         val state = AudioScheduling.backgroundState(appContext())
-                        logs.enqueue("$it $state", AsyncLogQueue.Source.MEDIA, expectedEpoch = epoch)
+                        if (audioScheduling.isCurrent(line)) {
+                            logs.enqueue("$it $state", AsyncLogQueue.Source.MEDIA, expectedEpoch = epoch)
+                        }
                     }
                 }
             }
@@ -1193,16 +1204,18 @@ object HyperCarRepo {
     /** Source eligibility. Each iAP2 link checks its peer's declaration and subscriptions. */
     @Volatile private var hudSessionEnabled = false
     private val selfNavigationProvider get() = appContext()?.let(io.github.hypercar.carui.MapApps::selectedForNavigation)
-    private val selfAmapOutputsAvailable: Boolean get() =
-        selfNavigationProvider?.supportsAmapOutputs == true
-    private val selfGoogleOutputsAvailable: Boolean get() =
-        selfNavigationProvider == io.github.hypercar.carui.MapProvider.GOOGLE
     internal val hudNavigationAllowed: Boolean get() = hudSessionEnabled && hasCurrentSession &&
         sessionCarSource == SettingsStore.carSource &&
-        (sessionCarLifeMode || selfAmapOutputsAvailable || selfGoogleOutputsAvailable)
+        (sessionCarLifeMode || selfNavigationProvider?.let {
+            it.supportsAmapOutputs || it == io.github.hypercar.carui.MapProvider.GOOGLE ||
+                (it == io.github.hypercar.carui.MapProvider.BAIDU && sessionCarSource == "car_ui")
+        } == true)
     internal val googleHudNavigationAllowed: Boolean get() =
         hudSessionEnabled && hasCurrentSession && sessionCarSource == SettingsStore.carSource &&
-            !sessionCarLifeMode && selfGoogleOutputsAvailable
+            !sessionCarLifeMode && selfNavigationProvider == io.github.hypercar.carui.MapProvider.GOOGLE
+    internal val baiduHudNavigationAllowed: Boolean get() =
+        hudSessionEnabled && selfMapSession && sessionCarSource == "car_ui" && sessionCarSource == SettingsStore.carSource &&
+            selfNavigationProvider == io.github.hypercar.carui.MapProvider.BAIDU
     internal val carWithHudNavigationAllowed: Boolean get() = hudNavigationAllowed && sessionCarLifeMode
     // Link and phone notifications must never feed an Auto route.
     private val selfMapSession get() = hasCurrentSession && !sessionCarLifeMode && !SettingsStore.carLifeMode
@@ -1211,7 +1224,10 @@ object HyperCarRepo {
     internal val autoMapNavigationAllowed get() = selfMapSession && sessionCarSource == SettingsStore.carSource &&
         selfNavigationProvider == io.github.hypercar.carui.MapProvider.AMAP_AUTO
     internal val selfInstrumentProvider get() = if (selfMapSession)
-        selfNavigationProvider?.takeIf { it.supportsAmapOutputs } else null
+        selfNavigationProvider?.takeIf {
+            it.supportsInstrumentMap && (it != io.github.hypercar.carui.MapProvider.BAIDU ||
+                sessionCarSource == "car_ui" && sessionCarSource == SettingsStore.carSource)
+        } else null
     internal val selfInstrumentMapAllowed get() = selfInstrumentProvider != null
     private val sessionInstrumentMapEnabled: Boolean get() = when (sessionCarSource) {
         "carwith" -> SettingsStore.carWithInstrumentMap
@@ -3240,8 +3256,71 @@ object HyperCarRepo {
 
     @Volatile private var warnedDefaultAttempt = -1L // Updated on Main, once per attempt
 
+    @Volatile private var phoneUiVisible = false
+
+    internal fun onPhoneUiVisibility(visible: Boolean) {
+        if (phoneUiVisible == visible) return
+        phoneUiVisible = visible
+        val losses = wifiLosses
+        val network = boundNetwork ?: return
+        if (!sessionLive.get() || sessionNetworkMonitor == null) return
+        noteNetworkEvent(losses, network, if (visible) NetworkEvent.APP_FOREGROUND else NetworkEvent.APP_BACKGROUND)
+    }
+
+    private fun observeSessionScreen(app: Context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val losses = wifiLosses
+                val network = boundNetwork ?: return
+                if (!sessionLive.get() || sessionNetworkMonitor == null) return
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> noteNetworkEvent(losses, network, NetworkEvent.SCREEN_OFF)
+                    Intent.ACTION_SCREEN_ON -> noteNetworkEvent(losses, network, NetworkEvent.SCREEN_ON)
+                }
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }
+        runCatching { ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED) }
+            .onFailure { log("NET-LINK: screen_events=unavailable reason=${it.javaClass.simpleName}") }
+    }
+
+    // No scans or default-STA fallbacks: only cache the session Network's capabilities.
+    private fun SessionNetworkTrace.sampleRadio(caps: NetworkCapabilities) {
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return
+        val info = caps.transportInfo as? android.net.wifi.WifiInfo
+        radio(SystemClock.elapsedRealtime(), info?.rssi?.takeIf { it in -126..0 } ?: caps.signalStrength, info?.frequency)
+    }
+
+    private fun noteNetworkEvent(losses: WifiLossSnapshots<Network>, network: Network, event: NetworkEvent,
+                                 engine: Long = engineCallbacks.diagnosticOwner(), at: Long = SystemClock.elapsedRealtime(),
+                                 trace: SessionNetworkTrace? = losses.networkTrace) {
+        if (trace == null || losses !== wifiLosses || losses.networkTrace !== trace) return
+        val epoch = diagnosticLogEpoch() ?: return
+        val snapshot = trace.record(losses.attempt, network.networkHandle, event, at, engine, epoch) ?: return
+        val wall = System.currentTimeMillis()
+        val locks = HyperCarService.sessionLockState()
+        val visible = phoneUiVisible
+        // Power queries cross Binder. Keep them off the control socket and connectivity callbacks.
+        scope.launch {
+            fun current() = wifiLosses === losses && losses.networkTrace === trace &&
+                engineCallbacks.diagnosticOwner() == engine && logs.epoch == epoch
+            // Keep the immutable event even when teardown raced the asynchronous Binder query.
+            val background = if (current()) AudioScheduling.backgroundState(appContext()) else null
+            val power = background?.takeIf { current() } ?: "process=NA"
+            logs.enqueue("NET-LINK: attempt=${losses.attempt} engine=$engine handle=${network.networkHandle} " +
+                "event=${event.name} mono_ms=$at since_screen_off_ms=${snapshot.sinceOffMs} " +
+                "source=${trace.source} phone_ui_visible=$visible since_background_ms=${snapshot.sinceBackgroundMs} " +
+                "blocked=${snapshot.blocked} since_blocked_ms=${snapshot.sinceBlockedMs} " +
+                "since_transport_end_ms=${snapshot.sinceEndMs} since_loss_ms=${snapshot.sinceLossMs} " +
+                "rssi_dbm=${snapshot.rssi} frequency_mhz=${snapshot.frequency} radio_age_ms=${snapshot.radioAgeMs} " +
+                "$locks power_sample_delay_ms=${SystemClock.elapsedRealtime() - at} $power",
+                eventWallMs = wall, expectedEpoch = epoch)
+        }
+    }
+
     private fun monitorCarDefault(context: Context, cm: ConnectivityManager, expected: Network,
-                                  callback: ConnectivityManager.NetworkCallback, losses: WifiLossSnapshots<Network>) {
+                                  callback: ConnectivityManager.NetworkCallback, losses: WifiLossSnapshots<Network>,
+                                  networkTrace: SessionNetworkTrace) {
         fun current() = sessionNetworkMonitor === callback && wifiLosses === losses && sessionLive.get() &&
             boundNetwork == expected && !losses.observedNetworkLoss(expected) && !userDisconnectRequested
         scope.launch {
@@ -3250,7 +3329,7 @@ object HyperCarRepo {
             delay(2_000)
             while (current()) {
                 val route = try {
-                    CarDefaultRoute.read(cm, expected)
+                    CarDefaultRoute.read(cm, expected) { networkTrace.sampleRadio(it) }
                 } catch (e: RuntimeException) {
                     log("NET-DEFAULT: attempt=${losses.attempt} unavailable=${e.javaClass.simpleName}")
                     return@launch
@@ -3297,6 +3376,7 @@ object HyperCarRepo {
             }
         }
         val trace = request?.lossTraceFor(expected) ?: reusedTrace
+        val networkTrace = SessionNetworkTrace(losses.attempt, expected.networkHandle, sessionCarSource)
         val previousMonitor = sessionNetworkMonitor
         sessionNetworkMonitor = null
         previousMonitor?.let { runCatching { cm.unregisterNetworkCallback(it) } }
@@ -3317,8 +3397,15 @@ object HyperCarRepo {
             override fun onAvailable(network: Network) {
                 if (network == expected && sessionNetworkMonitor === this) reusedTrace?.available(network)
             }
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                if (network != expected || sessionNetworkMonitor !== this || wifiLosses !== losses) return
+                noteNetworkEvent(losses, network, if (blocked) NetworkEvent.ACCESS_BLOCKED else NetworkEvent.ACCESS_ALLOWED,
+                    trace = networkTrace)
+            }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (network != expected || sessionNetworkMonitor !== this) return
+                networkTrace.sampleRadio(caps)
+                if (lastCapabilities == null) noteNetworkEvent(losses, network, NetworkEvent.ATTACHED, trace = networkTrace)
                 val wifiInfo = if (bmwRecovery) caps.transportInfo as? android.net.wifi.WifiInfo else null
                 if (bmwRecovery && boundNetwork == network && wifiLosses === losses) {
                     ctrlAdvertiser?.takeIf { it.attemptId == losses.attempt }?.let { advertiser ->
@@ -3373,6 +3460,7 @@ object HyperCarRepo {
                 val observedUptime = SystemClock.uptimeMillis()
                 val observedAt = SystemClock.elapsedRealtimeNanos()
                 if (network != expected || sessionNetworkMonitor !== this) return
+                noteNetworkEvent(losses, network, NetworkEvent.MONITOR_LOST, at = observedAt / 1_000_000, trace = networkTrace)
                 val owner = this
                 if (verifyLoss && wifiLosses === losses) {
                     noteBmwWifiLoss(losses.attempt, network, observedUptime,
@@ -3420,11 +3508,12 @@ object HyperCarRepo {
                 }
             }
         }
+        losses.networkTrace = networkTrace
         sessionNetworkMonitor = callback
         runCatching { cm.registerNetworkCallback(NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback) }
             .onSuccess {
-                monitorCarDefault(context, cm, expected, callback, losses)
+                monitorCarDefault(context, cm, expected, callback, losses, networkTrace)
                 reusedTrace?.log("monitor_registered handle=${expected.networkHandle}")
                 reusedTrace?.station()
             }
@@ -6796,6 +6885,8 @@ object HyperCarRepo {
             requestReceiver = requestReceiver,
             onLossObserved = { attempt, network, observedUptime ->
                 if (wifiJoiner === joiner) {
+                    val losses = wifiLosses
+                    if (losses.attempt == attempt) noteNetworkEvent(losses, network, NetworkEvent.SPECIFIER_LOST)
                     noteBmwWifiLoss(attempt, network, observedUptime, engineCallbacks.diagnosticOwner(), "specifier")
                 }
             }) { attempt, network, unbind ->
@@ -7964,6 +8055,7 @@ object HyperCarRepo {
             // terminal that will actually tear down this engine participates in the snapshot.
             val endOldRfcomm = if (state == "failed" || state == "ended") {
                 val endedSockets = checkNotNull(sockets)
+                noteNetworkEvent(losses, endedSockets.network, NetworkEvent.TRANSPORT_END, callbackOwner)
                 losses.first(endedSockets.network) { iap2?.captureWifiClose(endedSockets.rfcommRegistration) }
             } else null
             log("CORE: [$state] $detail")
@@ -8125,8 +8217,10 @@ object HyperCarRepo {
                     if (ctx != null && !sessionCarLifeMode) {
                         sessionUiJob?.cancel()
                         sessionUiJob = scope.launch {
+                            // Shell display admission and UI redraws must not wait behind a
+                            // delivered engine callback that may itself be waiting for the UI.
                             fun current() = sessionLive.get() && streaming && connectionAttemptId == diagnosticId &&
-                                engineCallbacks.current() == callbackOwner
+                                engineCallbacks.isCurrent(callbackOwner)
                             fun publishVideoStatus(encoding: VideoEncodingSelection?, unavailable: Boolean) {
                                 val peer = assessmentPeer ?: return
                                 _snapshots.update {
@@ -9830,6 +9924,12 @@ object HyperCarRepo {
     /** 调试日志记录开关（持久化到 SettingsStore；关闭不丢既有内容）。 */
     val logRecording: Boolean get() = logs.recording
 
+    internal fun diagnosticLogEpoch(): Long? = logs.epoch.takeIf { logRecording }
+
+    internal fun logDiagnostic(line: String, epoch: Long) {
+        logs.enqueue(line, expectedEpoch = epoch)
+    }
+
     fun setLogRecording(enabled: Boolean) {
         logs.setRecording(enabled)
         MfiCertificateExports.current.recording = enabled
@@ -9906,10 +10006,10 @@ object HyperCarRepo {
         appendLine("# 连接摘要：CONTROL_READY=控制就绪；VIDEO_WRITING=已有视频写出；均不代表车机已进入桌面或实际出声")
         appendLine("# bluetooth_steps 按本轮最后观察时间排序，阶段=次数@距开始毫秒。FIRST_TX 表示本机首次写出，FIRST_RX 表示首次收到数据。")
         appendLine("# ACTIVATION-GAP/PIPELINE.activation_gaps 分别核对邀请、iAP2、资源、主屏及媒体；Wi-Fi iAP2 未就绪是独立观察，不强制套用所有接收端")
-        report.forEach { appendLine("# $it") }
-        previousMedia.forEach { appendLine("# SAVED_MEDIA $it") }
+        report.forEach { appendLine("# ${redactIap2Log(it)}") }
+        previousMedia.forEach { appendLine("# SAVED_MEDIA ${redactIap2Log(it)}") }
         appendLine()
-        logs.forEach { appendLine(it) }
+        logs.forEach { appendLine(redactIap2Log(it)) }
         certificates.forEach { it.appendTo(this) }
     }
 
@@ -10293,9 +10393,10 @@ object HyperCarRepo {
             if (!ShizukuTools.isReady) return@launch false
             val result = runCatching { ShizukuTools.exec("am start -n $comp", 8_000) { entries.current(attempt) && canStart() } }.getOrNull()
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            shellStatus = result?.let { "am start exit=${it.code} out=${it.out.take(320)} err=${it.err.take(240)}" }
+            shellStatus = result?.let { "am start exit=${it.code} unconfirmed=${it.unconfirmed} out=${it.out.take(320)} err=${it.err.take(240)}" }
                 ?: "am start 未取得结果"
-            result?.ok == true
+            // Already dispatched. An uncertain result must not start a second activity over it.
+            result?.let { it.ok || it.unconfirmed } == true
         }, fallback = {
             shellStatus += runCatching {
                 ctx.startActivity(android.content.Intent().setComponent(

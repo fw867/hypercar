@@ -44,6 +44,26 @@ class InstrumentMapWindowTest {
         })
     }
 
+    @Test fun baiduRequiresItsDedicatedHiCarMapWindowAndHiddenIme() {
+        val provider = checkNotNull(instrumentMapProvider("hypercar-map-baidu"))
+        assertEquals(MapProvider.BAIDU, provider)
+        assertNull(instrumentMapProvider("hypercar-map-baidu2"))
+        val focus = "mCurrentFocus=Window{af21 u10 com.baidu.BaiduMap/com.baidu.hicar.HiCarMapsActivity}"
+        val valid = "$card\n$focus\nmImeWindow=null"
+        fun window(dump: String, id: Int = 12) = instrumentMapWindow(dump.lineSequence(), id, provider) {
+            error("Baidu cannot borrow a CarWith window")
+        }
+        assertEquals(InstrumentMapWindow("af21", 10), window(valid))
+        assertNull(instrumentMapWindow(valid.lineSequence(), 12, MapProvider.AMAP))
+        assertNull(window(valid.replace(focus, map)))
+        assertNull(window(valid.replace("HiCarMapsActivity", "HiCarWelcomeScreen")))
+        assertNull(window(valid.replace("BaiduMap/", "BaiduMap.fake/")))
+        assertNull(window(valid.replace("Id=12", "Id=0"), 0))
+        assertNull(window("Display: mDisplayId=0\n$focus\n$card\nmImeWindow=null"))
+        assertNull(window("$valid\ntype=ime visible=true"))
+        assertNull(window("$valid\nDUMP TIMEOUT"))
+    }
+
     data class Layer(val uid: Int, val secure: Boolean, val label: String)
     class LayerArgsBuilder {
         private var filter = -1L

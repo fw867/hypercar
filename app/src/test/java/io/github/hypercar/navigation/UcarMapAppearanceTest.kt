@@ -1,6 +1,8 @@
 package io.github.hypercar.navigation
 
+import io.github.hypercar.carui.BaiduMapAccess
 import io.github.hypercar.carui.CarThemeMode
+import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.carui.ReceiverUiStore
 import io.github.hypercar.shizuku.ShellMutation
 import kotlinx.coroutines.CompletableDeferred
@@ -17,7 +19,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-class AmapUcarAppearanceTest {
+class UcarMapAppearanceTest {
     private val ui = ReceiverUiStore()
     private val writes = mutableListOf<String>()
     private var deletes = 0
@@ -25,7 +27,7 @@ class AmapUcarAppearanceTest {
     private var original: String? = "0"
     private var key = Any()
     private var readFailed = false
-    private val state = AmapUcarAppearanceState()
+    private val state = UcarMapAppearanceState()
 
     private fun sync(
         theme: CarThemeMode = CarThemeMode.AUTO,
@@ -59,6 +61,61 @@ class AmapUcarAppearanceTest {
             original = v
             ShellMutation.Succeeded
         }
+    }
+
+    @Test fun baiduNeedsTheCurrentConfirmedNativeTaskEvenWhenAnOldReadFinishesLate() = runTest {
+        val access = BaiduMapAccess { current }
+        fun allowed() = MapProvider.BAIDU.acceptsUcarNight(true, access)
+        assertFalse(allowed())
+        access.confirm()
+        assertTrue(allowed())
+        assertFalse(MapProvider.BAIDU.acceptsUcarNight(false, access))
+        assertFalse(MapProvider.BAIDU.acceptsUcarNight(true, null))
+        assertFalse(MapProvider.AMAP.acceptsUcarNight(true, access))
+        assertTrue(MapProvider.AMAP.acceptsUcarNight(true, null))
+        assertFalse(MapProvider.AMAP.acceptsUcarNight(false, null))
+        for (other in MapProvider.entries.filterNot { it.usesCarInterface }) {
+            assertFalse(other.acceptsUcarNight(true, null))
+            assertFalse(other.acceptsUcarNight(true, access))
+        }
+        ui.setLegacyNight(true)
+        val receiver = ui.state.value
+        assertFalse(state.sync(receiver.session, receiver, current = ::allowed, bindingKey = access,
+            readCurrent = { current = false; Result.success("0") },
+            writeValue = { error("retired Baidu display") }))
+        assertFalse(allowed())
+        assertFalse(state.pendingRestore)
+    }
+
+    @Test fun baiduLayoutHandoffAndNewReceiverKeepOneBackupWithoutReplayingOldNight() = runTest {
+        original = "2"
+        ui.handle("mapAppearanceUpdate", """{"night":true}""")
+        val previous = ui.state.value.session
+        var attached: BaiduMapAccess? = null
+        fun attach(): BaiduMapAccess {
+            lateinit var access: BaiduMapAccess
+            access = BaiduMapAccess { attached === access }
+            attached = access
+            access.confirm()
+            return access
+        }
+        suspend fun send(access: BaiduMapAccess, session: Long = ui.state.value.session) =
+            state.sync(session, ui.state.value, current = { MapProvider.BAIDU.acceptsUcarNight(true, access) },
+                bindingKey = access, readCurrent = { Result.success(original) },
+                writeValue = { writes.add(it); original = it; ShellMutation.Succeeded })
+        val card = attach()
+        assertTrue(send(card))
+        val fullscreen = attach()
+        assertFalse(send(fullscreen))
+        ui.reset()
+        ui.setLegacyNight(false)
+        val reconnected = attach()
+        assertFalse(send(card))
+        assertFalse(send(fullscreen))
+        assertFalse(send(reconnected, previous))
+        assertTrue(send(reconnected))
+        assertTrue(restore())
+        assertEquals(listOf("1", "0", "2"), writes)
     }
 
     @Test fun failedOrMalformedReadNeverAuthorizesOverwriteOrDelete() {
@@ -220,7 +277,7 @@ class AmapUcarAppearanceTest {
     private val restoredDisplays = mutableListOf<Int>()
     private var live: Result<String?> = Result.success("1")
     private fun CoroutineScope.retry(execute: suspend (String?, () -> Boolean) -> Boolean) =
-        AmapUcarRestore(CoroutineScope(coroutineContext + Dispatchers.Unconfined), Mutex(), state,
+        UcarMapRestore(CoroutineScope(coroutineContext + Dispatchers.Unconfined), Mutex(), state,
             grants, { grants.value }, { v, valid ->
                 if (execute(v, valid)) ShellMutation.Succeeded else ShellMutation.NotStarted
             }, { live }) { restoredDisplays.add(it) }
@@ -297,7 +354,7 @@ class AmapUcarAppearanceTest {
         grants.value = Any()
         var reads = 0
         var attempts = 0
-        val retry = AmapUcarRestore(this, Mutex(), state, grants, { grants.value }, { _, _ ->
+        val retry = UcarMapRestore(this, Mutex(), state, grants, { grants.value }, { _, _ ->
             if (++attempts == 1) ShellMutation.NotStarted else ShellMutation.Succeeded
         }, { if (++reads == 1) Result.failure(IllegalStateException()) else live }) { restoredDisplays.add(it) }
         retry.stop(8)
@@ -313,7 +370,7 @@ class AmapUcarAppearanceTest {
         assertTrue(sync(CarThemeMode.DARK))
         grants.value = Any()
         var attempts = 0
-        val retry = AmapUcarRestore(this, Mutex(), state, grants, { grants.value }, { _, _ ->
+        val retry = UcarMapRestore(this, Mutex(), state, grants, { grants.value }, { _, _ ->
             attempts++; ShellMutation.NotStarted
         }, { live }) { fail() }
         retry.stop(8)

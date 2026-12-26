@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.os.IBinder
 import rikka.shizuku.Shizuku
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import android.os.Looper
@@ -22,6 +24,7 @@ import java.util.concurrent.RejectedExecutionException
 import moe.shizuku.server.IShizukuService
 import android.os.ParcelFileDescriptor
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -47,6 +50,8 @@ data class ExecResult(
     val code: Int,
     val out: String,
     val err: String,
+    // A dispatched command with no reliable exit cannot safely be retried.
+    val unconfirmed: Boolean = false,
 ) {
     /** exit=0。注意：对 `cmd wifi connect-network` 而言 exit=0 **不代表已连上**（见 WifiJoiner）。 */
     val ok: Boolean get() = code == 0
@@ -195,10 +200,26 @@ object ShizukuTools {
      */
     suspend fun exec(command: String, timeoutMs: Long = 8_000, canStart: (() -> Boolean)? = null): ExecResult {
         assertNotMainThread(command)
+        if (ShellDeadline.requiresAdmission(command)) {
+            return execEffect(command, timeoutMs, canStart, trackLaunch = false)
+        }
         return ShellDeadline.run(timeoutMs) { remaining, active ->
             doExec(command, timeoutMs, { active() && canStart?.invoke() != false && active() }, remaining)
         }
     }
+
+    /** The launch owner must record a possible cold start before releasing its package lock. */
+    internal suspend fun execLaunch(command: String, timeoutMs: Long, canStart: () -> Boolean): ExecResult {
+        assertNotMainThread(command)
+        require(command.startsWith("am start "))
+        val grant = currentGrant ?: return ExecResult(-1, "", "Shizuku 未就绪")
+        return execEffect(command, timeoutMs, { canStart() && currentGrant === grant }, trackLaunch = true)
+    }
+
+    private suspend fun execEffect(command: String, timeoutMs: Long, canStart: (() -> Boolean)?, trackLaunch: Boolean) =
+        ShellDeadline.effect(timeoutMs, canStart, trackLaunch) { remaining, sendPermit ->
+            doExec(command, timeoutMs, remaining = remaining, sendPermit = sendPermit)
+        }
 
     /** A timed-out caller must not race a still-running settings put/delete with another write. */
     internal suspend fun mutateSetting(command: String, current: () -> Boolean): ShellMutation {
@@ -235,14 +256,28 @@ object ShizukuTools {
     }
 
     private fun doExec(command: String, timeoutMs: Long, canStart: (() -> Boolean)? = null,
-                       remaining: () -> Long = { timeoutMs }): ExecResult {
+                       remaining: () -> Long = { timeoutMs }, sendPermit: ((OutputStream) -> ExecResult?)? = null): ExecResult {
         val binder = rikka.shizuku.Shizuku.getBinder()
             ?: return ExecResult(-1, "", "Shizuku 未连接")
         return try {
             val service = IShizukuService.Stub.asInterface(binder)
             if (canStart?.invoke() == false) return ExecResult(-1, "", "启动请求已失效")
-            val process = service.newProcess(arrayOf("sh", "-c", command), null, null)
-            collectShellOutput(remaining().coerceAtLeast(0),
+            // newProcess and getOutputStream can both stall in Binder. The child waits
+            // for a permit on stdin, so a late Binder return cannot start a retired app.
+            val script = if (sendPermit == null) command else ShellDeadline.prepare(command)
+            val process = service.newProcess(arrayOf("sh", "-c", script), null, null)
+            if (sendPermit != null) {
+                var sent = false
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(process.outputStream).use { input ->
+                        sendPermit(input)?.let { return it }
+                        sent = true
+                    }
+                } finally {
+                    if (!sent) runCatching { process.destroy() }
+                }
+            }
+            collectShellOutput(remaining().coerceAtLeast(0) + if (sendPermit == null) 0 else ShellDeadline.EXIT_GRACE_MS,
                 stdout = { ParcelFileDescriptor.AutoCloseInputStream(process.inputStream) },
                 stderr = { ParcelFileDescriptor.AutoCloseInputStream(process.errorStream) },
                 waitExit = { ms ->
@@ -254,6 +289,11 @@ object ShizukuTools {
             ExecResult(-1, "", "命令执行失败：${t.message ?: t.javaClass.simpleName}")
         }
     }
+}
+
+internal class ShellDispatchCancelled(val cancellation: CancellationException) :
+    CancellationException("Launch cancelled after dispatch") {
+    init { initCause(cancellation) }
 }
 
 internal sealed interface ShellMutation {
@@ -268,6 +308,66 @@ internal object ShellDeadline {
     private val workers = ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS, ArrayBlockingQueue(32),
         java.util.concurrent.ThreadFactory { task -> Thread(task, "HyperCar-shell").apply { isDaemon = true } }
     ).apply { allowCoreThreadTimeOut(true) }
+
+    // Keep read-only stack queries, diagnostics and audio polling on the original path.
+    fun requiresAdmission(command: String) = command.startsWith("am ") && command != "am stack list" ||
+        command.startsWith("wm set-") || command.startsWith("input ")
+
+    // The child's timeout is rounded up to whole seconds for Android toybox. Leave
+    // room for it to terminate before the owner releases its task/display lock.
+    const val EXIT_GRACE_MS = 1_500L
+    fun prepare(command: String): String {
+        // Run shell operators inside timeout, keeping simple am/wm/input invocations direct.
+        val target = if (command.any { it in ";&|<>\n`\$()" }) "sh -c ${shellQuote(command)}" else command
+        return "read -r -t 15 budget || exit 125\nexec timeout \"\$budget\" $target"
+    }
+    fun permit(remaining: Long) = if (remaining <= 0) null else "${(remaining + 999) / 1000}\n".toByteArray()
+
+    fun writePermit(input: OutputStream, remaining: () -> Long, current: () -> Boolean,
+                    admit: () -> Boolean): ExecResult? {
+        // A display/owner check can block in Binder. Do not give that time back to the child.
+        if (!current()) return ExecResult(-1, "", "启动请求已失效")
+        val bytes = permit(remaining()) ?: return ExecResult(-1, "", "命令超时")
+        // Only the write (with potentially unknown delivery) may follow the single admission.
+        if (!admit()) return ExecResult(-1, "", "启动请求已失效")
+        input.write(bytes)
+        return null
+    }
+
+    suspend fun effect(timeoutMs: Long, current: (() -> Boolean)?, trackLaunch: Boolean = false,
+                       block: (() -> Long, (OutputStream) -> ExecResult?) -> ExecResult): ExecResult {
+        val started = System.nanoTime()
+        val open = AtomicBoolean(true)
+        val finished = CompletableDeferred<Unit>()
+        // Close admission atomically even when cancellation races the permit write.
+        suspend fun closeAdmission(): Boolean {
+            if (open.compareAndSet(true, false)) return false
+            if (!finished.isCompleted) {
+                withContext(NonCancellable) {
+                    val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                    withTimeoutOrNull(timeoutMs - elapsed + EXIT_GRACE_MS) { finished.await() }
+                }
+            }
+            return true
+        }
+        val result = try {
+            run(timeoutMs) { remaining, active ->
+                try {
+                    block(remaining) { input ->
+                        writePermit(input, remaining, { active() && current?.invoke() != false }) {
+                            active() && open.compareAndSet(true, false)
+                        }
+                    }
+                } finally { finished.complete(Unit) }
+            }
+        } catch (e: Throwable) {
+            if (closeAdmission() && trackLaunch && e is CancellationException) throw ShellDispatchCancelled(e)
+            throw e
+        }
+        val dispatched = closeAdmission()
+        return if (dispatched && (result.code < 0 || result.code == 124 || result.code >= 128))
+            result.copy(unconfirmed = true) else result
+    }
 
     suspend fun mutate(timeoutMs: Long, block: (() -> Boolean) -> ExecResult): ShellMutation {
         // Admission and timeout compete for one ticket immediately before newProcess.

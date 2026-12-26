@@ -1,0 +1,338 @@
+package io.github.hypercar.core
+
+import io.github.hypercar.spike.xiaomiVisibleMapWindow
+import io.github.hypercar.spike.xiaomiMapDisplay
+import io.github.hypercar.spike.xiaomiBaiduFocus
+import io.github.hypercar.spike.carWithMapIdentity
+import io.github.hypercar.spike.xiaomiBaiduWindows
+import io.github.hypercar.spike.ShellInstrumentMap
+import io.github.hypercar.carui.MapProvider
+import org.junit.Assert.*
+import org.junit.Test
+
+class CarWithBaiduMapTest {
+    private val host = "com.miui.carlink"
+    private val mini = "com.baidu.hicar.minimap.MiniMapActivity"
+    private val big = "com.baidu.hicar.HiCarMapsActivity"
+    private val card = CarWithMapIdentity(12, "virtual:$host,10156,com.xiaomi.ucar.minimap,9",
+        "com.xiaomi.ucar.minimap", 10156, host, 5, 2074, 766)
+    private val full = card.copy(id = 14, uniqueId = "virtual:$host,10156,$host,11",
+        name = host, width = 2932, height = 800)
+    private val launcher = full.copy(id = 13, uniqueId = "virtual:$host,10156,$host,10")
+    private val sources = listOf(launcher, full, card)
+
+    private fun title(activity: String, token: String) = "Window{$token u0 com.baidu.BaiduMap/$activity}"
+    private fun display(id: Int, focus: String = "null") = """
+        Display: mDisplayId=$id (organized)
+        mCurrentFocus=$focus
+        InsetsSource id=3 type=ime frame=[0,0][0,0] visible=false
+    """.trimIndent()
+    private val displays = sources.joinToString("\n  mImeWindow=null  ") { display(it.id) }
+    private fun window(id: Int = 12, activity: String = mini, token: String = "abc", visible: Boolean = true) = """
+        Window #1 ${title(activity, token)}:
+          mDisplayId=$id taskId=12
+          mOwnerUid=10309 showForAllUsers=false package=com.baidu.BaiduMap appop=NONE
+          mObscured=false
+          mFullConfiguration={1.0 sw438dp w1185dp h438dp 280dpi nrml long}
+          mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+          Surface: shown=true mDrawState=HAS_DRAWN mLastHidden=false
+          isOnScreen=$visible
+          isVisible=$visible
+          mSurfaceController=Surface(name=VRI-com.baidu.BaiduMap/$activity#4207)/@0xac57382
+    """.trimIndent()
+
+    private fun select(windows: String, info: String = displays, hosts: List<CarWithMapIdentity> = sources) =
+        xiaomiVisibleMapWindow(hosts, info.lines(), windows.lines()) { 10309 }?.first
+
+    @Test fun sameTokenDoesNotAuthorizeTheSurfaceBeforeResizeOrRelaunch() {
+        val original = requireNotNull(select(window()))
+        for (line in listOf(window().replace("4207", "4208"), window().replace("ac57382", "ac57383"),
+            window().replace("280dpi", "336dpi"), window(activity = big))) {
+            val changed = requireNotNull(select(line))
+            assertEquals(original.windowToken, changed.windowToken)
+            assertNotEquals(original, changed)
+            assertEquals(changed, CarWithMapIdentity.parse(changed.wire()))
+        }
+        assertNull(select(window().replace("HAS_DRAWN", "DRAW_PENDING")))
+        assertNull(select(window().replace("shown=true", "shown=false")))
+        assertNull(select(window().replace("mSurfaceController=Surface", "mSurfaceController=null")))
+        assertNull(select(window() + "\n  mSurface=Surface(name=VRI-test#4255)/@0xa2"))
+        assertNull(select(window() + "\n  mDestroying=true"))
+        assertNull(select(window() + "\n  mAnimatingExit=true mDestroying=false"))
+        assertNull(select(window().replace("ac57382", "0")))
+        assertNull(select(window().replace("mObscured=false", "mObscured=true")))
+    }
+
+    @Test fun poweredOffDisplayCannotSupplyBaiduFramesEvenIfItsIdentitySurvives() {
+        val info = CarWithMapDisplaySelectionTest.DisplayInfo(host, card)
+        assertEquals(card, carWithMapIdentity(card.id, info, requirePowered = true))
+        info.state = 1 // Display.STATE_OFF
+        assertNull(carWithMapIdentity(card.id, info, requirePowered = true))
+        assertEquals(card, carWithMapIdentity(card.id, info))
+        info.state = 2
+        assertEquals(card, carWithMapIdentity(card.id, info, requirePowered = true))
+        assertNull(carWithMapIdentity(0, info, requirePowered = true))
+    }
+
+    @Test fun sameDumpArbitratesCachedAmapFocusAndVisibleBaiduWithoutInspectingHandset() {
+        val amap = "com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity"
+        val focus = display(12, title(mini, "abc")) + "\n" + display(14, "Window{def u0 $amap}")
+        val old = window(14, big, "def").replace("com.baidu.BaiduMap/$big", amap)
+            .replace("package=com.baidu.BaiduMap", "package=com.autonavi.minimap")
+        fun choose(lines: String) = xiaomiMapDisplay(sources, focus.lines(), { lines.lines() }) { 10309 }
+        assertNull(choose(old + "\n" + window()))
+        assertEquals(card, choose(old.replace("isVisible=true", "isVisible=false") + "\n" + window())?.displayOnly())
+        assertEquals(full, choose(old + "\n" + window(visible = false)))
+        assertEquals(full, choose(old + "\n" + window(0)))
+        assertNull(choose(old + "\nDUMP TIMEOUT"))
+        assertEquals(full, xiaomiMapDisplay(sources, display(14, "Window{def u0 $amap}").lines(),
+            { error("ordinary AMap should stay on the fast path") }) { error("unrelated UID lookup") })
+        val handset = display(0, title(big, "aaa")) + "\n" + display(14, "Window{def u0 $amap}")
+        assertEquals(full, xiaomiMapDisplay(sources, handset.lines(),
+            { error("handset task must not require a second dump") }) { error("unrelated UID lookup") })
+    }
+
+    @Test fun transientFocusLossDoesNotAnnounceASecondMapEntry() {
+        val src = requireNotNull(select(window(14, big)))
+        val info = display(14, title(big, "abc")).lines()
+        val foreground = CarWithForegroundEntry()
+        fun update(lines: List<String>): Long {
+            val obs = CarWithMapObservation.parse(src.wire() + xiaomiBaiduFocus(src, lines))
+            assertEquals(src, obs.source)
+            foreground.observe(obs.focused, obs.parentId)
+            return foreground.current
+        }
+        val first = update(info)
+        assertTrue(first > 0L)
+        assertEquals(0L, update(displays.lines()))
+        assertEquals(first, update(info))
+        assertEquals("away", xiaomiBaiduFocus(requireNotNull(select(window())), displays.lines()))
+    }
+
+    @Test fun onlyVisibleBaiduWindowCountsAndCardMayHostTheFullActivity() {
+        val onCard = requireNotNull(select(window() + "\n" + window(14, big, "def", false),
+            display(12, title(mini, "abc"))))
+        assertTrue(onCard.xiaomiBaidu)
+        assertEquals(MapProvider.BAIDU, onCard.mapProvider)
+        assertEquals(card, onCard.displayOnly())
+        assertEquals("abc", onCard.windowToken)
+        val expanded = requireNotNull(select(window(14, big, "def") + "\n" + window(visible = false)))
+        assertEquals(full, expanded.displayOnly())
+        assertEquals(expanded, CarWithMapObservation.parse(expanded.wire() + "focused").source)
+        val moved = requireNotNull(select(window(12, big, "def")))
+        assertEquals(card, moved.displayOnly())
+        assertEquals(expanded.windowToken, moved.windowToken)
+        assertNull(select(window() + "\n" + window(14, big, "def")))
+        assertNull(select(window(14, mini)))
+        assertNull(select(window() + "\n" + window(14, big, "def")
+            .replace("com.baidu.BaiduMap/$big", "com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity")))
+        assertNull(select(window(visible = false)))
+        assertNull(select(window(activity = "com.baidu.hicar.HiCarWelcomeScreen")))
+    }
+
+    @Test fun rejectedWithoutExactDisplayOwnerWindowAndImeEvidence() {
+        for (bad in listOf(card.copy(id = 0), card.copy(type = 1), card.copy(ownerUid = 1000),
+            card.copy(ownerPackage = "com.baidu.carlife.xiaomi"), card.copy(ownerUid = 110156),
+            card.copy(uniqueId = full.uniqueId), card.copy(name = "primary"))) {
+            assertNull(select(window(bad.id), display(bad.id), listOf(bad)))
+        }
+        assertNull(select(window(0)))
+        assertNull(select(window().replace("10309", "10308")))
+        assertNull(select(window().replace("package=com.baidu.BaiduMap", "package=other.app")))
+        assertNull(select(window().replace("mObscured=false", "mObscured=true")))
+        assertNull(select(window().replace("mHasSurface=true", "mHasSurface=false")))
+        assertNull(select(window().replace("u0 ", "u1 ")))
+        assertNull(select(window(), display(12, title(mini, "123"))))
+        assertNull(select(window(), display(12, "Window{abc u0 other.app/.Other}")))
+        assertNull(select(window(), display(12).replace("visible=false", "visible=true")))
+        assertNull(select(window(), display(14)))
+        assertNull(select(window() + "\nDUMP TIMEOUT"))
+        assertNull(select(window(), displays + "\nDUMP TIMEOUT"))
+        assertNull(select(window(), display(12).replace("mCurrentFocus=null", "")))
+        assertNull(xiaomiVisibleMapWindow(sources, displays.lines(), window().lines()) { 110309 })
+    }
+
+    @Test fun wireIdentityAndStaleSamplesAreBoundToProviderDisplayAndWindow() {
+        val bound = requireNotNull(select(window()))
+        val fields = bound.wire()
+        assertEquals(bound, CarWithMapIdentity.parse(fields))
+        assertEquals(bound, CarWithMapObservation.parse(fields + "away").source)
+        assertNull(CarWithMapObservation.parse(fields + "focused").source)
+        assertNull(CarWithMapObservation.parse(fields).source)
+        assertNull(CarWithMapObservation.parse(fields + "away", "com.oplus.ocar").source)
+        assertNull(CarWithMapIdentity.parse(card.wire() + "abc"))
+        assertNull(CarWithMapObservation.parse(card.wire() + "abc").source)
+        assertNull(CarWithMapObservation.parse(card.wire() + "baidu").source)
+        assertNull(CarWithMapObservation.parse(card.wire() + "baidu:abc" + "away").source)
+        assertNull(CarWithMapIdentity.parse(fields.clone().also { it[4] = "com.baidu.carlife.xiaomi" }))
+        assertNull(CarWithMapIdentity.parse(fields.clone().also { it[8] = "baidu:bad-token" }))
+        assertNull(CarWithMapIdentity.parse(fields.clone().also { it[8] += ":unexpected" }))
+        val state = CarWithMapBindingState<Any>()
+        val service = Any()
+        val first = state.update(bound, service)
+        val second = state.update(requireNotNull(select(window(token = "aaa"))), service)
+        val third = state.update(requireNotNull(select(window(14, big, "aaa"))), service)
+        val fourth = state.update(card, service) // AMap on the same card
+        for (old in listOf(first, second, third)) {
+            assertEquals(0L, state.acquireWrite(old))
+            assertFalse(state.clearIfCurrent(old))
+        }
+        assertTrue(state.isCurrent(fourth))
+        assertFalse(fourth.source.xiaomiBaidu)
+        assertEquals(MapProvider.AMAP, fourth.source.mapProvider)
+    }
+
+    @Test fun writeCheckRejectsAReplacedSurfaceAndIgnoresALateCheckFromThePreviousSession() {
+        val state = CarWithMapBindingState<Any>()
+        val service = Any()
+        val cardSource = requireNotNull(select(window()))
+        val ticket = state.update(cardSource, service)
+        val resized = requireNotNull(select(window().replace("280dpi", "336dpi")))
+        assertTrue(state.verifyWindow(ticket) { it == cardSource })
+        assertFalse(state.verifyWindow(ticket) { it == resized })
+        assertFalse(state.verifyWindow(ticket) { false })
+        assertFalse(state.verifyWindow(ticket) {
+            state.clear()
+            state.update(cardSource, service, Any())
+            it == cardSource
+        })
+        val current = requireNotNull(state.current)
+        assertFalse(state.clearIfCurrent(ticket))
+        assertTrue(state.verifyWindow(current) { it == cardSource })
+        assertFalse(state.verifyWindow(ticket) { error("retired binding") })
+        val amap = state.update(card, service)
+        assertTrue(state.verifyWindow(amap) { error("no Baidu check for AMap") })
+    }
+
+    @Test fun combinedQueryIsFreshAndKeepsWindowFieldsOutOfDisplayFocus() {
+        val prefix = "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n"
+        val windows = mutableListOf(window(), window().replace("280dpi", "336dpi"), window(14, big))
+        val seen = mutableListOf<String>()
+        fun read(): CarWithMapIdentity? {
+            val dump = xiaomiBaiduWindows { query ->
+                seen += query
+                (prefix + displays + "\n" + windows.removeAt(0) + "\n mGlobalConfiguration={}\n mCurrentFocus=null").lines()
+            } ?: return null
+            assertFalse(dump.displays.any { "Window #" in it })
+            return xiaomiVisibleMapWindow(sources, dump.displays, dump.windows) { 10309 }?.first
+        }
+        val first = requireNotNull(read())
+        assertNotEquals(first, read())
+        assertEquals(full, read()?.displayOnly())
+        assertEquals(List(3) { "visible-apps" }, seen)
+    }
+
+    @Test fun partialOrExitingWindowsCannotAuthorizeTheOldCardDuringASwitch() {
+        val prefix = "WINDOW MANAGER DISPLAY CONTENTS\n$displays\n"
+        val old = window()
+        val incoming = window(14, big, "def")
+        assertNull(xiaomiBaiduWindows { (prefix + old).lines() })
+        assertNull(xiaomiBaiduWindows { (prefix + old + "\n" + incoming.substringBefore("mHasSurface")).lines() })
+        assertNull(select(old + "\n" + incoming.substringBefore("isVisible")))
+        assertNull(select(old + "\n" + incoming.substringBefore("mDisplayId")))
+        assertNull(select(old + "\n  mActivityRecord.visibleRequested=false"))
+        assertNull(select(old + "\n  mRemoveOnExit=true"))
+        assertNull(select(old.replace("280dpi", "")))
+        assertNull(select(old.replace("mDrawState=HAS_DRAWN", "")))
+        assertEquals(card, select(old + "\n" + window(14, big, "def", false))?.displayOnly())
+        assertEquals(full, select(window(visible = false) + "\n" + incoming)?.displayOnly())
+        assertNull(select(window(visible = false) + "\n" + window(0, big, "def")))
+    }
+
+    @Test fun olderDumpLayoutGetsFreshSectionsButTimeoutCannotReuseAPartialAnswer() {
+        val queries = mutableListOf<String>()
+        val compatible = requireNotNull(xiaomiBaiduWindows { section ->
+            queries += section
+            when (section) {
+                "displays" -> displays.lines()
+                "windows" -> window().lines()
+                else -> window(14, big).lines()
+            }
+        })
+        assertEquals(listOf("visible-apps", "displays", "windows"), queries)
+        assertEquals(window().lines(), compatible.windows)
+        assertNull(xiaomiBaiduWindows { null })
+        assertNull(xiaomiBaiduWindows { (displays + "\n" + window() + "\nDUMP TIMEOUT").lines() })
+        assertNull(xiaomiBaiduWindows { if (it == "windows") null else window().lines() })
+    }
+
+    @Test fun expiredWindowRequestsNeverCompleteOrStartAnotherFallback() {
+        val combined = ("WINDOW MANAGER DISPLAY CONTENTS\n" + displays + "\n" + window()).lines()
+        val queries = mutableListOf<String>()
+        var live = true
+        assertNull(xiaomiBaiduWindows({ live }) {
+            live = false
+            combined
+        })
+        assertNull(xiaomiBaiduWindows({ live }) { error("expired request") })
+        live = true
+        assertNull(xiaomiBaiduWindows({ live }) {
+            queries.add(it)
+            if (it == "displays") live = false
+            window().lines()
+        })
+        assertEquals(listOf("visible-apps", "displays"), queries)
+    }
+
+    @Test fun combinedDumpPreservesImeAndCompetingDisplayGuards() {
+        fun choose(info: String, details: String): CarWithMapIdentity? {
+            val dump = requireNotNull(xiaomiBaiduWindows {
+                ("WINDOW MANAGER DISPLAY CONTENTS\n" + info + "\n" + details + "\n mGlobalConfiguration={}").lines()
+            })
+            return xiaomiVisibleMapWindow(sources, dump.displays, dump.windows) { 10309 }?.first
+        }
+        assertEquals(card, choose(displays, window())?.displayOnly())
+        assertNull(choose(displays.replace("visible=false", "visible=true"), window()))
+        assertNull(choose(displays, window() + "\n" + window(14, big, "aaa")))
+        assertNull(choose(displays, window(0)))
+        assertNull(choose(display(12, title(mini, "def")), window()))
+        val current = display(12) + "\n mTopFullscreenOpaqueWindowState=" + title(mini, "abc")
+        val switched = display(14, title(big, "def"))
+        assertEquals(card, choose(current, window())?.displayOnly())
+        assertNull(choose(current.replace("abc", "def"), window()))
+        assertNull(choose(current + "\n" + switched, window()))
+        assertEquals(card, choose(current + "\n" + display(0, title(big, "def")), window())?.displayOnly())
+    }
+
+    @Test fun slowWriteChecksCannotRetireARenewedWindowOrAReconnectedSession() {
+        val state = CarWithMapBindingState<Any>()
+        val service = Any()
+        val src = requireNotNull(select(window()))
+        val original = state.update(src, service)
+        assertFalse(state.verifyWindow(original) {
+            // The receiver gave up on this write. Discovery has since successfully
+            // observed the same window and intentionally kept the same ticket.
+            assertSame(original, state.update(src, service))
+            assertTrue(state.verifyWindow(original) { it == src })
+            false
+        })
+        assertSame(original, state.current)
+        assertFalse(state.clearAfterCapture(original, 5, 6))
+        assertFalse(state.verifyWindow(original) {
+            state.update(src, service, Any())
+            true
+        })
+        val new = requireNotNull(state.current)
+        assertNotSame(original, new)
+        assertFalse(state.clearAfterCapture(original, 6, 6))
+        assertTrue(state.verifyWindow(new) { it == src })
+        val stamp = state.acquireWrite(new)
+        try { assertNotEquals(0L, stamp) } finally { state.releaseWrite(stamp) }
+        assertTrue(state.clearAfterCapture(new, 7, 7))
+    }
+
+    @Test fun baiduMirrorStopsAtFirstValidFrameAndBoundsTheTotalRetryWait() {
+        fun waits(vararg frames: String?): List<Long> {
+            val delays = mutableListOf<Long>()
+            var reads = 0
+            val result = ShellInstrumentMap.captureBaiduMirror({ delays += it }) { frames[reads++] }
+            assertEquals(frames.last(), result)
+            assertEquals(frames.size, reads)
+            return delays
+        }
+        assertEquals(emptyList<Long>(), waits("ready"))
+        assertEquals(listOf(12L), waits(null, "early"))
+        assertEquals(listOf(12L, 28L), waits(null, null, "late"))
+        assertEquals(40L, waits(null, null, null).sum())
+    }
+}

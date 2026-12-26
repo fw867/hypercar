@@ -7,15 +7,12 @@ import org.junit.Test
 class WifiApprovalPolicyTest {
     @Test fun shellSelectionNeverTriggersPrompt() {
         val state = WifiApprovalPromptState()
-        state.beginJoin()
         assertFalse(state.claim(shellSelectionExpected = true, mainActivityForeground = false, colorOsLike = true))
-        assertFalse(state.finishAttempt())
         assertFalse(state.finishJoin())
     }
 
     @Test fun foregroundOrNonColorOsDoesNotTriggerPrompt() {
         val state = WifiApprovalPromptState()
-        state.beginJoin()
         assertFalse(state.claim(shellSelectionExpected = false, mainActivityForeground = true, colorOsLike = true))
         assertFalse(state.claim(shellSelectionExpected = false, mainActivityForeground = false, colorOsLike = false))
         // Neither non-trigger consumes the one prompt for this join round.
@@ -24,34 +21,37 @@ class WifiApprovalPolicyTest {
 
     @Test fun retriesInOneJoinTriggerOnlyOnceAndCleanupIsIdempotent() {
         val state = WifiApprovalPromptState()
-        state.beginJoin()
         assertTrue(state.claim(shellSelectionExpected = false, mainActivityForeground = false, colorOsLike = true))
-        // Early return / exception path: notification must be dismissed once.
-        assertTrue(state.finishAttempt())
-        assertFalse(state.finishAttempt())
         // Hint fallback and full-scan retry in the same join stay quiet.
         assertFalse(state.claim(shellSelectionExpected = false, mainActivityForeground = false, colorOsLike = true))
         assertFalse(state.claimFallback(shellSelectionFailed = true, mainActivityForeground = false, colorOsLike = true))
-        assertFalse(state.finishJoin())
-        // The next join round may prompt again.
-        state.beginJoin()
-        assertTrue(state.claim(shellSelectionExpected = false, mainActivityForeground = false, colorOsLike = true))
         assertTrue(state.finishJoin())
+        assertFalse(state.finishJoin())
+        assertFalse(state.claim(false, false, true))
+    }
+
+    @Test fun joinCancelledDuringFullScanCannotDismissTheNextJoinsNotification() {
+        val old = WifiApprovalPromptState()
+        val fresh = WifiApprovalPromptState()
+        assertTrue(old.claim(false, false, true))
+        assertFalse(old.claim(false, false, true))
+        assertTrue(fresh.claim(false, false, true))
+        val notifications = mutableSetOf(old.tag, fresh.tag)
+        if (old.finishJoin()) notifications.remove(old.tag)
+        assertTrue(notifications.single() == fresh.tag)
+        assertTrue(fresh.finishJoin())
     }
 
     @Test fun failedShellSelectorCanClaimFallbackOnce() {
         val state = WifiApprovalPromptState()
-        state.beginJoin()
         assertFalse(state.claim(shellSelectionExpected = true, mainActivityForeground = false, colorOsLike = true))
         assertTrue(state.claimFallback(shellSelectionFailed = true, mainActivityForeground = false, colorOsLike = true))
         assertFalse(state.claimFallback(shellSelectionFailed = true, mainActivityForeground = false, colorOsLike = true))
-        assertTrue(state.finishAttempt())
-        assertFalse(state.finishJoin())
+        assertTrue(state.finishJoin())
     }
 
     @Test fun shellDisconnectAfterSubmitClaimsSystemSelectionFallbackOnce() {
         val state = WifiApprovalPromptState()
-        state.beginJoin()
         // Pre-submit expected shell selection so no upfront prompt was shown.
         assertFalse(state.claim(shellSelectionExpected = true, mainActivityForeground = false, colorOsLike = true))
         // When shell armed successfully, no fallback prompt is needed.
@@ -74,7 +74,6 @@ class WifiApprovalPolicyTest {
             mainActivityForeground = false,
             colorOsLike = true,
         ))
-        assertTrue(state.finishAttempt())
-        assertFalse(state.finishJoin())
+        assertTrue(state.finishJoin())
     }
 }

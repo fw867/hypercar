@@ -47,7 +47,7 @@ class SpikeCaster(
     internal val videoEngineToken get() = frameAdmission.binding.engineToken
     internal val videoBinding get() = frameAdmission.binding
     private var codec: MediaCodec? = null
-    private var inputSurface: Surface? = null
+    @Volatile private var inputSurface: Surface? = null
     private var thread: HandlerThread? = null
 
     @Volatile

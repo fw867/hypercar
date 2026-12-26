@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::airplay::{self, AirplayParams, SocketProvider, TouchInput};
 use crate::audio_out::AudioOut;
-use crate::audio_resource::PlaybackIntent;
+use crate::audio_resource::{PlaybackFence, PlaybackIntent};
 use crate::audio_resample::PcmToStereo;
 use crate::screen::ScreenSender;
 use crate::video_format::FrameOrigin;
@@ -65,7 +65,7 @@ pub enum SourceEvent {
     /// 编码器画布尺寸变化（对齐 AirPlay VideoConfig 宽高）。
     EncoderResolution { width: u32, height: u32, carwith: bool, source_epoch: Option<u64> },
     /// 音频流开始（tts=true 表示提示音，参与闪避混音）。
-    AudioInit { tts: bool, rate: u32, channels: u8 },
+    AudioInit { tts: bool, rate: u32, channels: u8, at: std::time::Instant },
     VoiceAudioInit { rate:u32, channels:u8, generation:Option<u64> },
     VoiceAudioData { rate:u32, channels:u8, data:Vec<u8> },
     VoiceAudioStop,
@@ -78,6 +78,12 @@ pub enum SourceEvent {
     /// 一包 PCM（16-bit 小端，交错）。
     AudioData { tts: bool, rate: u32, channels: u8, data: Vec<u8>, received_at: std::time::Instant, capture_nanos: Option<u64>, media_lane: Option<MediaArrival> },
     MediaTransportState { lane: u64, active: bool },
+}
+
+impl SourceEvent {
+    pub(crate) fn audio_init(tts: bool, rate: u32, channels: u8) -> Self {
+        Self::AudioInit { tts, rate, channels, at: std::time::Instant::now() }
+    }
 }
 
 #[cfg(test)]
@@ -385,6 +391,7 @@ pub async fn run_engine(
     touch_size: Arc<Mutex<(u32, u32)>>,
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
     receiver_audio_generation: Arc<std::sync::atomic::AtomicU64>,
+    playback_fence: Arc<PlaybackFence>,
 ) -> Result<(), String> {
     let stop = shutdown.signal.clone();
     let mut tasks = EngineTasks::default();
@@ -400,7 +407,9 @@ pub async fn run_engine(
     let ccnc = cfg.head_unit_profile == "hyundai_ccnc" && cfg.screen_resource_lifecycle && !cfg.desktop_receiver;
     let box_media = (cfg.head_unit_profile == "wireless_carplay_box" || ccnc).then(|| {
         let generation = receiver_audio_generation.clone();
-        Arc::new(Mutex::new(if ccnc { BoxMedia::ccnc(generation) } else { BoxMedia::new(generation) }))
+        let mut state = if ccnc { BoxMedia::ccnc(generation) } else { BoxMedia::new(generation) };
+        state.fence = playback_fence.clone();
+        Arc::new(Mutex::new(state))
     });
     let (audio_claim_tx, mut audio_claim_rx) = mpsc::channel::<(PlaybackIntent, std::time::Instant)>(4);
     let (video_tx, video_rx) = crate::video_queue::channel();
@@ -445,10 +454,10 @@ pub async fn run_engine(
                 let source_claims = audio_claim_tx.clone();
                 let source_claim_generation = receiver_audio_generation.clone();
                 let source_box_media = box_media.clone();
+                let mut user_resume = CarLifeUserResume { fence: playback_fence.clone(), ..Default::default() };
                 tasks.spawn(async move {
                     // Keep channel senders and the hub alive for the entire source task.
                     let _input = crate::carwith_source::InputLease(hub);
-                    let mut user_resume = CarLifeUserResume::default();
                     while let Some((ev, origin)) = life_events.recv().await {
                         if headset {
                             let verified = source_pipeline.lock().m2pro_verified;
@@ -460,9 +469,9 @@ pub async fn run_engine(
                                 emit_log(&format!("CARWITH-UI: GO_TO_DESKTOP -> AirPlay requestUI queued={queued}"));
                             }
                             CarLifeEvent::SourceReset { .. } => {
+                                user_resume.stop();
                                 let epoch = source_pipeline.lock().invalidate_external_video();
                                 *carwith_touch_size.lock() = (0, 0);
-                                user_resume.reset();
                                 crate::emit_carlife_media("", None);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                                 let _ = voice_keys.send(crate::voice_key::RESET.into());
@@ -480,16 +489,13 @@ pub async fn run_engine(
                             CarLifeEvent::MediaInfo(json, art) => crate::emit_carlife_media(&json, art.as_deref()),
                             CarLifeEvent::NowPlayingStatus(status) => crate::emit_carlife_status(status),
                             CarLifeEvent::MediaTransportState { lane, active, playback } => {
+                                let resume = user_resume.observe_transport(origin, lane, playback);
                                 let _ = atx.send(SourceEvent::MediaTransportState { lane, active });
-                                if !user_resume.observe_transport(origin, lane, playback) { continue; }
+                                if !resume { continue; }
                                 let modes = source_pipeline.lock().touch_modes.upgrade();
                                 if let Some(modes) = modes {
-                                    let (screen_owned, audio_owned) = {
-                                        let current = modes.lock();
-                                        (current.screen_owned(), current.audio_owned())
-                                    };
-                                    if screen_owned && !audio_owned {
-                                        let intent = PlaybackIntent::play(&source_claim_generation);
+                                    let intent = user_resume.claim(&modes.lock(), &source_claim_generation);
+                                    if let Some(intent) = intent {
                                         let at = std::time::Instant::now();
                                         if let Some(state) = &source_box_media {
                                             state.lock().play(intent, at);
@@ -504,7 +510,7 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::NavigationReset => {
                                 // The command connection closed, including retries of the same source.
-                                user_resume.reset();
+                                user_resume.stop();
                                 crate::emit_carlife_media("", None);
                                 crate::emit_carwith_navigation(navigation_token, None, true, None);
                             }
@@ -545,10 +551,10 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::VoiceAudioStop => {let _=atx.send(SourceEvent::VoiceAudioStop);}
                             CarLifeEvent::AudioInit { tts, rate, channels, .. } => {
-                                let _ = atx.send(SourceEvent::AudioInit { tts, rate, channels });
+                                let _ = atx.send(SourceEvent::audio_init(tts, rate, channels));
                             }
                             CarLifeEvent::AudioStop { tts, .. } => {
-                                if !tts { user_resume.reset(); }
+                                if !tts { user_resume.stop(); }
                                 let _ = atx.send(SourceEvent::AudioStop { tts });
                             }
                             CarLifeEvent::AudioData { tts, rate, channels, data, received_at, media_lane } => {
@@ -913,7 +919,8 @@ pub async fn run_engine(
                     _ = stop_audio_claim.notified() => return,
                     request = audio_claim_rx.recv() => {
                         let Some(first) = request else { return; };
-                        let intent = fresh_audio_claim(first, &mut audio_claim_rx, &receiver_audio_generation);
+                        let eligible = |claim, at| claim_current(claim, at, &playback_fence, &auxiliary_input);
+                        let intent = fresh_audio_claim(first, &mut audio_claim_rx, &receiver_audio_generation, eligible);
                         if let Some((claim, at)) = intent.filter(|_| had_audio) {
                             let granted = tokio::select! {
                                 _ = stop_audio_claim.notified() => {
@@ -931,11 +938,15 @@ pub async fn run_engine(
                                             emit_log(&format!("WIRELESS-BOX: media claim granted={granted} {}", audio_resource.modes.lock().diagnostics()));
                                         }
                                         granted
-                                    } else { audio_resource.request(claim).await }
+                                    } else {
+                                        audio_resource.request_checked(claim, |m| eligible(claim, at) &&
+                                            (!matches!(claim, PlaybackIntent::CarLifeResume { .. }) || m.screen_owned()), None).await
+                                    }
                                 } => granted,
                             };
                             if granted { auxiliary_input.media_granted(); }
-                            if box_media.is_none() && matches!(claim, PlaybackIntent::Play(_)) && claim.is_current(&receiver_audio_generation) {
+                            if box_media.is_none() && claim != PlaybackIntent::MediaInit &&
+                                claim.is_current(&receiver_audio_generation) && eligible(claim, at) {
                                 auxiliary_input.retry_rejected_media_on_playback_at(at);
                             }
                         } else if let Some((claim, _)) = intent {
@@ -1447,7 +1458,7 @@ async fn audio_pump(
                     voice.stop();
                     emit_log(&format!("VOICE-AUDIO: input ended; queued={}ms tail retained",voice.mix.len()*1000/mix_rate as usize/2));
                 }
-                Some(SourceEvent::AudioInit { tts, rate, channels }) => {
+                Some(SourceEvent::AudioInit { tts, rate, channels, at }) => {
                     // A new source session may reclaim only an ANYTIME grant. TTS and
                     // continuous PCM never masquerade as a user-initiated media request.
                     if !tts {
@@ -1456,7 +1467,7 @@ async fn audio_pump(
                         auxiliary.media_restart();
                         if let Some(state) = &box_media {
                             state.lock().reset(false);
-                        } else if let Err(error) = claims.try_send((PlaybackIntent::MediaInit, std::time::Instant::now())) {
+                        } else if let Err(error) = claims.try_send((PlaybackIntent::MediaInit, at)) {
                             emit_log(&format!("AUDIO-RESOURCE: claim user=false queue rejected: {error}"));
                         }
                     }
@@ -1558,10 +1569,11 @@ async fn audio_pump(
                                 boundary.is_some_and(|at| received_at < at ||
                                     capture_nanos.is_some_and(|stamp| stamp < crate::timing::monotonic_at(at)))
                             }) { continue; }
-                            if !paused && ownership.is_some_and(|o| !o.owned || waiting) &&
+                            if !paused && media_lane.is_none_or(|packet| !packet.paused) && ownership.is_some_and(|o| !o.owned || waiting) &&
                                 !crate::audio_pacing::realtime_media_expired(intake, received_at) && pcm_has_signal(&data) {
                                 if let Some(playback) = auxiliary.flush_playback_generation() {
-                                    state.lock().signal(intake, playback, &claims);
+                                    let mut state = state.lock();
+                                    if state.fence.current(received_at) { state.signal(intake, playback, &claims); }
                                 }
                             }
                             if waiting { continue; }
@@ -1691,7 +1703,7 @@ async fn audio_pump(
                 let generation = ownership.map(|state| state.losses);
                 // Keep this snapshot through mixing and encoding, including any awaits.
                 let rtp_generation = ownership.filter(|state| state.owned).map(|state| state.losses);
-                let playback_generation = out.as_ref().filter(|audio| audio.realtime_flush_enabled)
+                let observed_playback = out.as_ref().filter(|audio| audio.realtime_flush_enabled || audio.uses_realtime_aac_worker())
                     .and_then(|_| auxiliary.flush_playback_generation());
                 let now=tokio::time::Instant::now();
                 let main_owned = out.as_ref().is_some_and(AudioOut::owns_audio);
@@ -1851,7 +1863,7 @@ async fn audio_pump(
                 let cpu_ns = mix_cpu.and_then(|start| crate::audio_pacing::thread_cpu_ns()?.checked_sub(start));
                 pacing.costs.observe_mix(mix, cpu_ns);
                 if let Some(a) = out.as_mut() {
-                    a.main_playback_generation = playback_generation;
+                    a.observe_main_playback(observed_playback);
                     if a.realtime_flush_enabled && realtime_flush_ack.has_changed().unwrap_or(false) {
                         if let Some(cut) = *realtime_flush_ack.borrow_and_update() {
                             if auxiliary.flush_playback_generation() == Some(cut.playback_generation) { a.confirm_realtime_flush(cut); }
@@ -1972,7 +1984,7 @@ async fn audio_pump(
                         out.as_ref().map(|a| a.owns_audio()).unwrap_or(false),
                         out.as_ref().map(|a| a.blocked_samples()).unwrap_or(0),
                         out.as_ref().map_or(0, |a| a.congestion_drops),
-                        out.as_ref().map_or(0, |a| a.aac_queue_dropped_frames)
+                        pacing.take_aac_overflow_delta()
                     ));
                     sent_packets = 0;
                     rate_mark = std::time::Instant::now();
@@ -2846,8 +2858,7 @@ impl AudioPumpThread {
         let (started, ready) = tokio::sync::oneshot::channel();
         let pump = crate::callback_context::inherit(async move {
             // This future runs only on hypercar-audio, never on a shared Tokio worker.
-            let prioritized = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -16) == 0 };
-            emit_log(&format!("AUDIO-THREAD: dedicated pump tid={} priorityGranted={prioritized}", crate::audio_pacing::thread_id()));
+            crate::audio_thread::prioritize("pump");
             tokio::select! { biased; _ = cancelled => {}, _ = pump => {} }
         });
         let audio_guard = shutdown.track_audio_thread();
@@ -3148,6 +3159,7 @@ fn publish_audio_flags(stats: &Mutex<AudioPumpStat>, publish: impl FnOnce(bool, 
 // A receiver Take changes the generation even when it already owns main audio.
 pub(crate) struct BoxMedia {
     generation: Arc<std::sync::atomic::AtomicU64>,
+    fence: Arc<PlaybackFence>,
     ccnc_generation: Option<u64>,
     playback: u64,
     explicit: Option<(PlaybackIntent, std::time::Instant)>,
@@ -3159,7 +3171,7 @@ pub(crate) struct BoxMedia {
 
 impl BoxMedia {
     pub(crate) fn new(generation: Arc<std::sync::atomic::AtomicU64>) -> Self {
-        Self { generation, ccnc_generation: None, playback: 0, explicit: None, pending: None, last_signal: None, retry_at: None, attempts: 0 }
+        Self { generation, fence: Arc::default(), ccnc_generation: None, playback: 0, explicit: None, pending: None, last_signal: None, retry_at: None, attempts: 0 }
     }
     pub(crate) fn ccnc(generation: Arc<std::sync::atomic::AtomicU64>) -> Self {
         let epoch = generation.load(std::sync::atomic::Ordering::Acquire);
@@ -3176,13 +3188,18 @@ impl BoxMedia {
         self.attempts = 0;
     }
     fn play(&mut self, intent: PlaybackIntent, at: std::time::Instant) {
-        if matches!(intent, PlaybackIntent::Play(_)) && intent.is_current(&self.generation) &&
+        if intent != PlaybackIntent::MediaInit && intent.is_current(&self.generation) && self.fence.current(at) &&
             at.elapsed() < Duration::from_secs(2) {
             if self.pending.is_none_or(|(pending, _)| pending != intent) { self.reset(false); }
             self.explicit = Some((intent, at));
         }
     }
     pub(crate) fn signal(&mut self, now: std::time::Instant, playback: u64, claims: &mpsc::Sender<(PlaybackIntent, std::time::Instant)>) {
+        if self.explicit.is_some_and(|(play, at)| !self.fence.current(at) || matches!(play,
+            PlaybackIntent::CarLifeResume { transport, .. } if transport != self.fence.transport.load(std::sync::atomic::Ordering::Acquire))) {
+            self.reset(true);
+        }
+        if self.pending.is_some_and(|(_, at)| !self.fence.current(at)) { self.reset(false); }
         if let Some(epoch) = self.ccnc_generation {
             let current = self.generation.load(std::sync::atomic::Ordering::Acquire);
             if current != epoch {
@@ -3203,7 +3220,7 @@ impl BoxMedia {
         let intent = self.ccnc_generation.map(PlaybackIntent::Play)
             .unwrap_or_else(|| PlaybackIntent::play(&self.generation));
         if let Some((play, at)) = self.explicit {
-            if play != intent || (self.attempts == 0 && now.saturating_duration_since(at) >= Duration::from_secs(2)) {
+            if !play.is_current(&self.generation) || (self.attempts == 0 && now.saturating_duration_since(at) >= Duration::from_secs(2)) {
                 self.explicit = None;
             }
         }
@@ -3214,10 +3231,12 @@ impl BoxMedia {
     }
     pub(crate) fn eligible(&self, at: std::time::Instant, input: &crate::aux_audio::Input, modes: &crate::modes::Modes) -> bool {
         self.current(at) && input.flush_playback_generation() == Some(self.playback)
+            && self.explicit.is_none_or(|(intent, start)| claim_current(intent, start, &self.fence, input)
+                && (!matches!(intent, PlaybackIntent::CarLifeResume { .. }) || modes.screen_owned()))
             && modes.box_media_allowed(self.explicit.is_some())
     }
     fn current(&self, at: std::time::Instant) -> bool {
-        self.pending.is_some_and(|(play, sent)| sent == at && play.is_current(&self.generation)) &&
+        self.pending.is_some_and(|(play, sent)| sent == at && play.is_current(&self.generation)) && self.fence.current(at) &&
             self.last_signal.is_some_and(|last| last.elapsed() < Duration::from_secs(2))
     }
     pub(crate) fn complete(&mut self, at: std::time::Instant, written: bool, granted: bool, now: std::time::Instant) {
@@ -3319,47 +3338,78 @@ pub(crate) fn forward_headset_audio(event: &CarLifeEvent, verified: bool, mut se
 #[derive(Default)]
 struct CarLifeUserResume {
     paused_lane: Option<u64>,
+    resumed_lane: Option<u64>,
+    fence: Arc<PlaybackFence>,
 }
 
 impl CarLifeUserResume {
-    fn reset(&mut self) { self.paused_lane = None; }
+    fn reset(&mut self) {
+        self.paused_lane = None;
+        if self.resumed_lane.take().is_some() {
+            self.fence.transport.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    fn stop(&mut self) {
+        self.fence.pause(std::time::Instant::now());
+        self.reset();
+    }
+
+    // Snapshot the receiver generation while holding the same lock as receiver Take.
+    fn claim(&self, modes: &crate::modes::Modes, generation: &std::sync::atomic::AtomicU64) -> Option<PlaybackIntent> {
+        use std::sync::atomic::Ordering::Acquire;
+        (self.resumed_lane.is_some() && modes.screen_owned() && !modes.audio_owned()).then(||
+            PlaybackIntent::CarLifeResume { receiver: generation.load(Acquire), transport: self.fence.transport.load(Acquire) })
+    }
 
     // Transport 1 is MEDIA_RESUME. NowPlayingStatus(1) can also be generated by
     // automatic PCM, so never use that presentation signal to claim receiver audio.
     fn observe_transport(&mut self, origin: FrameOrigin, lane: u64, playback: u8) -> bool {
         if origin != FrameOrigin::Live { return false; }
-        let paused = self.paused_lane.take(); // INIT, STOP and lane changes break the pair.
+        if matches!(playback, 0 | 2) { self.fence.pause(std::time::Instant::now()); }
+        if playback == 1 && self.resumed_lane == Some(lane) { return false; }
+        let resumed = playback == 1 && self.paused_lane == Some(lane);
+        self.reset();
         if playback == 2 { self.paused_lane = Some(lane); }
-        playback == 1 && paused == Some(lane)
+        if resumed { self.resumed_lane = Some(lane); }
+        resumed
     }
+}
+
+impl Drop for CarLifeUserResume {
+    fn drop(&mut self) { self.reset(); }
+}
+
+fn claim_current(intent: PlaybackIntent, at: std::time::Instant, fence: &PlaybackFence,
+                  input: &crate::aux_audio::Input) -> bool {
+    if !fence.current(at) { return false; }
+    let PlaybackIntent::CarLifeResume { transport, .. } = intent else { return true; };
+    transport == fence.transport.load(std::sync::atomic::Ordering::Acquire) &&
+        input.latest_media_boundary().is_none_or(|boundary| at > boundary)
 }
 
 fn fresh_audio_claim(
     first: (PlaybackIntent, std::time::Instant),
     pending: &mut mpsc::Receiver<(PlaybackIntent, std::time::Instant)>,
     generation: &std::sync::atomic::AtomicU64,
+    eligible: impl Fn(PlaybackIntent, std::time::Instant) -> bool,
 ) -> Option<(PlaybackIntent, std::time::Instant)> {
-    let mut latest_play: Option<(u64, std::time::Instant)> = None;
+    let mut latest_play: Option<(PlaybackIntent, std::time::Instant)> = None;
     let mut media_init = None;
     for (intent, at) in std::iter::once(first).chain(std::iter::from_fn(|| pending.try_recv().ok())) {
         if at.elapsed() >= Duration::from_secs(2) {
             emit_log(&format!("AUDIO-RESOURCE: claim {intent:?} expired before dispatch"));
             continue;
         }
-        match intent {
-            PlaybackIntent::MediaInit => media_init = Some((intent, at)),
-            PlaybackIntent::Play(epoch) => {
-                let play = (epoch, at);
-                latest_play = Some(latest_play.map_or(play, |old| old.max(play)));
-            }
+        if !intent.is_current(generation) || !eligible(intent, at) {
+            emit_log(&format!("AUDIO-RESOURCE: dropped superseded queued {intent:?}"));
+        } else if intent == PlaybackIntent::MediaInit {
+            media_init = Some((intent, at));
+        } else if latest_play.is_none_or(|(_, old)| at >= old) {
+            latest_play = Some((intent, at));
         }
     }
-    if let Some((epoch, at)) = latest_play {
-        let play = PlaybackIntent::Play(epoch);
-        if play.is_current(generation) { return Some((play, at)); }
-        emit_log(&format!("AUDIO-RESOURCE: dropped superseded queued {play:?}"));
-    }
-    media_init
+    latest_play.or(media_init)
 }
 
 #[cfg(test)]
@@ -3382,6 +3432,86 @@ mod audio_intent_tests {
         assert!(!resume.observe_transport(Live, 8, 2));
         resume.reset();
         assert!(!resume.observe_transport(Live, 8, 1));
+    }
+
+    #[test]
+    fn carlife_queued_resume_expires_on_pause_init_stop_lane_change_and_source_reset() {
+        let generation = Default::default();
+        let mut modes = Modes::initial();
+        modes.request_ui();
+        modes.response(&receiver_take(), &generation).unwrap();
+        for boundary in [Some((7, 2)), Some((7, 3)), Some((7, 0)), Some((8, 1)), None] {
+            let input = crate::aux_audio::Input::for_session(false, false);
+            let mut resume = CarLifeUserResume::default();
+            let (_tx, mut rx) = mpsc::channel(4);
+            let fence = resume.fence.clone();
+            let eligible = |claim, at| claim_current(claim, at, &fence, &input);
+            assert!(!resume.observe_transport(FrameOrigin::Live, 7, 2));
+            assert!(resume.observe_transport(FrameOrigin::Live, 7, 1));
+            let first = (resume.claim(&modes, &generation).unwrap(), std::time::Instant::now());
+            assert!(!resume.observe_transport(FrameOrigin::Live, 7, 1));
+            assert_eq!(fresh_audio_claim(first, &mut rx, &generation, eligible), Some(first));
+            if let Some((lane, playback)) = boundary {
+                assert!(!resume.observe_transport(FrameOrigin::Live, lane, playback));
+            } else { resume.reset(); }
+            assert_eq!(fresh_audio_claim(first, &mut rx, &generation, eligible), None);
+            resume.observe_transport(FrameOrigin::Live, 7, 2);
+            assert!(resume.observe_transport(FrameOrigin::Live, 7, 1));
+            let second = resume.claim(&modes, &generation).unwrap();
+            assert_ne!(first.0, second);
+            assert!(!eligible(first.0, first.1));
+            let now = std::time::Instant::now();
+            assert!(eligible(second, now));
+            input.playback_boundary(now);
+            assert!(!eligible(second, now));
+            assert!(eligible(PlaybackIntent::play(&generation), now));
+        }
+    }
+
+    #[test]
+    fn pause_drops_old_card_and_init_even_after_playback_restarts() {
+        let generation = Default::default();
+        let input = crate::aux_audio::Input::default();
+        let mut resume = CarLifeUserResume::default();
+        let fence = resume.fence.clone();
+        let eligible = |intent, at| claim_current(intent, at, &fence, &input);
+        let (tx, mut rx) = mpsc::channel(4);
+        let play = PlaybackIntent::play(&generation);
+        let old = std::time::Instant::now() - Duration::from_millis(10);
+        let init = PlaybackIntent::MediaInit;
+        tx.try_send((init, old)).unwrap();
+        resume.observe_transport(FrameOrigin::Live, 8, 2);
+        assert!(resume.observe_transport(FrameOrigin::Live, 8, 1));
+        let fresh = std::time::Instant::now() + Duration::from_millis(1);
+        fence.pause(old); // late signal must not move the boundary backwards
+        assert_eq!(fresh_audio_claim((play, old), &mut rx, &generation, eligible), None);
+        input.playback_boundary(fresh); // metadata / seek doesn't cancel a fresh card action
+        tx.try_send((play, fresh)).unwrap();
+        assert_eq!(fresh_audio_claim((init, old), &mut rx, &generation, eligible), Some((play, fresh)));
+        assert!(PlaybackFence::default().current(old)); // replacement engine
+    }
+
+    #[test]
+    fn pause_retires_box_ticket_before_pcm_dispatch_and_late_cleanup_keeps_fresh_ticket() {
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        for mut state in [BoxMedia::new(generation.clone()), BoxMedia::ccnc(generation.clone())] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let old = std::time::Instant::now() - Duration::from_millis(10);
+            let fresh = std::time::Instant::now();
+            let play = PlaybackIntent::play(&generation);
+            state.play(play, old);
+            state.signal(old, 1, &tx);
+            assert_eq!(rx.try_recv().unwrap(), (play, old));
+            assert!(state.current(old));
+            state.fence.pause(old);
+            assert!(!state.current(old));
+            state.play(play, fresh);
+            state.signal(fresh, 1, &tx);
+            assert_eq!(rx.try_recv().unwrap(), (play, fresh));
+            state.complete(old, true, true, fresh);
+            assert!(state.current(fresh));
+            assert_eq!(state.explicit, Some((play, fresh)));
+        }
     }
 
     #[test]
@@ -3498,9 +3628,9 @@ mod audio_intent_tests {
         let card = (PlaybackIntent::play(&generation), std::time::Instant::now());
         modes.response(&receiver_take(), &generation).unwrap();
         tx.try_send((PlaybackIntent::MediaInit, std::time::Instant::now())).unwrap();
-        assert_eq!(fresh_audio_claim(card, &mut rx, &generation).map(|(intent, _)| intent), Some(PlaybackIntent::MediaInit));
+        assert_eq!(fresh_audio_claim(card, &mut rx, &generation, |_, _| true).map(|(intent, _)| intent), Some(PlaybackIntent::MediaInit));
         assert!(modes.audio_claim(false).is_none());
-        assert_eq!(fresh_audio_claim(card, &mut rx, &generation), None);
+        assert_eq!(fresh_audio_claim(card, &mut rx, &generation, |_, _| true), None);
     }
 
     #[test]
@@ -3514,7 +3644,7 @@ mod audio_intent_tests {
         let card = PlaybackIntent::play(&generation);
         for intent in [card, old] { tx.try_send((intent, std::time::Instant::now())).unwrap(); }
         let first = (PlaybackIntent::MediaInit, std::time::Instant::now());
-        assert_eq!(fresh_audio_claim(first, &mut rx, &generation).map(|(intent, _)| intent), Some(card));
+        assert_eq!(fresh_audio_claim(first, &mut rx, &generation, |_, _| true).map(|(intent, _)| intent), Some(card));
         let (epoch, claim) = modes.audio_claim(true).unwrap();
         assert!(modes.commit_audio_claim(epoch, &claim));
         assert!(modes.audio_owned());
@@ -3526,8 +3656,8 @@ mod audio_intent_tests {
         let generation = Default::default();
         let expired = (PlaybackIntent::play(&generation), std::time::Instant::now() - Duration::from_secs(3));
         tx.try_send((PlaybackIntent::MediaInit, std::time::Instant::now())).unwrap();
-        assert_eq!(fresh_audio_claim(expired, &mut rx, &generation).map(|(intent, _)| intent), Some(PlaybackIntent::MediaInit));
-        assert_eq!(fresh_audio_claim(expired, &mut rx, &generation), None);
+        assert_eq!(fresh_audio_claim(expired, &mut rx, &generation, |_, _| true).map(|(intent, _)| intent), Some(PlaybackIntent::MediaInit));
+        assert_eq!(fresh_audio_claim(expired, &mut rx, &generation, |_, _| true), None);
     }
 }
 
@@ -3654,7 +3784,7 @@ mod main_audio_command_tests {
             let expired = std::time::Instant::now() - Duration::from_millis(180);
             events.send(SourceEvent::AudioData { capture_nanos: None, media_lane: None, received_at: expired, tts: false,
                 rate: 48000, channels: 2, data: 900i16.to_le_bytes().repeat(4800 * 2) }).unwrap();
-            events.send(SourceEvent::AudioInit { tts: false, rate: 48000, channels: 2 }).unwrap();
+            events.send(SourceEvent::audio_init(false, 48000, 2)).unwrap();
             assert!(matches!(claimed.recv().await, Some((PlaybackIntent::MediaInit, _))));
             assert!(ready.send(sender).is_ok());
 
@@ -3691,7 +3821,7 @@ mod main_audio_command_tests {
                 data: value.to_le_bytes().repeat(4_800 * 2), received_at: std::time::Instant::now(),
                 capture_nanos: None, media_lane: None };
             events.send(pcm(900)).unwrap();
-            events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+            events.send(SourceEvent::audio_init(false, 48_000, 2)).unwrap();
             assert!(matches!(claimed.recv().await, Some((PlaybackIntent::MediaInit, _))));
             let setup = std::time::Instant::now();
             let before_install = (!after_install).then(|| {
@@ -3780,7 +3910,7 @@ mod main_audio_command_tests {
         let worker = crate::callback_context::spawn(audio_pump(Arc::default(), stats, claims, rx, audio, cmd, input, test_pipeline()));
         let pcm = |tts, value: i16| SourceEvent::AudioData { tts, rate: 44100, channels: 2,
             data: value.to_le_bytes().repeat(352), received_at: std::time::Instant::now(), capture_nanos: None, media_lane: None };
-        events.send(SourceEvent::AudioInit { tts: false, rate: 44100, channels: 2 }).unwrap();
+        events.send(SourceEvent::audio_init(false, 44100, 2)).unwrap();
         events.send(pcm(false, 0)).unwrap();
         events.send(pcm(true, 1000)).unwrap();
         if ccnc {
@@ -4061,7 +4191,7 @@ mod main_audio_command_tests {
             // The mixer is still ticking normally. Only the source events waited,
             // so a catch-up at the RTP scheduler cannot discard these old blocks.
             for _ in 0..3 { enqueue(-4000, false, 44_100, delayed_at); }
-            events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+            events.send(SourceEvent::audio_init(true, 48_000, 2)).unwrap();
             enqueue(100, true, 48_000, delayed_at);
             for minimum in [100, 200] {
                 if minimum == 200 { enqueue(1000, false, 48_000, Instant::now()); }
@@ -4112,8 +4242,8 @@ mod main_audio_command_tests {
             events.send(SourceEvent::AudioData { tts: false, rate: 48_000, channels: 2,
                 data: sample.to_le_bytes().repeat(frames * 2), capture_nanos: None, media_lane: None, received_at }).unwrap();
         }
-        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
-        events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+        events.send(SourceEvent::audio_init(false, 48_000, 2)).unwrap();
+        events.send(SourceEvent::audio_init(true, 48_000, 2)).unwrap();
         for _ in 0..32 {
             if input.navigation_source_epoch().is_some() { break; }
             tokio::task::yield_now().await;
@@ -4207,11 +4337,11 @@ mod main_audio_command_tests {
             } else {
                 send(&[-4000, -4000], expired);
                 events.send(SourceEvent::AudioStop { tts: false }).unwrap();
-                events.send(SourceEvent::AudioInit { tts: false, rate: 48000, channels: 2 }).unwrap();
+                events.send(SourceEvent::audio_init(false, 48000, 2)).unwrap();
                 send(&[1700], now);
             }
             // The navigation INIT marks the end of these pre-SETUP events in the mixer.
-            events.send(SourceEvent::AudioInit { tts: true, rate: 48000, channels: 2 }).unwrap();
+            events.send(SourceEvent::audio_init(true, 48000, 2)).unwrap();
             for _ in 0..32 {
                 if input.navigation_source_epoch().is_some() { break; }
                 tokio::task::yield_now().await;
@@ -4267,13 +4397,13 @@ mod main_audio_command_tests {
         tokio::task::yield_now().await;
         let fresh = Instant::now();
         let expired = fresh - Duration::from_millis(180);
-        events.send(SourceEvent::AudioInit { tts: true, rate: 48000, channels: 2 }).unwrap();
+        events.send(SourceEvent::audio_init(true, 48000, 2)).unwrap();
         for (sample, tts, received_at) in [(-4000i16, false, expired), (1000, false, fresh),
             (-4000, false, expired), (100, true, expired)] {
             events.send(SourceEvent::AudioData { capture_nanos: None, media_lane: None, tts, rate: 48000, channels: 2,
                 received_at, data: sample.to_le_bytes().repeat(SPF * 2 * 4) }).unwrap();
         }
-        events.send(SourceEvent::AudioInit { tts: false, rate: 48000, channels: 2 }).unwrap();
+        events.send(SourceEvent::audio_init(false, 48000, 2)).unwrap();
         assert!(matches!(claimed.recv().await, Some((PlaybackIntent::MediaInit, _))));
         assert!(ready.send(sender).is_ok());
 
@@ -4318,13 +4448,13 @@ mod main_audio_command_tests {
         let mut packet = [0; 4096];
         peer.recv(&mut packet).await.unwrap();
 
-        events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+        events.send(SourceEvent::audio_init(true, 48_000, 2)).unwrap();
         for (value, ticks) in [(0i16, 2), (1, 1), (0, 45)] {
             events.send(SourceEvent::AudioData { tts: true, rate: 48_000, channels: 2,
                 data: value.to_le_bytes().repeat(SPF * 2 * ticks), capture_nanos: None, media_lane: None,
                 received_at: std::time::Instant::now() }).unwrap();
         }
-        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        events.send(SourceEvent::audio_init(false, 48_000, 2)).unwrap();
         claimed.recv().await.unwrap();
         for tick in 0..48 {
             tokio::time::advance(crate::audio_pacing::period(48_000)).await;
@@ -4354,11 +4484,11 @@ mod main_audio_command_tests {
 
         let pcm = |value: i16| SourceEvent::AudioData { tts: true, rate: 48_000, channels: 2,
             data: value.to_le_bytes().repeat(SPF * 2), capture_nanos: None, media_lane: None, received_at: std::time::Instant::now() };
-        events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+        events.send(SourceEvent::audio_init(true, 48_000, 2)).unwrap();
         events.send(pcm(9000)).unwrap();
         events.send(SourceEvent::ResetNavigationAudio).unwrap();
         for sample in [1234i16, 2345] {
-            events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+            events.send(SourceEvent::audio_init(true, 48_000, 2)).unwrap();
             // The first source's fallback was queued while its reset was in flight.
             events.send(SourceEvent::AuxFallback { kind: crate::aux_setup::Kind::Navigation,
                 epoch: 1, samples: vec![9000; SPF * 2] }).unwrap();
@@ -4367,7 +4497,7 @@ mod main_audio_command_tests {
             events.send(pcm(-1000)).unwrap(); // Late PCM after STOP must stay silent.
         }
         // The media claim confirms the pump consumed both STOPs before the next tick.
-        events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+        events.send(SourceEvent::audio_init(false, 48_000, 2)).unwrap();
         claimed.recv().await.unwrap();
         for expected in [1234i16, 2345, 0] {
             tokio::time::advance(crate::audio_pacing::period(48_000)).await;
@@ -4400,7 +4530,7 @@ mod main_audio_command_tests {
             tokio::time::timeout(Duration::from_secs(1),peer.recv(&mut packet)).await.unwrap().unwrap();
             // Left-only stereo navigation and mono speech should produce different L/R sums.
             let nav:Vec<_>=[1000i16,0].into_iter().flat_map(i16::to_le_bytes).collect();
-            events.send(SourceEvent::AudioInit{tts:true,rate:24000,channels:2}).unwrap();
+            events.send(SourceEvent::audio_init(true, 24000, 2)).unwrap();
             events.send(SourceEvent::AudioData{ capture_nanos: None, media_lane: None,received_at:std::time::Instant::now(),tts:true,rate:24000,channels:2,data:nav.repeat(4800)}).unwrap();
             events.send(SourceEvent::VoiceAudioInit{rate:16000,channels:1, generation:None}).unwrap();
             events.send(SourceEvent::VoiceAudioData{rate:16000,channels:1,data:2000i16.to_le_bytes().repeat(3200)}).unwrap();
@@ -4435,7 +4565,7 @@ mod main_audio_command_tests {
             let mut expected = VecDeque::new();
             let mut reference = PcmToStereo::default();
             reference.push(&input, 16_000, 1, 48_000, &mut expected);
-            let init = if navigation { SourceEvent::AudioInit { tts: true, rate: 16_000, channels: 1 } }
+            let init = if navigation { SourceEvent::audio_init(true, 16_000, 1) }
                 else { SourceEvent::VoiceAudioInit { rate: 16_000, channels: 1, generation:None} };
             let pcm = |data: &[u8]| if navigation {
                 SourceEvent::AudioData { tts: true, rate: 16_000, channels: 1, data: data.to_vec(),
@@ -4452,7 +4582,7 @@ mod main_audio_command_tests {
             for (index, delay) in [Duration::from_millis(50), slot].into_iter().enumerate() {
                 if index == 1 { events.send(pcm(&input[split..])).unwrap(); }
                 // Synchronize with intake without adding anything to the media queue.
-                events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+                events.send(SourceEvent::audio_init(false, 48_000, 2)).unwrap();
                 claimed.recv().await.unwrap();
                 tokio::time::advance(delay).await;
                 let n = peer.recv(&mut packet).await.unwrap();
@@ -4492,9 +4622,9 @@ mod main_audio_command_tests {
                 events.send(SourceEvent::AudioData { capture_nanos: None, media_lane: None, received_at: std::time::Instant::now(), tts,
                     rate: 48_000, channels: 2, data: sample.to_le_bytes().repeat(24_000) }).unwrap();
             }
-            events.send(SourceEvent::AudioInit { tts: false, rate: 48_000, channels: 2 }).unwrap();
+            events.send(SourceEvent::audio_init(false, 48_000, 2)).unwrap();
         };
-        events.send(SourceEvent::AudioInit { tts: true, rate: 48_000, channels: 2 }).unwrap();
+        events.send(SourceEvent::audio_init(true, 48_000, 2)).unwrap();
         refill();
         claimed.recv().await.unwrap();
         let recv_pcm = || async {
@@ -4639,7 +4769,7 @@ mod main_audio_command_tests {
         // must retire these samples as well as bypassing subsequent source DATA.
         events.send(SourceEvent::VoiceAudioInit{rate:48000,channels:2, generation:None}).unwrap();
         events.send(SourceEvent::VoiceAudioData{rate:48000,channels:2,data:1000i16.to_le_bytes().repeat(12000)}).unwrap();
-        events.send(SourceEvent::AudioInit{tts:true,rate:48000,channels:2}).unwrap();
+        events.send(SourceEvent::audio_init(true, 48000, 2)).unwrap();
         events.send(SourceEvent::AudioData{ capture_nanos: None, media_lane: None,received_at:std::time::Instant::now(),tts:true,rate:48000,channels:2,data:2000i16.to_le_bytes().repeat(12000)}).unwrap();
         tokio::time::timeout(Duration::from_secs(1),async {while !stats.lock().playing {tokio::task::yield_now().await;}}).await.unwrap();
         input.configure(&info, &[Kind::Speech,Kind::Navigation]);

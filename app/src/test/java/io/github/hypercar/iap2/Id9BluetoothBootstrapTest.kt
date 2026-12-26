@@ -11,6 +11,191 @@ import org.junit.Test
 import org.junit.Before
 
 class Id9BluetoothBootstrapTest {
+    private fun oobChannel() = Channel(
+        extraReceiveIds = byteArrayOf(0, 0xb0.toByte(), 0, 0xb2.toByte(), 0, 0xb4.toByte()),
+        extraSendIds = byteArrayOf(0, 0xb1.toByte(), 0, 0xb3.toByte()),
+        extraIdentity = Iap2Csm.string(3, "serial-sentinel") +
+            Iap2Csm.group(17, Iap2Csm.u16(0, 1), Iap2Csm.param(3, byteArrayOf(2, 42, 77, 11, 33, 7))),
+    )
+
+    @Test fun pairedId9OobIsPassiveDuringIdentificationAndMfiEvenWhenFragmentedOrRepeated() {
+        fun runPaired(channel: Channel, log: (String) -> Unit) =
+            Iap2SenderSession(channel, log, profile = HeadUnitProfiles.BMW_ID9, pairedReceiver = true,
+                receiverAddress = testMac, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof).run(10_000)
+
+        val baseline = Channel()
+        runPaired(baseline) {}
+        val channel = oobChannel()
+        val lines = mutableListOf<String>()
+        val info = Iap2Csm.encode(0x00b1, Iap2Csm.u16(0, 1) + Iap2Csm.param(1, byteArrayOf(5, 6, 7, 8)))
+        val sensitive = Iap2Csm.encode(0x00b2, ByteArray(24) { 0x5a })
+        channel.onSend = { frame ->
+            when (frame.messageId) {
+                0x1d00 -> channel.queue += channel.queue.removeFirst() + info
+                0xaa02 -> {
+                    val reply = channel.queue.removeFirst()
+                    val burst = ByteArray(256 * sensitive.size) { sensitive[it % sensitive.size] }
+                    channel.queue += burst.copyOf(9)
+                    channel.queue += burst.copyOfRange(9, burst.size) + reply + Iap2Csm.encode(0x00b3, Iap2Csm.u8(0, 0))
+                }
+            }
+        }
+        runPaired(channel, lines::add)
+        assertEquals(baseline.sent.map { it.messageId }, channel.sent.map { it.messageId })
+        assertEquals(baseline.time, channel.time)
+        val diagnostics = lines.filter { it.startsWith("iap2 OOB transport=bt") }
+        assertTrue(diagnostics.any { "capability=full" in it })
+        assertTrue(diagnostics.any { "rx=0x00b1" in it && "phase=IDENTIFICATION" in it && "componentKnown=true" in it })
+        assertEquals(1, diagnostics.count { "rx=0x00b2" in it && "phase=MFI_EXCHANGE" in it })
+        assertTrue(diagnostics.any { "rx=0x00b3" in it && "action=observe-only" in it })
+        assertTrue(lines.any { "0x1d01 bytes=" in it && "bluetoothComponents=1" in it })
+        assertFalse(lines.any { "0x1d01 原始体" in it || "serial-sentinel" in it ||
+            it.contains("022a4d0b2107", true) || it.contains("02:2a:4d:0b:21:07", true) ||
+            it.contains("5a5a5a5a", true) || "暂存区超过" in it || "逐帧摘要达到" in it })
+    }
+
+    @Test fun oobDeclarationFollowsWireOrderAndNeverCarriesAcrossLinkReset() {
+        val channel = oobChannel()
+        val lines = mutableListOf<String>()
+        val info = Iap2Csm.encode(0x00b1, byteArrayOf())
+        channel.onSend = { frame ->
+            when (frame.messageId) {
+                0x1d00 -> {
+                    val initial = channel.queue.removeFirst()
+                    channel.queue += if (channel.linkGeneration == 0L) {
+                        initial + Iap2Csm.encode(0x1d01, byteArrayOf(1)) + info
+                    } else {
+                        info + updatedIdentity(legacy = false)
+                    }
+                }
+                0x4300 -> if (channel.linkGeneration == 0L) {
+                    channel.queue.clear()
+                    channel.linkGeneration++
+                }
+            }
+        }
+        val sender = Iap2SenderSession(channel, lines::add, profile = HeadUnitProfiles.BMW_ID9,
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
+        sender.run(15_000)
+        val received = lines.filter { "iap2 OOB transport=bt" in it && "rx=0x00b1" in it }
+        assertEquals(2, received.size)
+        assertTrue(lines.any { "iap2 OOB transport=bt" in it && "capability=invalid" in it })
+        assertTrue("capability=unknown" in received.first() && "declaredTx=unknown" in received.first())
+        assertTrue("capability=unknown" in received.last())
+        channel.queue += updatedIdentity(legacy = false, extraReceiveIds = byteArrayOf(0, 0xb0.toByte())) +
+            Iap2Csm.encode(0x00b1, Iap2Csm.u16(0, 1) + Iap2Csm.u32(1, 0))
+        channel.closeAtNanos = channel.time + 1_000_000_000L
+        sender.pumpIncomingForever()
+        assertTrue(lines.any { "rx=0x00b1" in it && "capability=partial" in it })
+        assertFalse(channel.sent.any { Iap2MessageIds.isOob(it.messageId) })
+    }
+
+    @Test fun pairedId9RequiresEveryLinkFragmentToHaveStartedAfterOobRequestBoundary() {
+        val info = Iap2Csm.encode(0xb1, Iap2Csm.u16(0, 1) + Iap2Csm.u32(1, 1))
+        for (early in -1..2) {
+            val channel = oobChannel()
+            channel.oobIdentificationBoundary = 100L
+            channel.onSend = { frame ->
+                if (frame.messageId == 0x1d00) {
+                    val identity = channel.queue.removeFirst()
+                    channel.queue += identity.copyOf(1)
+                    channel.queue += identity.copyOfRange(1, 8)
+                    channel.queue += identity.copyOfRange(8, identity.size)
+                    channel.queue += info
+                    repeat(3) { channel.orders += if (it == early) 100L else 101L + it }
+                    channel.orders += 104L
+                }
+            }
+            val lines = mutableListOf<String>()
+            Iap2SenderSession(channel, lines::add, profile = HeadUnitProfiles.BMW_ID9, pairedReceiver = true,
+                receiverAddress = testMac, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof).run(10_000)
+            val report = lines.single { "iap2 OOB transport=bt rx=0x00b1" in it }
+            if (early == -1) assertTrue("capability=full" in report && "componentKnown=true" in report)
+            else assertTrue("capability=unknown" in report && "componentKnown=unknown" in report)
+            assertEquals(1, channel.sent.count { it.messageId == 0xaa05 })
+            assertFalse(channel.sent.any { Iap2MessageIds.isOob(it.messageId) })
+        }
+    }
+
+    @Test fun reorderedBluetoothUpdatesCannotReinstateOldOobOrConsumeNewResults() {
+        val channel = oobChannel()
+        val lines = mutableListOf<String>()
+        val session = Iap2SenderSession(channel, lines::add, profile = HeadUnitProfiles.BMW_ID9,
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
+        session.run(10_000)
+        lines.clear()
+        fun receive(order: Long, bytes: ByteArray) {
+            channel.queue += bytes
+            channel.orders += order
+        }
+        val old = updatedIdentity(legacy = false)
+        val info = Iap2Csm.encode(0xb1, Iap2Csm.u16(0, 1) + Iap2Csm.u32(1, 1))
+        fun result(code: Int) = Iap2Csm.encode(0xb3, Iap2Csm.u8(0, code))
+        receive(2000, updatedIdentity(legacy = false, extraReceiveIds = byteArrayOf(0, 0xb0.toByte())))
+        receive(2100, old.copyOf(4))
+        receive(1900, old.copyOfRange(4, old.size))
+        receive(1800, info.copyOf(3))
+        receive(2200, info.copyOfRange(3, info.size) + info + result(7))
+        receive(2300, result(7) + result(0))
+        channel.closeAtNanos = channel.time + 1_000_000_000L
+        session.pumpIncomingForever()
+        val reports = lines.filter { "iap2 OOB transport=bt" in it }
+        assertFalse(reports.any { "capability=none" in it })
+        assertEquals(1, reports.count { "rx=0x00b1" in it && "beforeIdentification=true" in it && "capability=unknown" in it })
+        assertEquals(1, reports.count { "rx=0x00b1" in it && "capability=partial" in it })
+        val outcomes = reports.filter { "rx=0x00b3" in it }
+        assertEquals(listOf("7", "0"), outcomes.map { it.substringAfter("peerResult=").substringBefore(' ') })
+        assertTrue(outcomes.all { "association=unverified" in it && "capability=" !in it && "declaredTx=" !in it })
+        assertFalse(channel.sent.any { Iap2MessageIds.isOob(it.messageId) })
+    }
+
+    @Test fun resetInTheMiddleOfOneControlReadRetiresRemainingOobMessages() {
+        val channel = oobChannel()
+        val lines = mutableListOf<String>()
+        val info = Iap2Csm.encode(0xb1, Iap2Csm.u16(0, 1) + Iap2Csm.u32(1, 1))
+        channel.onSend = { frame ->
+            if (frame.messageId == 0x1d00) {
+                val initial = channel.queue.removeFirst()
+                channel.queue += if (channel.linkGeneration == 0L) initial + info else info + initial
+            }
+        }
+        Iap2SenderSession(channel, { line ->
+            lines += line
+            if (channel.linkGeneration == 0L && "iap2 OOB transport=bt capability=full" in line) {
+                channel.linkGeneration++
+            }
+        }, profile = HeadUnitProfiles.BMW_ID9, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof).run(10_000)
+        val current = lines.single { "iap2 OOB transport=bt rx=0x00b1" in it }
+        assertTrue("capability=unknown" in current)
+        assertEquals(1, channel.sent.count { it.messageId == 0xaa05 })
+    }
+
+    @Test fun orphanedPairingTailWithEmbeddedHeaderCannotReachRawDiagnostics() {
+        val channel = oobChannel()
+        val lines = mutableListOf<String>()
+        val marker = "private-pairing-fragment".encodeToByteArray()
+        val falseFrame = Iap2Csm.encode(0x7a18, marker)
+        val sensitive = Iap2Csm.encode(0xb2, Iap2Csm.param(0, falseFrame + falseFrame))
+        val split = Iap2Csm.HEADER_BYTES + Iap2Csm.PARAM_HEADER_BYTES
+        channel.onSend = { frame ->
+            when (frame.messageId) {
+                0x1d00 -> {
+                    val identity = channel.queue.removeFirst()
+                    channel.queue += if (channel.linkGeneration == 0L) identity + sensitive.copyOf(split)
+                        else sensitive.copyOfRange(split, sensitive.size) + identity
+                }
+                0x1d02 -> if (channel.linkGeneration == 0L) channel.linkGeneration++
+            }
+        }
+        Iap2SenderSession(channel, lines::add, profile = HeadUnitProfiles.BMW_ID9,
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof).run(10_000)
+        val hex = marker.joinToString("") { "%02x".format(it) }
+        assertEquals(1, lines.count { "iap2 0x7a18 bytes=${marker.size}" in it })
+        assertFalse(lines.any { "private-pairing" in it || hex in it.lowercase() || "原始体" in it })
+        assertEquals(1, channel.sent.count { it.messageId == 0xaa05 })
+        assertFalse(channel.sent.any { Iap2MessageIds.isOob(it.messageId) })
+    }
+
     @Test fun pairedId9RequiresModelFrameToBeginAfterTheIdentificationRequest() {
         for (pendingBytes in listOf(0L, 3L)) {
             val channel = Channel(model = Iap2Messages.ID9_U12_MODEL)
@@ -286,6 +471,9 @@ class Id9BluetoothBootstrapTest {
         val sent = mutableListOf<Iap2Csm.Frame>()
         val availabilityAckPolicy = mutableListOf<Boolean>()
         val queue = ArrayDeque<ByteArray>()
+        val orders = ArrayDeque<Long>()
+        override var controlIngressOrder = 0L
+        override var oobIdentificationBoundary = 0L
         var onIdle: () -> Unit = {}
         var onSend: (Iap2Csm.Frame) -> Unit = {}
         var onRead: (Iap2Csm.Frame) -> Unit = {}
@@ -299,6 +487,7 @@ class Id9BluetoothBootstrapTest {
         override fun close() {}
         override fun recvControl(timeoutMillis: Long): ByteArray? {
             if (queue.isNotEmpty()) return queue.removeFirst().also { bytes ->
+                controlIngressOrder = orders.removeFirstOrNull() ?: 0L
                 peerDataFrames++
                 Iap2Csm.Parser().offer(bytes).forEach(onRead)
             }

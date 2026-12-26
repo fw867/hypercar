@@ -112,8 +112,8 @@ class ProjectionHealthTest {
             val claimed = check.claim(start + 1_501, target) {
                 !interactive && pages.snapshot() == page && lifecycle.isCurrent(ticket)
             }
-            assertFalse(check.claim(start + 1_502, target) { true })
-            return claimed
+            assertNull(check.claim(start + 1_502, target) { true })
+            return claimed != null
         }
         assertFalse(confirm(0) { interactive = true })
         interactive = false
@@ -166,11 +166,13 @@ class ProjectionHealthTest {
         assertSame(window, newest.mounted)
     }
 
-    @Test fun amapRetainsNativeColorsInBothModesWithoutChangingOtherMaps() {
+    @Test fun nativeDayNightMapsKeepTheirOwnColorsWithoutChangingOtherMaps() {
         for (night in listOf(null, false, true)) {
             assertFalse(MapProvider.AMAP.needsNightShade(night))
-            assertEquals(night == true, MapProvider.BAIDU.needsNightShade(night))
+            assertFalse(MapProvider.AMAP_AUTO.needsNightShade(night))
+            assertFalse(MapProvider.BAIDU.needsNightShade(night))
             assertEquals(night == true, MapProvider.GOOGLE.needsNightShade(night))
+            assertEquals(night == true, MapProvider.YANDEX.needsNightShade(night))
         }
     }
 
@@ -239,7 +241,7 @@ class ProjectionHealthTest {
             val now = i * 500L
             if (i == 50) page = Any()
             if (check.due(now, if (i < 100) 1 else 2, page, i.toLong()) &&
-                check.observe(now, page, true) && check.claim(now, page) { true }) repairs.add(now)
+                check.observe(now, page, true) && check.claim(now, page) { true } != null) repairs.add(now)
         }
         assertEquals(3, repairs.size)
         assertEquals(1_500L, repairs.first())

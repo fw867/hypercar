@@ -216,7 +216,7 @@ async fn ccnc_fixture() -> (Fixture, impl Fn(), mpsc::UnboundedReceiver<MainComm
     session.params.pipeline.lock().observe_main_sender(None);
     let mut modes = Modes::ccnc_initial(&session.info, true);
     modes.set_receiver_profile("hyundai_ccnc");
-    let _ = modes.claim_ccnc_screen(false);
+    let _ = modes.claim_ccnc_screen();
     *session.resource.modes.lock() = modes;
     session.control.bind_modes(session.resource.modes.clone());
     session.control.buffered_ownership.publish_with_gate(&session.resource.owned, false);

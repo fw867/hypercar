@@ -317,7 +317,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let mut setup_fields = SetupFields::Extended(rtcp.as_ref().map(|(_, port)| *port));
     let mut tried_compact = false;
     let early_phone = session.params.head_unit_profile == "bmw_id6";
-    let (id, data, receiver_control_port, compat, suggest_mute) = loop {
+    let (id, data, receiver_control_port, confirmed, control_declared) = loop {
         let format = selected.format;
         tokio::select! { biased; _ = &mut stop => return Ok(()), _ = std::future::ready(()) => {} }
         if !valid(&ownership.borrow()) {
@@ -384,10 +384,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         }
         let row = selected?;
         let (data, sync) = accept(format, id, row)?;
-        let missing_port_eligible = crate::call_mute::eligible(true, confirmed, sync, row.get("controlPort").is_some());
-        // Auto-fallback covers both omitted controlPort and silent controlPort (zero RTCP packets ever received).
-        let compat_enabled = mute_compat && (missing_port_eligible || (confirmed && sync.is_some()));
-        break (id, data, sync, compat_enabled, !mute_compat && missing_port_eligible);
+        break (id, data, sync, confirmed, row.get("controlPort").is_some());
     };
     drop(candidates);
     let PreparedFormat { format, eld } = selected;
@@ -406,14 +403,15 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let socket = session.factory.open_udp(host, data).ok_or("no speaker UDP socket")?;
     let receiver = socket.peer_addr().map_err(|e| e.to_string())?;
     let receiver_ip = mic_probe::normalized(receiver.ip());
-    let sync = if let Some(port) = receiver_control_port {
+    let (sync, listening_on_offer) = if let Some(port) = receiver_control_port {
         let mut peer = receiver;
         peer.set_port(port);
         let bound = if let Some((rtcp, _)) = rtcp {
             rtcp.connect(peer).await.ok().map(|()| rtcp)
         } else { None };
-        bound.or_else(|| session.factory.open_udp(host, port))
-    } else { None };
+        let listening = bound.is_some();
+        (bound.or_else(|| session.factory.open_udp(host, port)), listening)
+    } else { (None, false) };
     let rtsp = session.control.trace_id();
     crate::traffic_qos::configure_audio(&microphone, "call_input_rtp", true, rtsp, id);
     crate::traffic_qos::configure_audio(&socket, "call_output_rtp", true, rtsp, id);
@@ -423,6 +421,13 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     let output_key = crate::airplay::stream_key(&session.shared, id as u64);
     let mut speaker = AudioOut::new_call_pcm(socket, sync, output_key, format.rate);
     let mut report_socket = speaker.call_report_socket();
+    let eligible = crate::call_mute::eligible(confirmed, receiver_control_port, control_declared,
+        listening_on_offer && report_socket.is_some());
+    let compat = mute_compat && eligible;
+    let suggest_mute = !mute_compat && eligible && receiver_control_port.is_none();
+    if receiver_control_port.is_some() && !listening_on_offer && report_socket.is_some() {
+        crate::emit_log(&format!("CALL-AUDIO: stream={id} replacement RTCP socket; require verified reports"));
+    }
     if report_socket.is_none() {
         // /feedback clocks can advance even when the unsynchronized receiver is silent.
         let reason = if receiver_control_port.is_some() { "socket_open_failed" } else { "receiver_omitted_control_port" };
@@ -584,19 +589,16 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                     STARTED_FRAME.to_be_bytes().to_vec()
                 }
                 packet = receive_call_report(report_socket.as_deref(), &mut report) => {
-                    let size = match packet {
-                        Ok(size) if size < report.len() => size,
-                        Ok(_) => continue,
+                    let payload = match crate::call_mute::CallMute::control_payload(compat.as_deref(), packet, &report) {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => continue,
                         Err(error) => {
                             report_socket = None;
                             crate::emit_log(&format!("CALL-AUDIO: telephony receiver reports unavailable: {error}"));
                             continue;
                         }
                     };
-                    if call_reception_report(&report[..size]).is_some() {
-                        if let Some(state) = &compat { state.lock().disable_for_rtcp(); }
-                    }
-                    let Some(deadline) = speaker_receipt.lock().confirmed(&report[..size], receipt_clock()) else { continue; };
+                    let Some(deadline) = speaker_receipt.lock().confirmed(payload, receipt_clock()) else { continue; };
                     if !receipt_logged {
                         crate::emit_log(&format!("CALL-AUDIO: car confirmed telephony downlink RTP token={token} offer={offer} stream={id}"));
                         receipt_logged = true;
@@ -1376,6 +1378,19 @@ mod tests {
         bytes[16..20].copy_from_slice(&sequence.to_be_bytes());
         bytes[24..28].copy_from_slice(&lsr.to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn loss_and_missing_sender_report_never_validate_playback_or_block_later_good_reports() {
+        let mut receipt = CallSpeakerReceipt::default();
+        receipt.sent_sender_report(128, Duration::ZERO);
+        for seq in 0..=20u16 {
+            let at = Duration::from_millis(200 * u64::from(seq));
+            receipt.sent(seq, at);
+            let mut rr = report(seq.into(), if seq < 10 && seq % 2 == 0 { 0 } else { 128 });
+            if seq < 10 && seq % 2 == 1 { rr[12] = 255; }
+            assert_eq!(receipt.confirmed(&rr, at), (seq >= 17).then_some(at + SPEAKER_RECEIPT_LIFETIME));
+        }
     }
 
     #[test]

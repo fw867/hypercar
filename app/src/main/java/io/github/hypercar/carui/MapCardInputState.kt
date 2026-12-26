@@ -4,7 +4,10 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 
 /** Texture callbacks run on the UI thread. The map worker installs and retires outputs under its mutex. */
-internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSource) {
+internal class MapCardTargets<T : Any>(
+    private val instrument: InstrumentMapSource,
+    private val onCardRetired: () -> Unit = {},
+) {
     // The same TextureView may outlive a route, a temporary detach, or the whole video engine.
     // Keep callbacks already running confined to their original frame record.
     class Frames(val probe: MapPreview.CardFirstFrame? = null, private val fromNs: Long = 0L,
@@ -56,14 +59,24 @@ internal class MapCardTargets<T : Any>(private val instrument: InstrumentMapSour
 
     fun install(next: Target<T>): Boolean {
         if (visible !== next) return false
+        // The old texture can be replaced without a detach, including during a
+        // deferred lock-screen layout. Retire its observer before closing the bridge.
+        if (routed != null && routed !== next) onCardRetired()
         routed = next
         return true
     }
 
     fun retire(texture: T): Boolean {
         if (routed?.texture !== texture) return false
+        onCardRetired()
         routed = null
         return true
+    }
+
+    fun outputVisibility(layout: MapPresentation): () -> Boolean {
+        if (layout == MapPresentation.FULLSCREEN) return { true }
+        val card = routed
+        return { card != null && visible === card && routed === card }
     }
 
     fun frameTarget(texture: T): Target<T>? =
@@ -104,10 +117,27 @@ internal class MapCardInputState {
 
 }
 
-/** Publishes the routed AMap display independently of card touch input. */
+/** The GPU texture is usable only after Baidu's task is confirmed on this output. */
+internal class BaiduMapAccess(val current: () -> Boolean) {
+    val boundAtMillis = System.currentTimeMillis()
+    @Volatile var confirmed = false
+        private set
+
+    fun confirm() {
+        if (current()) confirmed = true
+    }
+}
+
+/** Publishes the routed map display independently of card touch input. */
 internal class InstrumentMapSource {
-    class Binding(val displayId: Int, val width: Int, val height: Int, val presentation: MapPresentation) {
+    class Binding(val displayId: Int, val width: Int, val height: Int, val presentation: MapPresentation,
+                  val provider: MapProvider = MapProvider.AMAP, val baidu: BaiduMapAccess? = null) {
         val generation = nextGeneration.incrementAndGet()
+        val authorized get() = provider != MapProvider.BAIDU || baidu?.current?.invoke() == true
+        val gpuAllowed get() = authorized && (provider != MapProvider.BAIDU || baidu?.confirmed == true)
+        // Only the AMap layout has a measured left-hand maneuver panel.
+        val hasGuidancePanel get() = provider.supportsAmapOutputs && presentation == MapPresentation.FULLSCREEN
+        fun renewed() = Binding(displayId, width, height, presentation, provider, baidu)
     }
 
     private val lock = StampedLock()
@@ -126,10 +156,12 @@ internal class InstrumentMapSource {
     }
 
     fun bind(displayId: Int, width: Int, height: Int, presentation: MapPresentation,
-             nativeAmap: Boolean, cardVisible: () -> Boolean) = update {
-        val binding = if (displayId > 0 && width > 0 && height > 0 && nativeAmap &&
+             nativeLayout: Boolean, provider: MapProvider? = MapProvider.AMAP,
+             baidu: BaiduMapAccess? = null, cardVisible: () -> Boolean) = update {
+        val binding = if (displayId > 0 && width > 0 && height > 0 &&
+            provider != null && provider.instrumentSource(nativeLayout) &&
             (presentation == MapPresentation.FULLSCREEN || cardVisible())
-        ) Binding(displayId, width, height, presentation) else null
+        ) Binding(displayId, width, height, presentation, provider, baidu).takeIf { it.authorized } else null
         fullscreenOutput = binding?.takeIf { presentation == MapPresentation.FULLSCREEN }
         binding
     }
@@ -141,7 +173,7 @@ internal class InstrumentMapSource {
 
     fun setFullscreenLayoutReady(ready: Boolean) = update { current ->
         val output = fullscreenOutput ?: return@update current
-        if (ready) Binding(output.displayId, output.width, output.height, MapPresentation.FULLSCREEN) else null
+        if (ready) output.renewed() else null
     }
 
     fun clear() = update {
@@ -151,20 +183,30 @@ internal class InstrumentMapSource {
 
     /** The display and layout may survive a switch to a different native engine. */
     fun renewProjection() = update { binding ->
-        binding?.let { Binding(it.displayId, it.width, it.height, it.presentation) }
+        // Baidu has a fresh task query per engine. Do not carry the old query
+        // ticket across a reconnect, even while temporarily hidden for lock.
+        if (binding?.provider == MapProvider.BAIDU) {
+            fullscreenOutput = null
+            null
+        } else binding?.renewed()
     }
 
     fun setPausedForLock(paused: Boolean) = update { binding ->
         if (pausedForLock == paused) return@update binding
         pausedForLock = paused
-        if (paused) binding else binding?.let { Binding(it.displayId, it.width, it.height, it.presentation) }
+        if (paused) binding else binding?.renewed()
     }
 
     fun tryAcquire(expected: Binding): Long {
         val stamp = lock.tryReadLock()
-        if (stamp == 0L || current === expected) return stamp
-        lock.unlockRead(stamp)
-        return 0L
+        if (stamp == 0L) return 0L
+        var valid = false
+        try {
+            valid = current === expected && expected.authorized
+            return if (valid) stamp else 0L
+        } finally {
+            if (!valid) lock.unlockRead(stamp)
+        }
     }
 
     fun release(stamp: Long) = lock.unlockRead(stamp)

@@ -1173,6 +1173,13 @@ mod tests {
 
     #[tokio::test]
     async fn quoted_control_refusal_keeps_the_original_send_time_and_grant() {
+        fn error_pending(socket: &UdpSocket) -> bool {
+            // Inspect readiness without taking SO_ERROR or consuming the observer's ICMP quote.
+            let mut fd = libc::pollfd { fd: socket.as_raw_fd(), events: 0, revents: 0 };
+            assert!(unsafe { libc::poll(&mut fd, 1, 0) } >= 0);
+            fd.revents & libc::POLLERR != 0
+        }
+
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         local.connect(peer.local_addr().unwrap()).await.unwrap();
@@ -1180,7 +1187,8 @@ mod tests {
         ownership.publish(true);
         let (refusal, mut observed) = watch::channel(None);
         let refusals = Arc::new(UdpRefusals::enable(&local, 20, refusal).unwrap());
-        drop(peer);
+        // Keep the port reserved while rejecting datagrams from local.
+        peer.connect(peer.local_addr().unwrap()).await.unwrap();
         assert_eq!(refusals.send(&local, &[1; 20], Some(0)).unwrap(), 20);
         let next_attempt = Instant::now();
         ownership.publish(false);
@@ -1194,7 +1202,14 @@ mod tests {
         assert_eq!(first.generation, 0);
 
         assert_eq!(refusals.send(&local, &[2; 20], None).unwrap(), 20);
+        assert!(error_pending(&local), "missing unowned loopback refusal");
         assert!(tokio::time::timeout(Duration::from_millis(350), observed.changed()).await.is_err());
+        // Silence alone does not mean the observer has drained the unowned
+        // refusal. Otherwise that errno can surface on the next grant's send.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while error_pending(&local) { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.expect("control observer did not drain the unowned refusal");
+        assert!(!observed.has_changed().unwrap());
         assert_eq!(refusals.send(&local, &[3; 20], Some(1)).unwrap(), 20);
         let fresh = *tokio::time::timeout(Duration::from_secs(1),
             observed.wait_for(|value| value.is_some_and(|refusal| refusal.generation == 1))).await.unwrap().unwrap();

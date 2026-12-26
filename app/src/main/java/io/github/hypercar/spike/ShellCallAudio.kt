@@ -112,7 +112,7 @@ internal class CallAudioServiceLifetime {
 /** Use separate workers for the volume write and its readback. A newer write supersedes an older read. */
 internal class CallOutputRestoration(
     private val isMuted: () -> Boolean,
-    private val unmute: () -> Unit,
+    private val unmute: (() -> Boolean) -> Unit,
     private val finish: (Long) -> Boolean,
     private val retryWhenMuted: Boolean = true,
     waitForMute: Boolean = false,
@@ -125,7 +125,7 @@ internal class CallOutputRestoration(
 
     fun write(generation: Long, authorize: () -> Boolean = { true }) {
         if (waitingForMute || written.get()?.generation == generation || !authorize()) return
-        if (runCatching(unmute).isSuccess) written.set(Write(generation))
+        if (runCatching { unmute(authorize) }.isSuccess) written.set(Write(generation))
     }
 
     fun hasReadback(): Boolean = waitingForMute || written.get()?.verified == false
@@ -202,16 +202,16 @@ internal class LocalCallMute(
     private val trace: (String) -> Unit = {},
     private val persist: (CallOutputJournal.State) -> Boolean = { true },
     private val renewRecoveryScope: () -> Boolean = { true },
-    private val authorizeRestore: (Boolean) -> Boolean = { true },
+    private val authorizeRestore: (Boolean) -> (() -> Boolean)? = { { true } },
     private val dispatchCurrent: () -> Boolean = { true },
     private val commitDispatch: () -> Boolean = { true },
     private val cancelUndispatched: () -> Unit = { persist(CallOutputJournal.State.CLEAR) },
     private val handsetDevice: () -> Int? = { if (handsetRoute()) AudioDeviceInfo.TYPE_BUILTIN_EARPIECE else null },
     private val describeNonHandset: () -> String? = { null },
     private val readVolumeReduction: (Int) -> CallVolumeReduction? = { null },
-    private val reduceVolume: ((CallVolumeReduction) -> Unit)? = null,
+    private val reduceVolume: ((CallVolumeReduction, () -> Boolean) -> Unit)? = null,
     private val isVolumeReduced: ((CallVolumeReduction) -> Boolean)? = null,
-    private val restoreVolume: ((CallVolumeReduction) -> Unit)? = null,
+    private val restoreVolume: ((CallVolumeReduction, () -> Boolean) -> Unit)? = null,
     private val persistVolume: ((CallOutputJournal.State, CallVolumeReduction?) -> Boolean)? = null,
     private val renewVolumeScope: ((CallVolumeReduction?) -> Boolean)? = null,
 ) {
@@ -239,8 +239,8 @@ internal class LocalCallMute(
     private var uncertainUntil = 0L
     private var restoreUntil: Long? = null
     val restoration = CallOutputRestoration(
-        isMuted = { activeVolume?.let { isVolumeReduced?.invoke(it) ?: false } ?: isMuted() },
-        unmute = { activeVolume?.let { restoreVolume?.invoke(it) } ?: setMuted(false) },
+        isMuted = { activeVolume?.let { checkNotNull(isVolumeReduced).invoke(it) } ?: isMuted() },
+        unmute = { current -> activeVolume?.let { checkNotNull(restoreVolume).invoke(it, current) } ?: setMuted(false) },
         finish = ::finishRestore,
     )
 
@@ -311,7 +311,7 @@ internal class LocalCallMute(
         }
         expire()
         val muted = if (heldVolume != null) {
-            runCatching { isVolumeReduced?.invoke(heldVolume) ?: false }.getOrNull()
+            runCatching { checkNotNull(isVolumeReduced).invoke(heldVolume) }.getOrNull()
         } else if (useVolumeFallback) {
             false
         } else {
@@ -369,7 +369,7 @@ internal class LocalCallMute(
         if (currentDevice == null || !runCatching(authorize).getOrDefault(false) || elapsed() >= validUntil) return
         val candidateVolume = if (useVolumeFallback) {
             val reducer = reduceVolume
-            if (reducer == null) {
+            if (reducer == null || restoreVolume == null || isVolumeReduced == null) {
                 synchronized(this) { suppressed = true }
                 traceSkip("local_output mute_rejected_by_platform")
                 return
@@ -410,8 +410,11 @@ internal class LocalCallMute(
             }
         }
         val applied = runCatching {
-            if (candidateVolume != null) checkNotNull(reduceVolume).invoke(candidateVolume)
-            else setMuted(true)
+            if (candidateVolume != null) {
+                checkNotNull(reduceVolume).invoke(candidateVolume) {
+                    synchronized(this) { !retiring && !restoreRequested && dispatchCurrent() && elapsed() < validUntil }
+                }
+            } else setMuted(true)
         }.isSuccess
         synchronized(journalLock) {
             synchronized(this) {
@@ -426,11 +429,28 @@ internal class LocalCallMute(
                 return
             }
         }
-        if (!applied && candidateVolume == null && reduceVolume != null && authorize() &&
-            elapsed() < validUntil && currentHandsetDevice() != null &&
-            runCatching(isMuted).getOrDefault(false) == false) {
-            // Platform threw on ADJUST_MUTE for STREAM_VOICE_CALL; clear this unconfirmed record
-            // and re-queue the current lease so the next watchdog tick applies volume fallback.
+        if ((!applied && (candidateVolume != null || reduceVolume == null)) || !authorize() || elapsed() >= validUntil) {
+            requestRestore()
+            return
+        }
+        if (candidateVolume != null) {
+            val verified = runCatching { isVolumeReduced?.invoke(candidateVolume) == true }.getOrDefault(false) &&
+                currentHandsetDevice() == candidateVolume.device
+            if (verified) {
+                trace("local_output volume_reduced device=${candidateVolume.device} from=${candidateVolume.original} to=${candidateVolume.minimum}")
+            } else {
+                synchronized(this) { suppressed = true }
+                trace("local_output volume_fallback_rejected device=${candidateVolume.device}")
+                requestRestore()
+            }
+            return
+        }
+        // A thrown Binder call may have applied the mute. Only an explicit unmuted
+        // readback permits us to discard that record and try a volume reduction.
+        val readback = runCatching(isMuted).getOrNull()
+        if (applied && readback == true && currentHandsetDevice() != null) {
+            trace("local_output muted")
+        } else if (reduceVolume != null && readback == false && currentHandsetDevice() == currentDevice) {
             var cleared = false
             synchronized(journalLock) {
                 val active = synchronized(this) { ownsMute && !restoreRequested && activeVolume == null }
@@ -452,49 +472,9 @@ internal class LocalCallMute(
             } else {
                 failOpen()
             }
-            return
-        }
-        if (!applied || !authorize() || elapsed() >= validUntil) {
-            requestRestore()
-            return
-        }
-        if (candidateVolume != null) {
-            val verified = runCatching { isVolumeReduced?.invoke(candidateVolume) == true }.getOrDefault(false) &&
-                currentHandsetDevice() == candidateVolume.device
-            if (verified) {
-                trace("local_output volume_reduced device=${candidateVolume.device} from=${candidateVolume.original} to=${candidateVolume.minimum}")
-            } else {
-                synchronized(this) { suppressed = true }
-                trace("local_output volume_fallback_rejected device=${candidateVolume.device}")
-                requestRestore()
-            }
-        } else if (runCatching(isMuted).getOrDefault(false) && currentHandsetDevice() != null) {
-            trace("local_output muted")
-        } else if (reduceVolume != null && runCatching(isMuted).getOrDefault(true) == false && currentHandsetDevice() != null) {
-            // Platform silently ignored ADJUST_MUTE on STREAM_VOICE_CALL; clear this no-op record
-            // and re-queue the current lease so the next watchdog tick applies volume fallback.
-            var cleared = false
-            synchronized(journalLock) {
-                val active = synchronized(this) { ownsMute && !restoreRequested && activeVolume == null }
-                if (active) {
-                    cleared = persistState(CallOutputJournal.State.CLEAR, null)
-                    synchronized(this) {
-                        if (cleared && ownsMute && activeVolume == null) {
-                            ownsMute = false
-                            streamMuteUnsupported = true
-                            muteGeneration++
-                            pendingDeadline = maxOf(pendingDeadline, validUntil)
-                        }
-                    }
-                }
-            }
-            if (cleared) {
-                trace("local_output mute_rejected_by_platform fallback=volume")
-            } else {
-                failOpen()
-            }
         } else {
-            traceSkip("local_output mute_rejected_by_platform")
+            traceSkip(if (readback == null || !applied) "local_output mute_write_unconfirmed"
+                else "local_output mute_rejected_by_platform")
             requestRestore()
         }
     }
@@ -547,9 +527,14 @@ internal class LocalCallMute(
             if (!needsRestore()) return
             muteGeneration
         }
-        restoration.write(generation) {
+        // Resolve Telecom once per attempt. Recheck the captured call and generation after
+        // blocking volume reads without holding this monitor or repeating a Telecom dump.
+        val current by lazy {
             val confirmed = synchronized(this) { !muteInFlight && !muteUnconfirmed }
-            runCatching { authorizeRestore(confirmed) }.getOrDefault(false) && synchronized(this) {
+            runCatching { authorizeRestore(confirmed) }.getOrNull()
+        }
+        restoration.write(generation) {
+            current?.invoke() == true && synchronized(this) {
                 generation == muteGeneration && needsRestore()
             }
         }
@@ -817,7 +802,7 @@ internal class CallOutputJournal(
     }
 
     fun recover(isMuted: () -> Boolean, retryWhenMuted: Boolean = true, unmute: () -> Unit) = CallOutputRestoration(
-        isMuted, unmute, finish = {
+        isMuted, { unmute() }, finish = {
         // The old process may have died after AudioService accepted the mute. Keep watching
         // that write for this boot unless its completion was recorded before the handoff.
         synchronized(this) {
@@ -934,17 +919,19 @@ internal class ShellCallAudio(
                 }
                 val recovery = if (pending == CallOutputJournal.State.CLEAR || scope == null) null else {
                     val volume by lazy { audioManager(context) }
-                    val handset by lazy { HandsetCallVolume() }
+                    val handset by lazy { handsetVolumeAccess(volume) }
                     val change = scope.volume
                     val issuedUnmute = AtomicBoolean(false)
                     state.recover({
-                        change?.let { isHandsetVolumeReduced(volume, handset, it) }
+                        change?.let { handset.reduced(it) }
                             ?: volume.isStreamMute(AudioManager.STREAM_VOICE_CALL)
                     }, retryWhenMuted = change != null) {
                         val confirmed = pending == CallOutputJournal.State.RESTORE
-                        check(canRestoreCallOutput(scope, confirmed, volume) && recoveryWindowOpen())
+                        val authorized = checkNotNull(restoreAuthorization(scope, confirmed, volume))
+                        fun current() = authorized() && recoveryWindowOpen()
+                        check(current())
                         if (change != null) {
-                            restoreHandsetVolume(volume, handset, change)
+                            handset.restore(change, ::current)
                         } else {
                             check(issuedUnmute.compareAndSet(false, true))
                             setHandsetMute(volume, false)
@@ -1033,39 +1020,29 @@ internal class ShellCallAudio(
         )
     }
 
-    private fun readHandsetVolumeReduction(manager: AudioManager, device: Int): CallVolumeReduction? {
-        val minimum = manager.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL).coerceIn(0, 254)
-        val original = manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-        if (original <= minimum) return null
-        return runCatching { CallVolumeReduction(device, original, minimum) }.getOrNull()
+    private fun handsetVolumeAccess(manager: AudioManager): HandsetCallVolume {
+        val pinned by lazy { DeviceCallVolume() }
+        return HandsetCallVolume(
+            activeDevice = { currentHandsetDevice(manager) },
+            streamIndex = { manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) },
+            setStreamIndex = { manager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, it, 0) },
+            deviceIndex = { pinned.index(it) },
+            setDeviceIndex = { device, index -> pinned.setIndex(device, index) },
+        )
     }
 
-    private fun isHandsetVolumeReduced(manager: AudioManager, handset: HandsetCallVolume, change: CallVolumeReduction): Boolean {
-        if (currentHandsetDevice(manager) == change.device) {
-            return manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) == change.minimum
-        }
-        return runCatching { handset.reduced(change) }.getOrDefault(false)
-    }
-
-    private fun restoreHandsetVolume(manager: AudioManager, handset: HandsetCallVolume, change: CallVolumeReduction) {
-        if (currentHandsetDevice(manager) == change.device &&
-            manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) == change.minimum) {
-            manager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, change.original, 0)
-            if (manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) != change.minimum) return
-        }
-        handset.restore(change)
-    }
-
-    private fun canRestoreCallOutput(scope: CallOutputRecoveryScope, confirmed: Boolean, manager: AudioManager): Boolean {
+    private fun restoreAuthorization(scope: CallOutputRecoveryScope, confirmed: Boolean, manager: AudioManager): (() -> Boolean)? {
         val before = session
         val pid = scope.telecomPid?.let { ShellCallIdentity.recoveryTelecomPid() }
-        if (scope.telecomPid != null && pid != scope.telecomPid) return false
+        if (scope.telecomPid != null && pid != scope.telecomPid) return null
         val call = callIdentity.checkedRecoveryCall {
             val reported = ShellCallIdentity.recoveryCallNumber() ?: return@checkedRecoveryCall null
             val expected = if (reported == ShellCallIdentity.NO_RECOVERY_CALL) AudioManager.MODE_NORMAL else AudioManager.MODE_IN_CALL
             reported.takeIf { manager.mode == expected }
-        } ?: return false
-        return session === before && scope.allows(SystemClock.elapsedRealtime(), call, confirmed, pid)
+        } ?: return null
+        return {
+            call.current() && session === before && scope.allows(SystemClock.elapsedRealtime(), call.number, confirmed, pid)
+        }
     }
 
     fun hasActiveResources(): Boolean = session != null || outputWatchdogRunning.get() ||
@@ -1303,7 +1280,7 @@ internal class ShellCallAudio(
             if (!callIdentity.confirmsOpen(callId)) throw UnconfirmedCallIdentity()
             val localRecoveryScope = AtomicReference<CallOutputRecoveryScope?>()
             val journalOwner = Any()
-            val handsetVolume by lazy { HandsetCallVolume() }
+            val handsetVolume = handsetVolumeAccess(manager)
             val lastSkipLog = AtomicReference<String?>(null)
             fun traceSkipOnce(reason: String) {
                 if (lastSkipLog.getAndSet(reason) != reason) trace("$reason token=$token offer=$offer")
@@ -1327,9 +1304,9 @@ internal class ShellCallAudio(
                 },
                 authorizeRestore = { confirmed ->
                     val current = session
-                    (current == null || current.callId == callId) &&
-                        localRecoveryScope.get()?.let { canRestoreCallOutput(it, confirmed, manager) } == true &&
-                        session === current
+                    if (current != null && current.callId != callId) null else
+                        localRecoveryScope.get()?.let { restoreAuthorization(it, confirmed, manager) }
+                            ?.takeIf { session === current }
                 },
                 dispatchCurrent = {
                     runCatching { socketOpen(pair[0].fileDescriptor) }.getOrDefault(false) &&
@@ -1343,26 +1320,18 @@ internal class ShellCallAudio(
                     "local_output skip_not_handset mode=${manager.mode} comm_device=${manager.communicationDevice?.type}"
                 },
                 readVolumeReduction = { device ->
-                    readHandsetVolumeReduction(manager, device).also { candidate ->
+                    val min = manager.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL).coerceIn(0, 254)
+                    handsetVolume.reduction(device, min).also { candidate ->
                         if (candidate == null) {
-                            val min = runCatching { manager.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL) }.getOrNull()
                             val cur = runCatching { manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) }.getOrNull()
-                            traceSkipOnce("local_output volume_already_minimum device=$device index=$cur min=$min")
+                            val reason = if (cur != null && cur <= min) "volume_already_minimum" else "pinned_recovery_unavailable"
+                            traceSkipOnce("local_output $reason device=$device index=$cur min=$min")
                         }
                     }
                 },
-                reduceVolume = { change ->
-                    manager.setStreamVolume(AudioManager.STREAM_VOICE_CALL, change.minimum, 0)
-                    if (manager.getStreamVolume(AudioManager.STREAM_VOICE_CALL) != change.minimum) {
-                        runCatching { handsetVolume.setIndex(change.device, change.minimum) }
-                    }
-                },
-                isVolumeReduced = { change ->
-                    isHandsetVolumeReduced(manager, handsetVolume, change)
-                },
-                restoreVolume = { change ->
-                    restoreHandsetVolume(manager, handsetVolume, change)
-                },
+                reduceVolume = handsetVolume::reduce,
+                isVolumeReduced = handsetVolume::reduced,
+                restoreVolume = handsetVolume::restore,
                 persistVolume = { state, volume ->
                     persistLocalMute(journalOwner, localRecoveryScope, callId, telecomPid, state, volume, onSkip = ::traceSkipOnce)
                 },

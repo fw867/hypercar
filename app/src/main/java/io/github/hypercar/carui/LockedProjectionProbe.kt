@@ -22,6 +22,7 @@ internal class LockedProjectionProbe(private val worker: CoroutineScope, private
         val home: CarHomeWindow?,
         val output: MapPreview.ProjectionOutput?,
         val presentation: CarHomePresentation?,
+        val stream: LockedFrameCheck.Stream<Surface>,
         val binding: io.github.hypercar.spike.VideoFrameAdmission.Binding = encoder.videoBinding,
     )
     private val check = LockedFrameCheck()
@@ -30,6 +31,7 @@ internal class LockedProjectionProbe(private val worker: CoroutineScope, private
     var sampledAt = 0L
         private set
     private var reported: String? = null
+    val reconnectHome get() = check.reconnectHome && sampled?.let { !it.page.map && it.presentation == null } == true
 
     fun clear() {
         pending?.cancel()
@@ -39,7 +41,11 @@ internal class LockedProjectionProbe(private val worker: CoroutineScope, private
         reported = null
     }
 
-    fun claim(target: Target, current: () -> Boolean) = check.claim(SystemClock.uptimeMillis(), target, current)
+    fun claim(target: Target, current: () -> Boolean): (() -> Unit)? {
+        val receipt = check.claim(SystemClock.uptimeMillis(), target, current) ?: return null
+        reported = null
+        return { receipt(SystemClock.uptimeMillis(), target.encoder.encodedFrameCount) }
+    }
 
     // Never wait for a graphics fence on the lifecycle, UI or encoder threads.
     suspend fun poll(target: Target, width: Int, height: Int, log: (String) -> Unit,
@@ -58,13 +64,14 @@ internal class LockedProjectionProbe(private val worker: CoroutineScope, private
                 }
                 val state = black?.toString() ?: "unknown"
                 if (state != reported) {
-                    log("event=locked_pixels map=${target.page.map} black=$state")
+                    val phase = if (check.verifying) "verify" else "probe"
+                    log("event=locked_pixels map=${target.page.map} black=$state phase=$phase")
                     reported = state
                 }
                 if (check.observe(now, target, black)) return true
             } else clear()
         }
-        val surface = target.encoder.encoderSurface?.takeIf { it.isValid } ?: return false
+        val surface = target.stream.surface
         sampled = target
         val draw = if (target.page.map) MapController.lastFullscreenFrameAtMs else target.home?.lastPulseDrawMs
         if (!check.due(now, target.page.screenCycle, target, target.encoder.encodedFrameCount, draw ?: 0L)) return false

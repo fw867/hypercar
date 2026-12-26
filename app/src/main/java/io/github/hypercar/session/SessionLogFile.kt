@@ -3,9 +3,45 @@ package io.github.hypercar.session
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+
+// A resynchronized fragment can appear under a known, unrelated ID. Never trust
+// the ID of a historical hex dump. A clipped prefix may leave just its last delimiter.
+private const val PRIVATE_DUMP = "已 ACK 未处理（EA/私有通道）="
+// A file can begin inside the last UTF-8 character before "=". For an ambiguous
+// delimiter require a long hex value or a hex letter, not a normal decimal count.
+private val legacyDump = Regex(
+    """原始体(?=\s*[=（])|$PRIVATE_DUMP|[体）\uFFFD]=(?=[0-9a-f]{16}|(?=[0-9a-f]{6})[0-9]*[a-f])""",
+    RegexOption.IGNORE_CASE,
+)
+// A long orphaned dump may have no newline separating it from the next record.
+private val hexTail = Regex(
+    """^((?:\u001eHC:[^\t]*\t)?[ \t]*(?:\d\d:\d\d:\d\d\.\d{3}[ \t]+)?)(=?)([0-9a-fA-F]{16,}|[0-9a-fA-F]{6,}(?=(?:…|\.\.\.)?(?:$|\d\d:\d\d:\d\d\.\d{3}|\u001eHC:|!!! CRASH)))"""
+)
+
+internal fun redactIap2Log(line: String): String {
+    if ('\n' in line || '\r' in line) return line.lineSequence().joinToString("\n", transform = ::redactIap2Log)
+    // The first physical row can start inside a dump after an interrupted rotation.
+    // Preserve the journal tag and timestamp, and leave ordinary decimal counters alone.
+    val tail = hexTail.find(line)
+    if (tail != null) {
+        val hex = tail.groupValues[3]
+        if (tail.groupValues[2].isNotEmpty() || hex.length >= 16 || hex.any { it !in '0'..'9' }) {
+            return tail.groupValues[1] + "[已脱敏]"
+        }
+    }
+    if ("原始体" !in line && "）=" !in line && "体=" !in line && "\uFFFD=" !in line) return line
+    val marker = legacyDump.find(line) ?: return line
+    val label = when {
+        marker.value.equals(PRIVATE_DUMP, ignoreCase = true) -> "已 ACK 未处理（内容已省略）"
+        marker.value == "原始体" -> "原始体=[已脱敏]"
+        else -> "[已脱敏]"
+    }
+    return line.take(marker.range.first) + label
+}
 
 /** Only the log consumer and export use this lock. A fatal exception has an independent file. */
 internal class SessionLogFile(
@@ -111,15 +147,20 @@ internal class SessionLogFile(
                     StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
                 bytes = 0
             }
+            // Only check on reopening. Never glue a new error or crash report
+            // header onto a half-written dump where redaction can hide it.
+            val separate = stream == null && bytes > 0 &&
+                RandomAccessFile(current, "r").use { it.seek(bytes - 1); it.read() != '\n'.code }
             val output = stream ?: openAppend(current).also { stream = it }
             try {
+                if (separate) output.write('\n'.code)
                 output.write(batch)
             } catch (failure: Exception) {
                 // A short write followed by ENOSPC can otherwise leave a partial line or duplicate.
                 runCatching { output.channel.truncate(bytes) }
                 throw failure
             }
-            bytes += batch.size
+            bytes += batch.size + if (separate) 1 else 0
             if (state.errors.isNotEmpty()) state = state.copy(errors = emptyList())
             retryAt = 0L
         } catch (error: Exception) {
@@ -148,7 +189,7 @@ internal class SessionLogFile(
         for (file in listOf(previous, current)) if (file.exists()) file.forEachLine(action = consume)
     }
 
-    private fun visible(row: String) = if (row.startsWith(TAG)) row.substringAfter('\t') else row
+    private fun visible(row: String) = redactIap2Log(if (row.startsWith(TAG)) row.substringAfter('\t') else row)
 
     private fun missing(): List<String> = state.errors.flatMap { row -> row.lines().map(::visible) }
 
@@ -175,13 +216,14 @@ internal class SessionLogFile(
 
     fun fallback(recent: List<String>): List<String> {
         val missing = missing()
-        if (missing.isEmpty()) return recent
-        val published = recent.groupingBy { it }.eachCount().toMutableMap()
+        val safe = recent.map(::redactIap2Log)
+        if (missing.isEmpty()) return safe
+        val published = safe.groupingBy { it }.eachCount().toMutableMap()
         return missing.filter {
             val copies = published[it] ?: 0
             if (copies > 0) published[it] = copies - 1
             copies == 0
-        } + recent
+        } + safe
     }
 
     // Capture the generation and its retry buffer together without waiting on a stalled disk lock.
@@ -204,7 +246,7 @@ internal class SessionLogFile(
             }
         }
         val target = File(dir, "$NAME.crash-$token")
-        atomicWrite(target, backup)
+        atomicWrite(target, redactIap2Log(backup))
         if (state.id > clearId) target.delete()
     }
 
@@ -237,7 +279,8 @@ internal class SessionLogFile(
     }
 
     private fun importCrash(file: File) {
-        val rows = file.readLines().dropWhile { it.startsWith(RESET) }
+        // Preserve journal IDs for deduplication, but never copy legacy secrets into the new journal.
+        val rows = file.readLines().dropWhile { it.startsWith(RESET) }.map(::redactIap2Log)
         if (rows.isNotEmpty()) {
             val stack = rows.takeWhile { it != PENDING }
             val pending = rows.drop(stack.size + 1)
@@ -246,9 +289,10 @@ internal class SessionLogFile(
             fun key(row: String) = if (row.startsWith(TAG)) row.substringBefore('\t') else row
             val missing = pending.mapTo(hashSetOf(), ::key)
             var imported = false
-            readRows {
-                if (it == stack.firstOrNull()) imported = true
-                missing.remove(key(it))
+            readRows { raw ->
+                val row = redactIap2Log(raw)
+                if (row == stack.firstOrNull()) imported = true
+                missing.remove(key(row))
             }
             val entries = (if (imported) emptyList() else stack) + pending.filter { missing.remove(key(it)) }
             if (entries.isNotEmpty()) append(entries)

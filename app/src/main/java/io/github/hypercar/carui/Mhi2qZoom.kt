@@ -9,7 +9,7 @@ internal class WheelZoom(val map: InstrumentMapSource.Binding, val page: CarTouc
                          private val request: Any, val direction: Int, val at: Long,
                          private val attempt: Long, val token: Long) {
     fun matches(activeAttempt: Long, binding: InstrumentMapSource.Binding?, stableRequest: Any?): Boolean =
-        attempt != 0L && attempt == activeAttempt && map.displayId > 0 && map === binding &&
+        attempt != 0L && attempt == activeAttempt && map.displayId > 0 && map.provider.supportsAmapOutputs && map === binding &&
             request === stableRequest && page.map == (map.presentation == MapPresentation.FULLSCREEN)
 }
 

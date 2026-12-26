@@ -396,6 +396,63 @@ class MediaTaskWindowTest {
         assertEquals(2, stackReads)
     }
 
+    @Test fun lostResizeReplyPollsWindowAndInputWithoutResubmittingColdOrWarmWrites() = runTest {
+        val landscape = "[0,0][2691,800]"
+        val portrait = "[344,144][1552,2076]"
+        for (warm in listOf(false, true)) {
+            var resizes = 0
+            var reads = 0
+            var inputs = 0
+            val region = MediaTaskWindow.resizeExpandedApp(8, "player", 2691, 800, { true }) { command ->
+                when (command) {
+                    "am stack list" -> ExecResult(0, stacks(8).replace("[0,0][1,1]", if (warm) landscape else portrait), "")
+                    "am task resize 31 0 0 2691 800" -> {
+                        resizes++
+                        ExecResult(if (warm) 124 else -1, "", "timeout", unconfirmed = true)
+                    }
+                    "dumpsys window 'player'" -> ExecResult(0, appWindow(8, if (++reads <= 5) portrait else landscape), "")
+                    "dumpsys input | grep -F 'name=abcd player/'" -> {
+                        inputs++
+                        ExecResult(0, "name=abcd player/player.UI, id=42, displayId=8, frame=[0,0][1884,560], globalScale=1", "")
+                    }
+                    else -> error(command)
+                }
+            }
+            assertEquals(ProjectionRegion(0, 0, 1884, 560), region)
+            assertEquals(1, resizes)
+            assertEquals(2, inputs)
+        }
+    }
+
+    @Test fun expandedResizeRejectsAReplacementRootEvenIfTheTaskIdIsReused() = runTest {
+        val landscape = "[0,0][2691,800]"
+        var stackReads = 0
+        assertNull(MediaTaskWindow.resizeExpandedApp(8, "player", 2691, 800, { true }) { command ->
+            ExecResult(0, when (command) {
+                "am stack list" -> if (++stackReads == 1) stacks(8).replace("[0,0][1,1]", landscape)
+                    else stacks(8).replace("id=42", "id=53")
+                "dumpsys window 'player'" -> appWindow(8, "[344,144][1552,2076]")
+                else -> error("old resize $command")
+            }, "")
+        })
+        assertEquals(2, stackReads)
+    }
+
+    @Test fun lateModeReplyOrChangedTaskCannotResizeAReplacementPane() = runTest {
+        for (retired in listOf(true, false)) {
+            var active = true
+            var reads = 0
+            assertFalse(MediaTaskWindow.expand(8, "player", 2691, 800, { active }) { command ->
+                ExecResult(0, when (command) {
+                    "am stack list" -> if (++reads == 1) stacks(8) else stacks(8).replace("taskId=31", "taskId=53")
+                    "wm set-display-windowing-mode -d 8 5" -> { active = !retired; "" }
+                    else -> error("late write $command")
+                }, "")
+            })
+            assertEquals(if (retired) 1 else 2, reads)
+        }
+    }
+
     @Test fun aRetiredProjectionNeverIssuesASecondResize() = runTest {
         var current = true
         var stackReads = 0
@@ -629,6 +686,84 @@ class MediaTaskWindowTest {
         }
     }
 
+    @Test fun cleanupVerifiesDelayedWindowAndTaskChangesBeforeRetrying() = runTest {
+        var modeWrites = 0
+        var modeReads = 0
+        var taskWrites = 0
+        var taskReads = 0
+        assertTrue(MediaTaskWindow.restoreBeforeRelease(8, "player", original, true, null, false) { command ->
+            when (command) {
+                "wm set-display-windowing-mode -d 8 1" -> {
+                    modeWrites++
+                    ExecResult(-1, "", "timeout", unconfirmed = true)
+                }
+                "wm get-display-windowing-mode -d 8" -> {
+                    val mode = if (++modeReads == 1) "freeform" else "fullscreen"
+                    ExecResult(0, "display windowing mode=$mode for displayId=8", "")
+                }
+                "am stack list" -> ExecResult(0, stacks(if (++taskReads < 3) 8 else 2), "")
+                "am display move-stack 42 2" -> {
+                    taskWrites++
+                    ExecResult(-1, "", "timeout", unconfirmed = true)
+                }
+                else -> error(command)
+            }
+        })
+        assertEquals(1, modeWrites)
+        assertEquals(2, modeReads)
+        assertEquals(1, taskWrites)
+        assertEquals(3, taskReads)
+    }
+
+    @Test fun cleanupRetriesOnlyReadWhileTheOriginalMoveIsPending() = runTest {
+        var now = 0L
+        var moved = false
+        var writes = 0
+        val guard = MediaTaskWindow.ReleaseGuard { now }
+        val cleanup = MediaCardRelease({ true }, {
+            MediaTaskWindow.restoreBeforeRelease(8, "player", original, false, null, false, guard = guard) { command ->
+                when (command) {
+                    "am stack list" -> ExecResult(0, stacks(if (moved) 2 else 8), "")
+                    "am display move-stack 42 2" -> { writes++; ExecResult(-1, "", "timeout", unconfirmed = true) }
+                    else -> error(command)
+                }
+            }
+        }, { true })
+        assertFalse(cleanup.attempt())
+        now = 2_999L
+        assertFalse(cleanup.attempt())
+        moved = true
+        assertTrue(cleanup.attempt())
+        assertEquals(1, writes)
+    }
+
+    @Test fun unconfirmedRemovalCannotTargetReusedRootsOrBlockAnotherLease() = runTest {
+        var now = 0L
+        var current = stacks(8)
+        var writes = 0
+        val guard = MediaTaskWindow.ReleaseGuard { now }
+        suspend fun attempt() = MediaTaskWindow.restoreBeforeRelease(
+            8, "player", original, false, null, true, guard = guard,
+        ) { command ->
+            when (command) {
+                "am stack list" -> ExecResult(0, current, "")
+                "am stack remove 42" -> { writes++; ExecResult(124, "", "timeout", unconfirmed = true) }
+                else -> error("replacement command $command")
+            }
+        }
+        assertFalse(attempt())
+        now = 3_000L
+        current = stacks(8).replace("taskId=31", "taskId=77")
+        assertFalse(attempt())
+        assertTrue(MediaTaskWindow.ReleaseGuard { now }.mayWrite(MediaTaskWindow.tasks(current), 8))
+        current = stacks(8).replace("id=42", "id=53")
+        assertFalse(attempt())
+        assertEquals(1, writes)
+        current = stacks(8)
+        assertFalse(attempt())
+        assertEquals(2, writes)
+    }
+
     @Test fun disconnectedWindowCleanupWaitsToMoveTheOriginalTaskBeforeReleasingTheDisplay() = runBlocking {
         val previous = listOf(MediaTaskWindow.Task(31, "", "player", 2, 20, true))
         var online = false
@@ -739,6 +874,18 @@ class MediaTaskWindowTest {
             stacks = taskOnPhone
         })
         assertTrue(prepared)
+    }
+
+    @Test fun resizeCanCompleteThePendingLaunchOnlyOnTheOriginalTexture() {
+        val handoff = ProjectionSurfaceHandoff<Any> { error("released") }
+        val texture = Any()
+        assertTrue(handoff.canObserve(texture, texture))
+        assertFalse(handoff.canObserve(texture, Any()))
+        assertFalse(handoff.canObserve(texture, null))
+        handoff.prepare(texture)
+        assertTrue(handoff.canObserve(texture, null))
+        handoff.finish()
+        assertFalse(handoff.canObserve(texture, null))
     }
 
     @Test fun playerPaneHandoffKeepsConfirmationOnTheOriginalDisplay() = runTest {
@@ -940,6 +1087,46 @@ class MediaTaskWindowTest {
         })
         assertEquals(4, commands.size)
         assertFalse(MediaTaskWindow.fullscreen(8) { ExecResult(1, "", "timeout") })
+    }
+
+    @Test fun lostWindowReplyAndTimedOutReadbackDoNotRepeatAnAcceptedWrite() = runTest {
+        for (lostWrite in listOf(true, false)) {
+            var writes = 0
+            var reads = 0
+            assertTrue(MediaTaskWindow.fullscreen(8) { command ->
+                if (command.startsWith("wm set-")) {
+                    writes++
+                    if (lostWrite) throw java.io.IOException("lost reply")
+                    ExecResult(0, "", "")
+                } else if (++reads == 1) ExecResult(-1, "", "timeout")
+                else ExecResult(0, "display windowing mode=fullscreen for displayId=8", "")
+            })
+            assertEquals(1, writes)
+            assertEquals(2, reads)
+        }
+    }
+
+    @Test fun unknownWindowModeWriteOnlyRetriesReadbackInTheCurrentRequest() = runTest {
+        for (applied in listOf(false, true)) {
+            var writes = 0
+            var reads = 0
+            val verified = MediaTaskWindow.freeform(8) { command ->
+                when (command) {
+                    "wm set-display-windowing-mode -d 8 5" -> {
+                        writes++
+                        ExecResult(if (applied) 124 else -1, "", "timeout", unconfirmed = true)
+                    }
+                    "wm get-display-windowing-mode -d 8" -> {
+                        val mode = if (++reads == 2 && applied) "freeform" else "fullscreen"
+                        ExecResult(0, "display windowing mode=$mode for displayId=8", "")
+                    }
+                    else -> error(command)
+                }
+            }
+            assertEquals(applied, verified)
+            assertEquals(1, writes)
+            assertEquals(2, reads)
+        }
     }
 
     @Test fun findsVisibleAppTaskOnlyOnTheRequestedDisplay() {

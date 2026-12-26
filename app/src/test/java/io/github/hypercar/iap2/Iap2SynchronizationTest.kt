@@ -20,6 +20,29 @@ class Iap2SynchronizationTest {
 
     private fun sequence(frame: ByteArray): Int = frame[5].toInt() and 255
 
+    @Test fun rfcommControlRetainsFirstByteOrderAcrossEveryReadSplitAndSequenceGap() {
+        val declaration = Iap2Csm.encode(0x1d01, Iap2Csm.u16(6, 0xb1))
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(1, 0, 2))
+        for (split in 1 until frame(0x40, 42, 0, declaration, 1).size) {
+            val engine = Iap2LinkEngine()
+            val ack = sequence(establishPassiveLink(engine, proposal))
+            val older = frame(0x40, 42, ack, declaration, 1)
+            val newer = frame(0x40, 41, ack, Iap2Csm.encode(0x1d01, Iap2Csm.u16(6, 0x5703)), 1)
+            val start = engine.ingressOrder
+            engine.feed(older.copyOf(split), 5)
+            val boundary = engine.ingressOrder
+            engine.feed(older.copyOfRange(split, older.size), 5)
+            assertNull(engine.pollEvent())
+            engine.feed(newer, 5)
+            val first = engine.pollEvent() as Iap2LinkEngine.Event.Control
+            val second = engine.pollEvent() as Iap2LinkEngine.Event.Control
+            assertEquals(start + older.size + 1, first.ingressOrder)
+            assertEquals(start + 1, second.ingressOrder)
+            assertTrue(first.ingressOrder > boundary && second.ingressOrder <= boundary)
+            assertArrayEquals(declaration, second.bytes)
+        }
+    }
+
     @Test fun aa01PreservesEveryBlockAcrossReadBoundaries() {
         val valid = mfi3SignedDataFixture()
         val repeated = valid.copyOf().apply { copyInto(this, 256, 384, 512) }
@@ -158,6 +181,85 @@ class Iap2SynchronizationTest {
         assertEquals(2, engine.fileTransferSession)
         assertTrue(engine.sendControl(Iap2Csm.encode(0x1d00), 10))
         assertEquals(10, engine.takeOutput()[7].toInt() and 255)
+    }
+
+    @Test fun extendedAndFlaggedSynDiagnosticsDoNotChangeTheEchoOrRestartAnEstablishedLink() {
+        val control = Iap2LinkEngine.SessionDescriptor(10, 0, 2)
+        val proposal = offer(control, Iap2LinkEngine.SessionDescriptor(12, 0x81, 2))
+        val header = proposal.encode().copyOf(10)
+        val extended = header.copyOf().apply { this[0] = 2 } +
+            byteArrayOf(6, 33, 44, 55, 66, 77, 88, 1, 10, 0, 2)
+        for (wifi in listOf(false, true)) {
+            fun run(sink: ((String) -> Unit)?): ByteArray {
+                val engine = Iap2LinkEngine(reliableTransport = wifi, id9Wifi = wifi)
+                engine.onLinkDiagnostic = sink
+                engine.start(0, passive = true)
+                engine.feed(frame(0x80, 39, 0, extended.copyOf(10)), 1)
+                engine.feed(frame(0x80, 39, 0, header + byteArrayOf(10, -128, 2)), 1)
+                assertTrue(engine.takeOutput().isEmpty())
+                assertNull(engine.peerSynchronization)
+                val echo = establishPassiveLink(engine, proposal)
+                val accepted = engine.peerSynchronization
+                assertEquals(if (wifi) listOf(0) else listOf(0, 0x81), accepted!!.sessions.map { it.kind })
+                engine.takeOutput()
+                val candidate = frame(0x80, 41, 0, extended)
+                engine.feed(candidate.copyOf(14), 3)
+                engine.feed(candidate.copyOfRange(14, candidate.size), 4)
+                assertSame(accepted, engine.peerSynchronization)
+                assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+                assertTrue(engine.takeOutput().isEmpty())
+                return echo
+            }
+            val logs = mutableListOf<String>()
+            val baseline = run(null)
+            assertArrayEquals(baseline, run { logs += it })
+            assertArrayEquals(baseline, run { error("diagnostic sink unavailable") })
+            assertTrue(logs.any { "structure=missing_ext_count" in it })
+            assertTrue(logs.any { "reason=no_plain_control" in it && "unrel=1" in it })
+            assertTrue(logs.any { "syn_flags" in it && "rawKind=129" in it && "unrel=1" in it })
+            assertTrue(logs.any { "reason=unsupported_link_version" in it && "extCount=6" in it && "structure=ok" in it })
+        }
+    }
+
+    @Test fun truncatedExtensionsAndMaskedKindsCannotConfirmThePendingWifiEcho() {
+        val proposal = offer(Iap2LinkEngine.SessionDescriptor(175, 0, 2),
+            Iap2LinkEngine.SessionDescriptor(191, 1, 2), Iap2LinkEngine.SessionDescriptor(234, 2, 1))
+        fun handshake(sink: ((String) -> Unit)?): ByteArray {
+            val engine = Iap2LinkEngine(reliableTransport = true, socketWriteFeedback = true,
+                acceptWifiSynAckConfirmation = true, id9Wifi = true)
+            engine.onLinkDiagnostic = sink
+            engine.start(0, passive = true)
+            engine.feed(frame(0x80, 40, 0, proposal.encode()), 1)
+            val echo = engine.takeOutput()
+            val ticket = engine.takeSocketWrites().single().ticket
+            val reply = echo.copyOfRange(9, echo.lastIndex)
+            assertEquals(proposal.sessions, Iap2LinkEngine.SynchronizationPayload.decode(reply)?.sessions)
+            val extended = reply.copyOf(10).apply { this[0] = 2 } +
+                byteArrayOf(6, -1, 0x55, 2, 0, -1, 0x5a, 3) + reply.copyOfRange(10, reply.size)
+            fun reject(candidate: ByteArray) {
+                engine.feed(frame(0xc0, 41, sequence(echo), candidate), 2, ticket)
+                assertEquals(Iap2LinkEngine.State.NEGOTIATING, engine.state)
+                assertTrue(engine.takeOutput().isEmpty())
+                assertTrue(engine.takeSocketWrites().isEmpty())
+            }
+            // Valid outer checksums, correct sequence, ACK and ticket. Only the table differs.
+            reject(extended.copyOf(11))
+            reject(extended.copyOf(extended.lastIndex))
+            for (n in 10..extended.size) reject(extended.copyOf(n))
+            for (kind in 11 until reply.size step 3) {
+                reject(reply.copyOf().apply { this[kind] = (this[kind].toInt() or 0x80).toByte() })
+            }
+            engine.feed(frame(0xc0, 41, sequence(echo), reply), 3, ticket)
+            assertEquals(Iap2LinkEngine.State.NORMAL, engine.state)
+            val ack = engine.takeOutput()
+            assertArrayEquals(frame(0x40, sequence(echo), 41), ack)
+            return echo + ack
+        }
+        val logs = mutableListOf<String>()
+        assertArrayEquals(handshake(null), handshake { logs += it })
+        assertTrue(logs.any { "structure=short_extensions" in it })
+        assertTrue(logs.any { "structure=short_table" in it })
+        assertTrue(logs.any { "syn_flags" in it && "rawKind=129" in it })
     }
 
     @Test fun incompleteAndConflictingSessionTablesAreIgnoredWithoutReplacingValidOffer() {

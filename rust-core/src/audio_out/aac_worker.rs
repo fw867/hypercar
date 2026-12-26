@@ -9,7 +9,7 @@ pub(super) const QUEUED_BLOCKS: usize = 8;
 pub(super) const BUFFERED_QUEUED_BLOCKS: usize = 24;
 const CHANNELS: usize = crate::audio_out::CHANNELS;
 const AU_SAMPLES: usize = crate::aac::FRAMES * CHANNELS;
-const RECOVERY_GOOD_UNITS: u8 = 3;
+const RECOVERY_GOOD_CALLS: u8 = 3;
 const RECOVERY_EXPIRED_UNITS: u8 = 3;
 const RECOVERY_RESTART_INTERVAL: Duration = Duration::from_secs(1);
 const NO_INPUT_DROP: u64 = u64::MAX;
@@ -21,9 +21,25 @@ pub(super) fn recovered_blocks(samples: usize) -> usize {
 }
 
 struct CodecRecovery {
-    timely_units: u8,
+    timely_calls: u8,
     expired_units: u8,
     restart_after: Instant,
+    stalled_after: Instant,
+}
+
+impl CodecRecovery {
+    fn new(now: Instant) -> Self {
+        let retry = now + RECOVERY_RESTART_INTERVAL;
+        Self { timely_calls: 0, expired_units: 0, restart_after: retry, stalled_after: retry }
+    }
+
+    fn can_retry(&self, now: Instant, saturated: bool) -> bool {
+        // A completely silent replacement cannot reach an expired-output threshold.
+        // Only retry a silent codec when it cannot admit the next AU and has made
+        // no progress for a full cooldown. An empty poll is not progress.
+        now >= self.restart_after && (self.expired_units >= RECOVERY_EXPIRED_UNITS ||
+            (saturated && now >= self.stalled_after))
+    }
 }
 
 struct Input {
@@ -172,8 +188,8 @@ impl AacInput {
         self.timing = None;
     }
 
-    fn trim_partial_recovery(&mut self, now: Instant) -> bool {
-        let mut changed = false;
+    fn trim_partial_recovery(&mut self, now: Instant) -> usize {
+        let mut expired = 0;
         let mut begin = 0;
         for piece in &mut self.partial_pieces {
             if !piece.retired && piece.timing.deadline().is_some_and(|at| now >= at) {
@@ -188,15 +204,15 @@ impl AacInput {
                     mix[0].scope = splice;
                 }
                 piece.retired = true;
-                changed = true;
+                expired += (piece.end - begin) / CHANNELS;
             }
             begin = piece.end;
         }
-        if !changed { return false; }
+        if expired == 0 { return 0; }
         let Some(first) = self.partial_pieces.iter().position(|piece| !piece.retired) else {
             self.retire_partial_splice();
             self.clear_partial();
-            return true;
+            return expired;
         };
         let prefix = first.checked_sub(1).map_or(0, |index| self.partial_pieces[index].end);
         if prefix > 0 {
@@ -214,7 +230,7 @@ impl AacInput {
         let mut start = retained.next().unwrap().timing;
         for piece in retained { start.merge(piece.timing); }
         self.timing = Some(start);
-        true
+        expired
     }
 
     #[cfg(test)]
@@ -354,6 +370,11 @@ pub(super) struct Output {
     pub observation: Option<crate::audio_levels::CodecObservation>,
 }
 
+enum CodecRequest<'a> {
+    Drain,
+    Encode { restart: bool, pcm: &'a [i16] },
+}
+
 pub(super) struct AacWorker {
     input: SyncSender<Input>,
     output: Receiver<Output>,
@@ -369,15 +390,16 @@ impl AacWorker {
         let rate = encoder.sample_rate();
         let mut encoder = Some(encoder);
         let mut previous = ownership.borrow().losses;
-        #[cfg(target_os = "android")]
-        let mut prioritize = true;
         let capacity = if realtime { QUEUED_BLOCKS } else { BUFFERED_QUEUED_BLOCKS };
-        Self::spawn_resettable_with_capacity(ownership, rate, capacity, move |generation, restart, pcm| {
-            // This closure runs only on the dedicated AAC thread, never on the shared runtime.
-            #[cfg(target_os = "android")]
-            if std::mem::take(&mut prioritize) {
-                let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -16) };
-            }
+        Self::spawn_resettable_with_capacity(ownership, rate, capacity, move |generation, request| {
+            let CodecRequest::Encode { restart, pcm } = request else {
+                // encode(&[]) can still submit buffered PCM. A pre-reset check must only
+                // dequeue existing outputs, without changing the input timeline.
+                return match encoder.as_mut() {
+                    Some(codec) if generation == previous => codec.drain(),
+                    _ => Ok(Vec::new()),
+                };
+            };
             if generation != previous || restart {
                 encoder.take();
                 previous = generation;
@@ -403,16 +425,31 @@ impl AacWorker {
     fn spawn_resettable(
         ownership: watch::Receiver<Ownership>,
         rate: u32,
-        encode: impl FnMut(u64, bool, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
+        mut encode: impl FnMut(u64, bool, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
     ) -> io::Result<Self> {
-        Self::spawn_resettable_with_capacity(ownership, rate, QUEUED_BLOCKS, encode)
+        Self::spawn_resettable_with_capacity(ownership, rate, QUEUED_BLOCKS, move |generation, request| match request {
+            CodecRequest::Drain => Ok(Vec::new()),
+            CodecRequest::Encode { restart, pcm } => encode(generation, restart, pcm),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn spawn_with_drain(
+        ownership: watch::Receiver<Ownership>,
+        mut encode: impl FnMut(u64, bool, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
+        mut drain: impl FnMut() -> io::Result<Vec<Vec<u8>>> + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn_resettable_with_capacity(ownership, 48_000, QUEUED_BLOCKS, move |generation, request| match request {
+            CodecRequest::Drain => drain(),
+            CodecRequest::Encode { restart, pcm } => encode(generation, restart, pcm),
+        })
     }
 
     fn spawn_resettable_with_capacity(
         ownership: watch::Receiver<Ownership>,
         rate: u32,
         queue_capacity: usize,
-        encode: impl FnMut(u64, bool, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
+        encode: impl FnMut(u64, CodecRequest<'_>) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
     ) -> io::Result<Self> {
         let (input, jobs) = mpsc::sync_channel::<Input>(queue_capacity);
         let (results, output) = mpsc::sync_channel(queue_capacity);
@@ -424,8 +461,9 @@ impl AacWorker {
         let worker_fade_epoch = fade_epoch.clone();
         let block_period = crate::audio_pacing::period(rate);
         let fade_frames = crate::audio_pacing::media_fade_frames(rate) as usize;
-        let retirement = crate::callback_context::current()
-            .and_then(|context| context.audio_shutdown)
+        let context = crate::callback_context::current();
+        let retirement = context.as_ref()
+            .and_then(|context| context.audio_shutdown.as_ref())
             .map(|shutdown| shutdown.track_audio_thread());
         std::thread::Builder::new().name("hypercar-aac".into()).spawn(move || {
             // Local drop order matters, including early return and panic:
@@ -433,12 +471,21 @@ impl AacWorker {
             // engine retirement. Dropping AacWorker itself never joins here.
             let _retirement = retirement;
             let mut encode = encode;
+            if let Some(context) = context {
+                crate::callback_context::sync_scope(context, || crate::audio_thread::prioritize("aac"));
+            } else {
+                crate::audio_thread::prioritize("aac");
+            }
             let mut generation = None;
             let mut pcm = AacInput::default();
             let mut ready = Vec::new();
             let mut recovery: Option<CodecRecovery> = None;
             let mut can_catch_up = false;
-            while let Ok(job) = jobs.recv() {
+            let mut probe_armed = true;
+            let mut reset_required = false;
+            let mut retry_input = None;
+            let mut diagnostics = crate::audio_levels::AacRecovery::default();
+            while let Some(job) = retry_input.take().or_else(|| jobs.recv().ok()) {
                 let state = *worker_owner.borrow();
                 if !state.owned || state.losses != job.generation { continue; }
                 let now = Instant::now();
@@ -447,6 +494,9 @@ impl AacWorker {
                     pcm = AacInput { fade_frames, fade_position: fade_frames, ..AacInput::default() };
                     recovery = None;
                     can_catch_up = false;
+                    probe_armed = true;
+                    reset_required = false;
+                    diagnostics = Default::default();
                 }
                 // Accepted PCM keeps its original splice across a source transition.
                 // A lost splice may only be retried within the same source and grant.
@@ -455,11 +505,14 @@ impl AacWorker {
                 if scope.is_some() && pcm.splice_at_next_input != scope { pcm.splice_at_next_input = None; }
                 let mix = job.mix.as_ref().map_or(&[][..], |mix| &mix.frames);
                 if job.timing.live_expired(now) {
+                    diagnostics.expired_input_frames += (job.pcm.len() / CHANNELS) as u64;
                     if mix.iter().any(|frame| frame.splice) { pcm.splice_at_next_input = scope; }
                     input_drops.store(job.generation, Ordering::Release);
                     continue;
                 }
-                if pcm.trim_partial_recovery(now) {
+                let expired_partial = pcm.trim_partial_recovery(now);
+                if expired_partial != 0 {
+                    diagnostics.trimmed_frames += expired_partial as u64;
                     input_drops.store(job.generation, Ordering::Release);
                 }
                 let submitted = pcm.submitted.len();
@@ -471,22 +524,42 @@ impl AacWorker {
                 // tearing it down. Keep every old deadline and timestamp on the FIFO.
                 let catch_up = stale_codec && recovery.is_none() && can_catch_up && submitted <= 3
                     && pcm.submitted.iter().all(|t| t.playback_generation == job.timing.playback_generation);
-                let can_restart = stale_codec && !catch_up && recovery.as_ref().is_none_or(|state|
-                    state.expired_units >= RECOVERY_EXPIRED_UNITS && now >= state.restart_after);
                 let (samples, timing) = job.timing.trim_expired_recovery(&job.pcm, now, block_period);
                 let trimmed_recovery = samples.len() != job.pcm.len();
                 let trimmed_frames = (job.pcm.len() - samples.len()) / CHANNELS;
-                if trimmed_recovery {
+                let new_units = (pcm.partial_len_for(timing, trimmed_recovery) + samples.len()) / AU_SAMPLES;
+                let saturated = submitted + new_units > rate as usize / AU_SAMPLES;
+                let can_restart = reset_required || stale_codec && !catch_up &&
+                    recovery.as_ref().is_none_or(|state| state.can_retry(now, saturated));
+                // One zero-timeout read at the point where a reset would discard a
+                // complete input. Do not spend another mixer tick or change any TTL.
+                let probe = can_restart && new_units != 0 && probe_armed && !reset_required
+                    && submitted <= QUEUED_BLOCKS && timing.live_until.is_some()
+                    && pcm.submitted.iter().all(|t| t.playback_generation == timing.playback_generation
+                        && t.rtp_generation == timing.rtp_generation);
+                // The zero-timeout probe retries this same job. Commit its prefix
+                // discard and splice only when consuming the input for real.
+                if trimmed_recovery && !probe {
+                    diagnostics.trimmed_frames += trimmed_frames as u64;
                     if mix.get(..trimmed_frames).is_some_and(|retired| retired.iter().any(|frame| frame.splice)) {
                         pcm.splice_at_next_input = scope;
                     }
                     input_drops.store(job.generation, Ordering::Release);
                 }
                 let mix = mix.get(trimmed_frames..).unwrap_or_default();
-                let new_units = (pcm.partial_len_for(timing, trimmed_recovery) + samples.len()) / AU_SAMPLES;
+                if stale_codec {
+                    diagnostics.max_depth = diagnostics.max_depth.max(submitted as u32);
+                    if let Some(deadline) = pcm.submitted[0].live_until {
+                        diagnostics.max_overdue_us = diagnostics.max_overdue_us.max(now.duration_since(deadline).as_micros() as u64);
+                    }
+                }
                 // Every submitted AU may still be in the encoder's 500 ms PCM input buffer.
                 // Leave overflow protection in AacEncoder for genuine codec failures.
-                if recovery.is_some() && !can_restart && submitted + new_units > rate as usize / AU_SAMPLES {
+                if probe {
+                    probe_armed = false;
+                    ready.clear();
+                } else if recovery.is_some() && !can_restart && saturated {
+                    diagnostics.saturated_frames += (samples.len() / CHANNELS) as u64;
                     input_drops.store(job.generation, Ordering::Release);
                     if mix.iter().any(|frame| frame.splice) { pcm.splice_at_next_input = scope; }
                     ready.clear();
@@ -500,35 +573,65 @@ impl AacWorker {
                     pcm.prepare_after_trim(samples, mix, scope, timing, &mut ready, block_period, trimmed_recovery);
                 }
                 let restart = can_restart && !ready.is_empty();
+                // drain() may encounter an error after consuming one or more outputs.
+                // The old FIFO is then untrustworthy, even for encode(&[]) while a
+                // fresh partial AU is assembling. Wait for a complete replacement.
+                if reset_required && !restart { continue; }
                 if (catch_up || restart) && !ready.is_empty() { can_catch_up = false; }
                 if restart {
+                    reset_required = false;
+                    probe_armed = true;
                     // Keep the new complete unit and any remaining fresh partial PCM.
+                    diagnostics.reset_frames += (submitted * crate::aac::FRAMES) as u64;
                     pcm.submitted.drain(..submitted);
                     input_drops.store(job.generation, Ordering::Release);
-                    recovery = Some(CodecRecovery { timely_units: 0, expired_units: 0, restart_after: now + RECOVERY_RESTART_INTERVAL });
+                    recovery = Some(CodecRecovery::new(now));
                 }
+                let generation = job.generation;
                 let started = crate::timing::monotonic_nanos();
-                let frames = encode(job.generation, restart, &ready);
+                let frames = if probe {
+                    // Re-admit exactly this input before fetching the next. A vendor
+                    // dequeue may still block, so recheck ownership, deadlines and the
+                    // oldest outstanding AU after publishing any already encoded output.
+                    retry_input = Some(job);
+                    diagnostics.probes += 1;
+                    let drained = encode(generation, CodecRequest::Drain);
+                    // Even a zero-timeout dequeue may stall in a vendor codec. Carry
+                    // its span on the next result without occupying another queue slot.
+                    diagnostics.probe_span = Some(StageSpan::since(started));
+                    match drained {
+                        Ok(units) if units.is_empty() => continue,
+                        Ok(units) if units.len() <= submitted => {
+                            diagnostics.drained += units.len() as u32;
+                            Ok(units)
+                        }
+                        _ => {
+                            // Never assign an unexpected output to an unsubmitted input.
+                            diagnostics.drain_errors += 1;
+                            reset_required = true;
+                            continue;
+                        }
+                    }
+                } else { encode(generation, CodecRequest::Encode { restart, pcm: &ready }) };
                 if frames.is_err() {
                     can_catch_up = false;
                     pcm.retire_partial_splice();
                     let splice_at_next_input = pcm.splice_at_next_input.or_else(||
                         pcm.submitted.iter().rev().find_map(|timing| timing.media_fade));
                     pcm = AacInput { fade_frames, fade_position: fade_frames, splice_at_next_input, ..AacInput::default() };
-                    if let Some(state) = &mut recovery {
-                        state.timely_units = 0;
-                        state.expired_units = 0;
-                    }
+                    if recovery.is_some() { recovery = Some(CodecRecovery::new(Instant::now())); }
                 }
                 let encode_span = StageSpan::since(started);
                 let state = *worker_owner.borrow();
-                if !state.owned || state.losses != job.generation { continue; }
-                let generation = job.generation;
+                if !state.owned || state.losses != generation { continue; }
                 // Carry one observation per completed codec call on the existing bounded queue.
                 // No logging or cross-thread diagnostic lock enters the encoder path.
-                let mut observation = Some(crate::audio_levels::CodecObservation::new(&ready, restart, &frames));
+                let mut observation = crate::audio_levels::CodecObservation::new(&ready, restart, &frames);
+                observation.recovery = std::mem::take(&mut diagnostics);
+                let mut observation = Some(observation);
                 match frames {
                     Ok(frames) if !frames.is_empty() => {
+                        let mut counted_timely = false;
                         for payload in frames {
                             let (payload, timing) = match pcm.submitted.pop_front() {
                                 None => (Err(io::Error::other("AAC output has no input timestamp")), None),
@@ -538,13 +641,27 @@ impl AacWorker {
                                 observation: observation.take() }).is_err() { return; }
                             let now = Instant::now();
                             let timely = timing.is_some_and(|timing| timing.deadline().is_none_or(|deadline| now < deadline));
-                            if timely { can_catch_up = true; }
+                            if timely {
+                                can_catch_up = true;
+                                if !probe { probe_armed = true; }
+                            }
                             if let Some(state) = &mut recovery {
                                 let expired = timing.is_some_and(|timing| timing.live_expired(now));
                                 state.expired_units = if expired { state.expired_units.saturating_add(1) } else { 0 };
-                                state.timely_units = if timely { state.timely_units + 1 } else { 0 };
-                                if state.timely_units >= RECOVERY_GOOD_UNITS { recovery = None; }
+                                state.stalled_after = now + RECOVERY_RESTART_INTERVAL;
+                                if !timely {
+                                    state.timely_calls = 0;
+                                    counted_timely = false;
+                                } else if !counted_timely {
+                                    state.timely_calls += 1;
+                                    counted_timely = true;
+                                }
                             }
+                        }
+                        // A single dequeue can return several timely AUs at once.
+                        // Require sustained progress across separate output calls.
+                        if recovery.as_ref().is_some_and(|state| state.timely_calls >= RECOVERY_GOOD_CALLS) {
+                            recovery = None;
                         }
                     }
                     other => if results.send(Output { generation, payload: other.map(|_| None), encode_span,
@@ -725,6 +842,147 @@ mod tests {
     }
 
     #[test]
+    fn silent_replacement_gets_one_retry_after_saturation_and_no_progress() {
+        for rate in [44_100, 48_000] {
+            let owner = BufferedOwnership::default();
+            owner.publish(true);
+            let mut resets = 0;
+            let worker = AacWorker::spawn_resettable(owner.subscribe(), rate, move |_, restart, pcm| {
+                resets += usize::from(restart);
+                Ok(if resets == 2 { vec![vec![pcm[0] as u8]] } else { vec![] })
+            }).unwrap();
+            let timeout = Duration::from_secs(2);
+            let submit = |n: u32, deadline| {
+                let timing = AacTiming { ts: n * 1024, recover_until: None, live_until: Some(deadline),
+                    schedule: None, rtp_generation: Some(0), playback_generation: Some(9),
+                    auxiliary: AuxiliaryPcm::None, media_fade: None };
+                assert!(worker.submit(0, &[n as i16; AU_SAMPLES], timing).unwrap());
+                worker.output.recv_timeout(timeout).unwrap()
+            };
+            let deadline = Instant::now() + Duration::from_millis(100);
+            assert!(submit(0, deadline).payload.unwrap().is_none());
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let until = Instant::now() + Duration::from_millis(200);
+            let limit = rate as usize / AU_SAMPLES;
+            for n in 1..=limit as u32 + 1 {
+                let output = submit(n, until);
+                assert!(output.payload.unwrap().is_none(), "repeated reset during cooldown");
+                let full = output.observation.unwrap().recovery.saturated_frames;
+                assert_eq!(full, if n as usize > limit { 1024 } else { 0 });
+            }
+            std::thread::sleep(RECOVERY_RESTART_INTERVAL);
+            let retry = submit(50, Instant::now() + timeout);
+            assert_eq!(retry.payload.unwrap(), Some(vec![50]), "stalled replacement at {rate} Hz");
+            assert_eq!(retry.timing.unwrap().ts, 50 * 1024);
+            assert_eq!(retry.observation.unwrap().recovery.reset_frames, limit as u64 * 1024);
+        }
+    }
+
+    #[test]
+    fn a_probed_input_retires_its_expired_prefix_only_once() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let worker = AacWorker::spawn_with_drain(owner.subscribe(), |_, restart, pcm| {
+            if restart { assert_eq!(pcm.len(), AU_SAMPLES); }
+            Ok(vec![])
+        }, || Ok(vec![])).unwrap();
+        let timeout = Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let first = AacTiming { ts: 0, recover_until: None, live_until: Some(deadline),
+            schedule: None, rtp_generation: Some(0), playback_generation: Some(7),
+            auxiliary: AuxiliaryPcm::None, media_fade: None };
+        let send = |samples: &[i16], timing| {
+            assert!(worker.submit(0, samples, timing).unwrap());
+            worker.output.recv_timeout(timeout).unwrap().observation.unwrap().recovery
+        };
+        send(&[1; AU_SAMPLES], first);
+        let pending = AacTiming { ts: 1024, live_until: Some(Instant::now() + timeout), ..first };
+        send(&[2; 2 * BLOCK_SAMPLES], pending);
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        let input = AacTiming { ts: 1024 + 2 * crate::audio_out::SAMPLES_PER_PACKET as u32,
+            recover_until: Some(deadline), ..pending };
+        let recovery = send(&[3; 2 * BLOCK_SAMPLES], input);
+        assert_eq!((recovery.probes, recovery.reset_frames), (1, 1024));
+        assert_eq!(recovery.trimmed_frames, (BLOCK_SAMPLES / CHANNELS) as u64);
+    }
+
+    #[test]
+    fn a_single_timely_batch_does_not_end_the_restart_cooldown() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let (calls, observed) = mpsc::channel();
+        let worker = AacWorker::spawn_resettable(owner.subscribe(), 48_000, move |_, restart, pcm| {
+            calls.send(restart).unwrap();
+            Ok(if pcm.len() == 3 * AU_SAMPLES { vec![vec![1], vec![2], vec![3]] } else { vec![] })
+        }).unwrap();
+        let timeout = Duration::from_secs(2);
+        let submit = |n, len, deadline| {
+            let timing = AacTiming { ts: n * 1024, recover_until: None, live_until: Some(deadline),
+                schedule: None, rtp_generation: Some(0), playback_generation: Some(9),
+                auxiliary: AuxiliaryPcm::None, media_fade: None };
+            assert!(worker.submit(0, &vec![1; AU_SAMPLES * len], timing).unwrap());
+            let restarted = observed.recv_timeout(timeout).unwrap();
+            for _ in 0..len { worker.output.recv_timeout(timeout).unwrap(); }
+            restarted
+        };
+        let deadline = Instant::now() + Duration::from_millis(100);
+        assert!(!submit(0u32, 1, deadline));
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        assert!(submit(1, 3, Instant::now() + timeout));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        assert!(!submit(4, 1, deadline));
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        for n in 5..=9 {
+            assert!(!submit(n, 1, Instant::now() + timeout), "one callback rearmed recovery at input {n}");
+        }
+    }
+
+    #[test]
+    fn a_second_eligible_reset_also_checks_for_output_before_discarding_the_fifo() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let mut probes = 0;
+        let worker = AacWorker::spawn_with_drain(owner.subscribe(), |_, restart, pcm| {
+            assert_eq!(restart, pcm[0] == 1);
+            Ok(match pcm[0] {
+                5 => vec![vec![1], vec![2], vec![3]],
+                6 => vec![vec![6]],
+                _ => vec![],
+            })
+        }, move || {
+            probes += 1;
+            Ok(if probes == 1 { vec![] } else { vec![vec![4], vec![5]] })
+        }).unwrap();
+        let timeout = Duration::from_secs(3);
+        let send = |n: u32, deadline| {
+            let timing = AacTiming { ts: n * 1024, recover_until: None, live_until: Some(deadline),
+                schedule: None, rtp_generation: Some(0), playback_generation: Some(7),
+                auxiliary: AuxiliaryPcm::None, media_fade: None };
+            assert!(worker.submit(0, &[n as i16; AU_SAMPLES], timing).unwrap());
+        };
+        let receive = || worker.output.recv_timeout(timeout).unwrap();
+        for batch in [0..=0, 1..=4] {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            for n in batch {
+                send(n, deadline);
+                assert!(receive().payload.unwrap().is_none());
+            }
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+        send(5, Instant::now() + timeout);
+        for n in 1..=3 { assert_eq!(receive().payload.unwrap(), Some(vec![n])); }
+        std::thread::sleep(RECOVERY_RESTART_INTERVAL);
+        send(6, Instant::now() + timeout);
+        for n in 4..=6 {
+            let out = receive();
+            let timing = out.timing.unwrap();
+            assert_eq!(timing.ts, n * 1024);
+            assert_eq!(timing.live_expired(Instant::now()), n == 4);
+            assert_eq!(out.payload.unwrap(), Some(vec![n as u8]));
+        }
+    }
+
+    #[test]
     fn stale_unencoded_pcm_notifies_its_owning_generation() {
         let owner = BufferedOwnership::default();
         owner.publish(true);
@@ -824,6 +1082,135 @@ mod tests {
         let fresh = input.submitted.pop_front().unwrap();
         assert_eq!(fresh.ts, 1024);
         assert_eq!(fresh.schedule.unwrap().navigation_probe, Some(20));
+    }
+
+    #[test]
+    fn pre_reset_drain_preserves_deadlines_and_pairs_each_output_with_its_original_input() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let (calls, observed) = mpsc::channel();
+        let worker = AacWorker::spawn_resettable_with_capacity(owner.subscribe(), 48_000, QUEUED_BLOCKS,
+            move |_, request| match request {
+                CodecRequest::Drain => {
+                    calls.send((0, false)).unwrap();
+                    Ok(vec![vec![2], vec![3]])
+                }
+                CodecRequest::Encode { restart, pcm } => {
+                    let n = pcm[0] as u8;
+                    calls.send((n, restart)).unwrap();
+                    Ok(if n == 1 || n == 4 { vec![vec![n]] } else { vec![] })
+                }
+            }).unwrap();
+        let timeout = Duration::from_secs(2);
+        let timing = |n: u32, deadline| AacTiming {
+            ts: n * 1024, recover_until: None, live_until: Some(deadline), schedule: None,
+            rtp_generation: Some(0), playback_generation: Some(7), auxiliary: AuxiliaryPcm::None, media_fade: None,
+        };
+        let receive = || worker.output.recv_timeout(timeout).unwrap();
+        let fresh = Instant::now() + timeout;
+        assert!(worker.submit(0, &[1; AU_SAMPLES], timing(1, fresh)).unwrap());
+        assert_eq!(receive().payload.unwrap(), Some(vec![1]));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        assert!(worker.submit(0, &[2; AU_SAMPLES], timing(2, deadline)).unwrap());
+        assert!(receive().payload.unwrap().is_none());
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        // Existing one-AU catch-up did not retrieve anything. The output becomes
+        // available exactly before the next complete input would force a reset.
+        assert!(worker.submit(0, &[3; AU_SAMPLES], timing(3, fresh)).unwrap());
+        assert!(receive().payload.unwrap().is_none());
+        assert!(worker.submit(0, &[4; AU_SAMPLES], timing(4, fresh)).unwrap());
+        for n in 2..=4 {
+            let out = receive();
+            let stamp = out.timing.unwrap();
+            assert_eq!(out.payload.unwrap(), Some(vec![n]));
+            assert_eq!(stamp.ts, u32::from(n) * 1024);
+            assert_eq!(stamp.live_expired(Instant::now()), n == 2);
+        }
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(),
+            [(1, false), (2, false), (3, false), (0, false), (4, false)]);
+    }
+
+    #[test]
+    fn failed_or_unmatched_drain_cannot_shift_the_next_timestamp_or_feed_a_partial_to_the_old_codec() {
+        for overrun in [false, true] {
+            let owner = BufferedOwnership::default();
+            owner.publish(true);
+            let timeout = Duration::from_secs(2);
+            let (entered, waiting) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            let worker = AacWorker::spawn_resettable_with_capacity(owner.subscribe(), 48_000, QUEUED_BLOCKS,
+                move |_, request| match request {
+                    CodecRequest::Drain => {
+                        entered.send(()).unwrap();
+                        blocked.recv_timeout(timeout).unwrap();
+                        if overrun { Ok(vec![vec![1], vec![2]]) } else { Err(io::Error::other("read failed")) }
+                    }
+                    CodecRequest::Encode { restart, pcm } => match pcm.first() {
+                        Some(1) if !restart => Ok(vec![]),
+                        Some(3) if restart && pcm.last() == Some(&4) => Ok(vec![vec![3]]),
+                        _ => panic!("unexpected submission to a stale FIFO"),
+                    }
+                }).unwrap();
+            let timing = |ts, deadline| AacTiming { ts, recover_until: None, live_until: Some(deadline),
+                schedule: None, rtp_generation: Some(0), playback_generation: Some(7),
+                auxiliary: AuxiliaryPcm::None, media_fade: None };
+            let first = Instant::now() + Duration::from_millis(100);
+            assert!(worker.submit(0, &[1; AU_SAMPLES], timing(0, first)).unwrap());
+            worker.output.recv_timeout(timeout).unwrap();
+            std::thread::sleep(first.saturating_duration_since(Instant::now()));
+            let second = Instant::now() + Duration::from_millis(100);
+            assert!(worker.submit(0, &[2; AU_SAMPLES], timing(1024, second)).unwrap());
+            waiting.recv_timeout(timeout).unwrap();
+            std::thread::sleep(second.saturating_duration_since(Instant::now()));
+            let fresh = Instant::now() + timeout;
+            assert!(worker.submit(0, &[3; AU_SAMPLES / 2], timing(2048, fresh)).unwrap());
+            assert!(worker.submit(0, &[4; AU_SAMPLES / 2], timing(2560, fresh)).unwrap());
+            release.send(()).unwrap();
+            let new = worker.output.recv_timeout(timeout).unwrap();
+            assert_eq!(new.payload.unwrap(), Some(vec![3]));
+            assert_eq!(new.timing.unwrap().ts, 2048);
+            let stats = new.observation.unwrap().recovery;
+            assert!(stats.probe_span.is_some(), "failed dequeue still contributes to scheduling diagnostics");
+            assert_eq!((stats.probes, stats.drain_errors, stats.reset_frames, stats.expired_input_frames),
+                (1, 1, 1024, 1024));
+        }
+    }
+
+    #[test]
+    fn grant_change_during_drain_retires_both_output_and_retry_input() {
+        let owner = BufferedOwnership::default();
+        owner.publish(true);
+        let transition = owner.clone();
+        let (signal, changed) = mpsc::channel();
+        let worker = AacWorker::spawn_resettable_with_capacity(owner.subscribe(), 48_000, QUEUED_BLOCKS,
+            move |generation, request| match request {
+                CodecRequest::Drain => {
+                    transition.publish(false);
+                    transition.publish(true);
+                    signal.send(()).unwrap();
+                    Ok(vec![vec![1]])
+                }
+                CodecRequest::Encode { pcm, .. } => match (generation, pcm[0]) {
+                    (0, 1) => Ok(vec![]),
+                    (1, 9) => Ok(vec![vec![9]]),
+                    _ => panic!("old input crossed an ownership change"),
+                }
+            }).unwrap();
+        let timeout = Duration::from_secs(2);
+        let first = Instant::now() + Duration::from_millis(100);
+        let timing = AacTiming { ts: 0, recover_until: None, live_until: Some(first), schedule: None,
+            rtp_generation: Some(0), playback_generation: Some(7), auxiliary: AuxiliaryPcm::None, media_fade: None };
+        assert!(worker.submit(0, &[1; AU_SAMPLES], timing).unwrap());
+        worker.output.recv_timeout(timeout).unwrap();
+        std::thread::sleep(first.saturating_duration_since(Instant::now()));
+        let fresh = AacTiming { ts: 1024, live_until: Some(Instant::now() + timeout), ..timing };
+        assert!(worker.submit(0, &[2; AU_SAMPLES], fresh).unwrap());
+        changed.recv_timeout(timeout).unwrap();
+        let next = AacTiming { ts: 2048, rtp_generation: Some(1), ..fresh };
+        assert!(worker.submit(1, &[9; AU_SAMPLES], next).unwrap());
+        let out = worker.output.recv_timeout(timeout).unwrap();
+        assert_eq!((out.generation, out.payload.unwrap(), out.timing), (1, Some(vec![9]), Some(next)));
+        assert_eq!(out.observation.unwrap().recovery.probes, 0);
     }
 
     #[test]
@@ -1192,7 +1579,8 @@ mod tests {
         let mut ready = Vec::new();
         input.prepare(&samples, timing, &mut ready);
         assert!(ready.is_empty());
-        assert!(input.trim_partial_recovery(now));
+        assert_eq!(input.trim_partial_recovery(now), spf as usize);
+        assert_eq!(input.trim_partial_recovery(now), 0);
         input.prepare(&[3; 2 * BLOCK_SAMPLES], AacTiming {
             ts: 2 * spf, recover_until: None, ..timing
         }, &mut ready);
@@ -1214,7 +1602,8 @@ mod tests {
         input.prepare(&[9; BLOCK_SAMPLES], AacTiming {
             ts: timing.ts.wrapping_add(spf), recover_until: Some(now), ..timing
         }, &mut ready);
-        assert!(input.trim_partial_recovery(now));
+        assert_eq!(input.trim_partial_recovery(now), spf as usize);
+        assert_eq!(input.trim_partial_recovery(now), 0);
         input.prepare(&[5; BLOCK_SAMPLES], AacTiming {
             ts: timing.ts.wrapping_add(2 * spf), ..timing
         }, &mut ready);

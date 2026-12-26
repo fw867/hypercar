@@ -1,4 +1,4 @@
-//! Opt-in PSTN fallback for receivers which omit the telephony control port.
+//! PSTN fallback for receivers which omit the telephony control port or send no reports.
 //! Evidence is scoped to one offer. It cannot prove acoustic playback.
 use std::time::Duration;
 use std::sync::{Arc, Weak};
@@ -30,8 +30,13 @@ impl FeedbackTarget {
     }
 }
 
-pub(crate) fn eligible(enabled: bool, echoed_id: bool, port: Option<u16>, declared: bool) -> bool {
-    enabled && echoed_id && port.is_none() && !declared
+pub(crate) fn eligible(echoed_id: bool, port: Option<u16>, declared: bool, listening_on_offer: bool) -> bool {
+    // A replacement socket can still support strict reports, but silence on a different
+    // local port proves nothing about the port advertised in this SETUP.
+    echoed_id && match port {
+        None => !declared,
+        Some(port) => declared && port != 0 && listening_on_offer,
+    }
 }
 
 #[derive(Default)]
@@ -61,22 +66,28 @@ pub(crate) struct CallMute {
     advances: u8,
     issued_until: Option<Duration>,
     stopped: bool,
-    rtcp_observed: bool,
 }
 
 impl CallMute {
     pub(crate) fn new(id: i64, rate: u32, format: i64) -> Self {
         Self { id, rate, format, tx: Flow::default(), rx: Flow::default(), clock: None,
-            advances: 0, issued_until: None, stopped: false, rtcp_observed: false }
+            advances: 0, issued_until: None, stopped: false }
     }
 
-    pub(crate) fn disable_for_rtcp(&mut self) {
-        if !self.rtcp_observed {
-            self.rtcp_observed = true;
-            self.stopped = true;
-            self.clock = None;
-            self.advances = 0;
+    // Called only when the connected socket has completed a read. Even a loss report,
+    // a truncated datagram or a failed read rules out a confirmed silent control port.
+    // Strict receipt validation is independent and remains active on readable sockets.
+    pub(crate) fn control_payload<'a>(
+        state: Option<&Mutex<Self>>, packet: std::io::Result<usize>, buffer: &'a [u8],
+    ) -> std::io::Result<Option<&'a [u8]>> {
+        if let Some(state) = state {
+            let mut state = state.lock();
+            state.stopped = true;
+            state.clock = None;
+            state.advances = 0;
         }
+        let size = packet?;
+        Ok((size < buffer.len()).then(|| &buffer[..size]))
     }
 
     fn reset(&mut self) {
@@ -103,7 +114,7 @@ impl CallMute {
     pub(crate) fn microphone(&mut self, now: Duration) -> Option<Duration> {
         self.check(now);
         self.rx.push(now);
-        if self.stopped || self.rtcp_observed || self.advances < 2 { return None; }
+        if self.stopped || self.advances < 2 { return None; }
         // No callback can revoke an in-flight receipt when both RTP directions
         // stop. Bound it by the older packet, including time spent in the IPC queue.
         let until = (self.clock?.0 + FEEDBACK_GAP)
@@ -176,26 +187,40 @@ mod tests {
     }
 
     #[test]
-    fn only_explicit_opt_in_with_missing_port_and_echoed_id() {
-        assert!(eligible(true, true, None, false));
-        assert!(!eligible(false, true, None, false));
-        assert!(!eligible(true, false, None, false));
-        assert!(!eligible(true, true, Some(6001), true));
-        assert!(!eligible(true, true, None, true)); // malformed/zero is not an omission
+    fn only_missing_or_monitored_silent_port_with_echoed_id_is_eligible() {
+        assert!(eligible(true, None, false, false));
+        assert!(!eligible(false, None, false, false));
+        assert!(!eligible(true, None, true, false)); // malformed/zero is not an omission
+        assert!(!eligible(true, Some(0), true, true));
+        assert!(eligible(true, Some(6001), true, true));
+        assert!(!eligible(false, Some(6001), true, true));
+        assert!(!eligible(true, Some(6001), true, false)); // failed or replaced local socket
     }
 
     #[test]
-    fn rtcp_reception_permanently_disables_compat_fallback() {
-        let mut state = ready();
-        state.disable_for_rtcp();
-        assert!(tick(&mut state, 3020).is_none());
-        for t in (3040..=6000).step_by(20) {
-            assert!(tick(&mut state, t).is_none());
-            if t % 1000 == 0 {
-                state.feedback(ms(t), ms(t), &[row(7, (t as i64 - 1000) * 24)]);
+    fn report_or_read_error_permanently_disables_compat_even_if_feedback_advances() {
+        for (loss, lsr, size) in [(0, 128, 32), (255, 128, 32), (0, 0, 32), (0, 128, 64), (0, 0, 0)] {
+            let mut bytes = [0; 64];
+            bytes[..4].copy_from_slice(&[0x81, 201, 0, 7]);
+            bytes[12] = loss;
+            bytes[27] = lsr;
+            let state = Mutex::new(ready());
+            let result = CallMute::control_payload(Some(&state), Ok(size), &bytes);
+            assert_eq!(result.unwrap(), (size < bytes.len()).then_some(&bytes[..size]));
+            let mut state = state.lock();
+            for t in (3020..=6000).step_by(20) {
+                assert!(tick(&mut state, t).is_none());
+                if t % 1000 == 0 {
+                    state.feedback(ms(t), ms(t), &[row(7, (t as i64 - 1000) * 24)]);
+                }
             }
         }
-        assert!(tick(&mut state, 6020).is_none());
+        let state = Mutex::new(ready());
+        assert!(tick(&mut state.lock(), 3020).is_some());
+        let failed = Err(std::io::ErrorKind::ConnectionRefused.into());
+        assert!(CallMute::control_payload(Some(&state), failed, &[]).is_err());
+        assert!(tick(&mut state.lock(), 3240).is_none());
+        assert!(tick(&mut ready(), 3020).is_some()); // another offer is independent
     }
 
     #[test]

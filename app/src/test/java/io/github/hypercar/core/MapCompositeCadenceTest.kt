@@ -6,6 +6,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MapCompositeCadenceTest {
+    @Test fun baiduReplanHidesPreviousTextureWithoutStoppingTheMainProjection() {
+        val source = ClusterSourceFrame()
+        val start = 1_000_000_000L
+        val replan = start + 500_000_000L
+        source.retire(start, requireTimestamp = true)
+        source.latched(replan - 10, replan + 10)
+        assertTrue(source.ready)
+        assertFalse(source.readySince(replan))
+        source.latched(replan + 50_000_000L, replan + 70_000_000L)
+        assertFalse(source.readySince(replan))
+        source.latched(replan + 60_000_000L, replan + 90_000_000L)
+        assertTrue(source.readySince(replan))
+        source.latched(replan - 20, replan + 120_000_000L)
+        assertFalse(source.readySince(replan))
+        assertTrue(source.readySince(Long.MIN_VALUE))
+    }
+
+    @Test fun baiduAttachmentRequiresFreshMonotonicPixelsEvenIfOldCallbacksArriveLate() {
+        val source = ClusterSourceFrame()
+        repeat(8) { cycle ->
+            val before = 1_000_000_000L * (cycle + 1)
+            source.retire(before)
+            source.latched(before + 10, before + 20) // old frame during the attachment RPC
+            assertTrue(source.ready)
+            val attached = before + 100
+            source.retire(attached, requireTimestamp = true)
+            assertFalse(source.ready)
+            source.latched(0, attached + 1)
+            assertFalse(source.ready)
+            source.latched(attached + 50_000_000L, attached + 100_000_000L)
+            assertFalse(source.ready)
+            source.latched(attached + 100_000_000L, attached + 1)
+            assertFalse(source.ready)
+            source.latched(attached + 100_000_000L, attached + 90_000_000L)
+            assertTrue(source.ready)
+            source.latched(attached + 100_000_000L, attached + 500_000_000L)
+            assertTrue(source.ready)
+            source.latched(attached - 1, attached + 600_000_000L)
+            assertFalse(source.ready)
+        }
+        source.retire(9_000_000_000L)
+        source.latched(0, 9_000_000_001L)
+        assertTrue(source.ready)
+    }
+
     @Test fun unseenDelayedBufferCannotBecomeFreshByAgingPastTheClockTolerance() {
         val source = ClusterSourceFrame()
         source.latched(1_990_000_000L, 1_995_000_000L)

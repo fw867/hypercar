@@ -13,8 +13,10 @@ import android.view.MotionEvent
 import io.github.hypercar.BuildConfig
 import io.github.hypercar.carui.AmapEntry
 import io.github.hypercar.carui.MapPresentation
+import io.github.hypercar.carui.WechatCalls
 import io.github.hypercar.core.CarWithMapIdentity
 import io.github.hypercar.core.RustCoreBridge
+import io.github.hypercar.shizuku.ShizukuTools
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -119,6 +121,19 @@ object SpikeShell {
 
     internal fun clickWechatVoiceButton(caller: String, answer: Boolean, guard: IWechatClickGuard) =
         currentBinding()?.service?.clickWechatVoiceButton(caller, answer, guard) == true
+
+    /** Synchronous and optional. Never bind or request permission for a guidance read. */
+    internal fun readBaiduGuidance(displayId: Int, current: () -> Boolean = { true }): String? {
+        if (displayId <= 0 || android.os.Looper.myLooper() == android.os.Looper.getMainLooper() ||
+            WechatCalls.notice.value != null || !current()) return null
+        val bound = currentBinding() ?: return null
+        val grant = ShizukuTools.currentGrant?.takeIf { it.binder === bound.broker } ?: return null
+        fun valid() = WechatCalls.notice.value == null && currentBinding() == bound &&
+            ShizukuTools.currentGrant === grant && current()
+        if (ShizukuTools.verifyGrant() !== grant || !valid()) return null
+        return runCatching { bound.service.readBaiduGuidance(displayOwner, displayId) }.getOrNull()
+            ?.takeIf { valid() && ShizukuTools.verifyGrant() === grant && valid() }
+    }
 
     internal fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
         service?.setWechatIncoming(owner, incoming)
@@ -256,6 +271,12 @@ object SpikeShell {
                 else -> bound.observeSystemCarLifeMap(owner)
             }
         }.getOrNull().takeIf { mapServiceBinder === expected }
+    }
+
+    internal fun matchesCarWithBaiduMap(expected: IBinder, source: CarWithMapIdentity): Boolean {
+        val bound = mapService()?.takeIf { it.asBinder() === expected } ?: return false
+        return source.xiaomiBaidu && runCatching { bound.matchesCarWithBaiduMap(processHost, source.wire()) }
+            .getOrDefault(false) && mapServiceBinder === expected
     }
 
     internal fun captureCarWithMap(expected: IBinder, source: CarWithMapIdentity, plan: InstrumentMapCapture,
@@ -430,7 +451,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 43)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 46)
         }
         SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
         // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the
@@ -544,11 +565,22 @@ object SpikeShell {
             .getOrElse { "ERR ${it.javaClass.simpleName}" }
     }
 
-    internal fun refreshProjectionSurface(expected: IBinder, id: Int, surface: Surface, current: () -> Boolean): Boolean {
+    internal fun refreshProjectionSurface(expected: IBinder, id: Int, surface: Surface, map: Boolean,
+                                          current: () -> Boolean): Boolean {
         val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected && surface.isValid }
             ?: return false
-        // Re-submit the existing output in one transaction. Never leave a live display detached.
-        return runCatching { current() && shell.updateDisplaySurface(id, surface, 0, 0, 0).startsWith("OK") }.getOrDefault(false)
+        return runCatching {
+            current() && shell.refreshLockedProjectionSurface(displayOwner, id, surface, map, projectionAdmission(current))
+        }.getOrDefault(false)
+    }
+
+    internal fun reconnectLockedHomeSurface(expected: IBinder, id: Int, surface: Surface, current: () -> Boolean): String {
+        val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected && surface.isValid }
+            ?: return "stale"
+        return runCatching {
+            if (current()) shell.reconnectLockedHomeSurface(displayOwner, id, surface, projectionAdmission(current))
+            else "stale"
+        }.getOrElse { "failed=${it.javaClass.simpleName}" }
     }
 
     private fun projectionAdmission(current: () -> Boolean) = object : IMapCardTouchAdmission.Stub() {

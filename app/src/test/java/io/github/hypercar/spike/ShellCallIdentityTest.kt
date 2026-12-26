@@ -46,20 +46,30 @@ class ShellCallIdentityTest {
         identity.onPreciseCallState(monitor, 1, singleActive)
         identity.trackingReady(monitor)
         assertNotNull(identity.current())
-        assertEquals(4L, identity.checkedRecoveryCall { 4L })
+        val first = checkNotNull(identity.checkedRecoveryCall { 4L })
+        assertEquals(4L, first.number)
+        assertTrue(first.current())
         assertNull(identity.checkedRecoveryCall {
             active = "TC@9"
             elapsed += 200
             assertNotNull(identity.current())
             4L
         })
+        assertFalse(first.current())
         assertNull(identity.checkedRecoveryCall { 4L })
-        assertEquals(9L, identity.checkedRecoveryCall { 9L })
+        val next = checkNotNull(identity.checkedRecoveryCall { 9L })
+        assertEquals(9L, next.number)
+        assertTrue(next.current())
         assertNull(identity.checkedRecoveryCall {
             identity.onPreciseCallState(monitor, 1, PreciseCallRoles(0, 0, 0))
             9L
         })
-        assertEquals(ShellCallIdentity.NO_RECOVERY_CALL, identity.checkedRecoveryCall { ShellCallIdentity.NO_RECOVERY_CALL })
+        assertFalse(next.current())
+        val idle = checkNotNull(identity.checkedRecoveryCall { ShellCallIdentity.NO_RECOVERY_CALL })
+        assertEquals(ShellCallIdentity.NO_RECOVERY_CALL, idle.number)
+        assertTrue(idle.current())
+        identity.onPreciseCallState(monitor, 1, PreciseCallRoles(1, 0, 0))
+        assertFalse(idle.current())
     }
 
     @Test fun returnedLegGetsANewKeyAfterWatchdogObservesSwap() {

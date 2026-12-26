@@ -49,7 +49,7 @@ class HyperCarService : Service() {
     private var identityOnly = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val projectionAllowed = MutableStateFlow(false)
-    @Volatile private var keeperGeneration: Any? = null
+    @Volatile private var keeperGeneration: ProjectionHeartbeat.Session? = null
     private var foregroundTypes = 0
     private var projectionWatcher: Job? = null
     private var discoveryNotificationWatcher: Job? = null
@@ -60,18 +60,34 @@ class HyperCarService : Service() {
             var keeper: Job? = null
             combine(projectionAllowed, HyperCarRepo.projectionOwner) { allowed, owner -> owner.takeIf { allowed } }
                 .distinctUntilChanged().collect { owner ->
-                val generation = owner?.let { Any() }
+                val generation = owner?.let {
+                    ProjectionHeartbeat.Session(it, HyperCarRepo::diagnosticLogEpoch, HyperCarRepo::logDiagnostic,
+                        onObserved = ::sampleHeartbeatPower)
+                }
+                val previous = keeperGeneration
                 keeperGeneration = generation
+                previous?.finish()
                 keeper?.cancel()
                 if (projectionAllowed.value && hasPlaybackForeground()) startForegroundSafe()
                 keeper = if (owner != null && generation != null) serviceScope.launch {
                     coroutineScope {
-                        launch { watchHeartbeat(owner, generation, "main") }
-                        launch(Dispatchers.Default) { watchHeartbeat(owner, generation, "worker") }
+                        launch { generation.main.watch { projectionCurrent(owner, generation) } }
+                        launch(Dispatchers.Default) { generation.worker.watch { projectionCurrent(owner, generation) } }
                         ProjectionPlayback.withTrackSlot { holdProjectionPlayback(owner, generation) }
                     }
                 } else null
             }
+        }
+    }
+
+    // The gap is already queued. Only enrich it while the original projection is still live.
+    private fun sampleHeartbeatPower(session: ProjectionHeartbeat.Session, scheduler: String, at: Long, epoch: Long) {
+        serviceScope.launch(Dispatchers.IO) {
+            fun current() = projectionCurrent(session.engine, session) && HyperCarRepo.diagnosticLogEpoch() == epoch
+            if (!current()) return@launch
+            val power = io.github.hypercar.session.AudioScheduling.backgroundState(this@HyperCarService)
+            if (current()) HyperCarRepo.logDiagnostic("FREEZE-STATE: engine=${session.engine} scheduler=$scheduler " +
+                "elapsed_ms=$at $power", epoch)
         }
     }
 
@@ -226,6 +242,7 @@ class HyperCarService : Service() {
     override fun onDestroy() {
         isRunning = false
         projectionAllowed.value = false
+        keeperGeneration?.finish()
         keeperGeneration = null
         serviceScope.cancel()
         leaveForeground()
@@ -266,10 +283,10 @@ class HyperCarService : Service() {
 
     private fun hasPlaybackForeground() = foregroundTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK != 0
 
-    private fun projectionCurrent(owner: Long, generation: Any) = keeperGeneration === generation &&
+    private fun projectionCurrent(owner: Long, generation: ProjectionHeartbeat.Session) = keeperGeneration === generation &&
         projectionAllowed.value && HyperCarRepo.projectionOwner.value == owner
 
-    private suspend fun holdProjectionPlayback(owner: Long, generation: Any) = withContext(Dispatchers.IO) {
+    private suspend fun holdProjectionPlayback(owner: Long, generation: ProjectionHeartbeat.Session) = withContext(Dispatchers.IO) {
         if (!projectionCurrent(owner, generation)) return@withContext
         val track = runCatching { ProjectionPlayback.start { projectionCurrent(owner, generation) } }.getOrElse {
             HyperCarRepo.log("KEEPER: 静音音轨启动失败 ${it.javaClass.simpleName}: ${it.message}")
@@ -305,16 +322,6 @@ class HyperCarService : Service() {
         }
     }
 
-    private suspend fun watchHeartbeat(owner: Long, generation: Any, scheduler: String) = ProjectionHeartbeat.monitor { gap ->
-        serviceScope.launch(Dispatchers.IO) {
-            if (!projectionCurrent(owner, generation)) return@launch
-            val state = if (HyperCarRepo.logRecording)
-                io.github.hypercar.session.AudioScheduling.backgroundState(this@HyperCarService) else ""
-            if (projectionCurrent(owner, generation))
-                HyperCarRepo.log("FREEZE: engine=$owner scheduler=$scheduler elapsed_gap_ms=${gap.elapsedMs} uptime_gap_ms=${gap.uptimeMs} suspend_ms=${gap.suspendMs} $state")
-        }
-    }
-
     /** 息屏/WiFi 保活锁：CPU 唤醒锁维持会话线程与心跳；WiFi 低延迟锁避免激进省电断流。 */
     private fun acquireLocks() {
         if (wakeLock?.isHeld == true && wifiLock?.isHeld == true) return
@@ -328,10 +335,12 @@ class HyperCarService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        diagnosticLocks = wakeLock to wifiLock
     }
 
     private fun releaseLocks() {
         projectionAllowed.value = false
+        if (diagnosticLocks?.first === wakeLock) diagnosticLocks = null
         runCatching { wakeLock?.release() }
         wakeLock = null
         runCatching { wifiLock?.release() }
@@ -428,6 +437,14 @@ class HyperCarService : Service() {
     companion object {
         private const val TAG = "HyperCarService"
         private const val NOTIFICATION_ID = 1
+
+        // isHeld reports local ownership only. In particular it does not prove that
+        // Android applies low latency Wi-Fi while the phone is asleep.
+        @Volatile private var diagnosticLocks: Pair<PowerManager.WakeLock?, WifiManager.WifiLock?>? = null
+        internal fun sessionLockState(): String {
+            val locks = diagnosticLocks
+            return "cpu_lock_held=${locks?.first?.isHeld == true} wifi_low_latency_lock_held=${locks?.second?.isHeld == true}"
+        }
 
         /** 上车：车机 ACL 连上时（经 AutoStart.handler）拉起本服务。 */
         const val ACTION_START = "io.github.hypercar.action.AUTO_START"

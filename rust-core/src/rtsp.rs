@@ -754,6 +754,21 @@ impl ModeSnapshot<'_> {
             }
         }
         if self.native_reply { return crate::bplist::encode(&value); }
+        // An audio proposal may have waited for the writer through a camera
+        // borrow or return. Keep its proposed audio, but report the live screen
+        // under the same modes lock as the first write. Live screen requests
+        // (including ccNC startup) have no precomputed proposal.
+        if self.proposed.is_some() {
+            if let Some((entity, permanent)) = modes.ccnc_screen_owners() {
+                if let Some(Value::Array(rows)) = get_mut(&mut value, "params").and_then(|p| get_mut(p, "resources")) {
+                    for row in rows {
+                        if row.get("resourceID").and_then(Value::as_int) != Some(1) { continue; }
+                        if let Some(field) = get_mut(row, "entity") { *field = Value::int(entity); }
+                        if let Some(field) = get_mut(row, "permanentEntity") { *field = Value::int(permanent); }
+                    }
+                }
+            }
+        }
         let navigation = modes.wire_navigation(pending.navigation_updates != 0);
         if let Some(Value::Array(apps)) = get_mut(&mut value, "params").and_then(|params| get_mut(params, "appStates")) {
             apps.retain_mut(|app| {
@@ -2895,6 +2910,34 @@ async fn respond(write: &mut OwnedWriteHalf, cipher: &SharedCipher, protocol: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ccnc_queued_audio_declaration_uses_current_camera_owner_at_first_write() {
+        use crate::{bplist::Value, modes::Modes};
+        let session = SessionEnd::default();
+        let mut initial = Modes::ccnc_initial(&Value::dict(vec![]), true);
+        assert!(initial.claim_ccnc_screen().is_some());
+        let modes = Arc::new(Mutex::new(initial));
+        assert!(session.modes.set(modes.clone()).is_ok());
+        let (_, claim) = modes.lock().audio_claim(true).unwrap();
+        let queued = session.mode_snapshot(&claim.declaration(), false).unwrap();
+        for transfer in [3, 4] {
+            let mut fields = vec![("resourceID", Value::int(1)), ("transferType", Value::int(transfer)),
+                ("borrowID", Value::str("parking"))];
+            if transfer == 3 {
+                fields.extend([("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(1000))]);
+            }
+            let mut live = modes.lock();
+            assert!(live.change(&Value::dict(vec![("resources", Value::array(vec![Value::dict(fields)]))])));
+            let body = queued.encoded(&live, &session.pending_mode_changes.lock());
+            let wire = crate::bplist::parse(&body).unwrap();
+            let rows = wire.get("params").unwrap().get("resources").unwrap().as_array().unwrap();
+            assert_eq!(rows[0].get("entity").unwrap().as_int(), Some(if transfer == 3 { 2 } else { 1 }));
+            assert_eq!(rows[0].get("permanentEntity").unwrap().as_int(), Some(1));
+            assert_eq!(rows[1].get("entity").unwrap().as_int(), Some(1));
+            assert!(!live.audio_owned());
+        }
+    }
 
     #[test]
     fn view_area_event_resolves_only_this_displays_declared_index() {

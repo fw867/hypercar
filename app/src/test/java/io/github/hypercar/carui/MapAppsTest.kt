@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.test.runTest
 
 class MapAppsTest {
     @Test fun amapUsesFullCanvasHeightEvenWhenTheFirstSurfaceIsACard() {
@@ -152,7 +153,7 @@ class MapAppsTest {
         assertFalse(MapProvider.AMAP_AUTO.usesCarInterface)
         assertFalse(MapProvider.AMAP_AUTO.needsNightShade(true))
         assertFalse(MapProvider.AMAP.needsNightShade(true))
-        assertTrue(MapProvider.BAIDU.needsNightShade(true))
+        assertFalse(MapProvider.BAIDU.needsNightShade(true))
         assertEquals(160, MapProvider.AMAP_AUTO.projectionDensityDpi(160, 480, 240))
     }
 
@@ -173,6 +174,15 @@ class MapAppsTest {
         assertEquals(auto, session.resolve(auto, listOf(auto)))
     }
 
+    @Test fun uncertainAutoStartCannotSwitchToPhoneButAConfirmedFailureStillCan() {
+        val session = MapLaunchSession()
+        val both = listOf(MapProvider.AMAP_AUTO, MapProvider.AMAP)
+        assertFalse(session.fallbackToPhone(both, unconfirmed = true))
+        assertEquals(MapProvider.AMAP_AUTO, session.resolve(MapProvider.AMAP_AUTO, both))
+        assertTrue(session.fallbackToPhone(both, unconfirmed = false))
+        assertEquals(MapProvider.AMAP, session.resolve(MapProvider.AMAP_AUTO, both))
+    }
+
     @Test fun boundPhoneFallbackKeepsHudAndInstrumentSourceWhenAutoBecomesVisibleAgain() {
         val auto = MapProvider.AMAP_AUTO
         val phone = MapProvider.AMAP
@@ -186,7 +196,7 @@ class MapAppsTest {
             for (mode in listOf(MapPresentation.CARD, MapPresentation.FULLSCREEN, MapPresentation.CARD)) {
                 val source = session.resolve(auto, listOf(auto))
                 assertEquals(phone, source)
-                instrument.bind(19, 1280, 720, mode, nativeAmap = source == phone) { true }
+                instrument.bind(19, 1280, 720, mode, nativeLayout = source == phone) { true }
                 assertEquals(19, instrument.current?.displayId)
                 assertEquals(mode, instrument.current?.presentation)
             }
@@ -206,14 +216,25 @@ class MapAppsTest {
         assertEquals(AmapEntry.PHONE_SPLASH, phoneFallbackEntry(MapProvider.AMAP))
     }
 
-    @Test fun successfulStartOnThePhoneDoesNotCountAsAnAutoMapOnTheCar() {
-        val pkg = MapProvider.AMAP_AUTO.packageName
-        val task = MediaTaskWindow.Task(11, "", pkg, 7, 11, true, topPackageName = pkg)
-        assertTrue(MapApps.hasAutoTask(listOf(task), 7))
-        assertFalse(MapApps.hasAutoTask(listOf(task.copy(displayId = 0)), 0))
-        assertFalse(MapApps.hasAutoTask(listOf(task.copy(displayId = 0)), 7))
-        assertFalse(MapApps.hasAutoTask(listOf(task.copy(visible = false)), 7))
-        assertFalse(MapApps.hasAutoTask(listOf(task.copy(topPackageName = "other")), 7))
+    @Test fun successfulStartOnThePhoneDoesNotCountAsAnAutoOrBaiduMapOnTheCar() {
+        for (provider in listOf(MapProvider.AMAP_AUTO, MapProvider.BAIDU)) {
+            val pkg = provider.packageName
+            val cls = if (provider == MapProvider.BAIDU) "com.baidu.hicar.HiCarMapsActivity" else MapProvider.AUTO_MAIN_ACTIVITY
+            val task = MediaTaskWindow.tasks("RootTask id=11 displayId=7\n  taskId=11: $pkg/.Launcher " +
+                "bounds=[0,0][1280,720] visible=true topActivity=ComponentInfo{$pkg/$cls}").single()
+            assertTrue(MapApps.hasMapTask(listOf(task), 7, provider))
+            assertFalse(MapApps.hasMapTask(listOf(task.copy(displayId = 0)), 0, provider))
+            assertFalse(MapApps.hasMapTask(listOf(task.copy(displayId = 0)), 7, provider))
+            assertFalse(MapApps.hasMapTask(listOf(task.copy(visible = false)), 7, provider))
+            assertFalse(MapApps.hasMapTask(listOf(task.copy(topPackageName = "other")), 7, provider))
+            assertFalse(MapApps.hasMapTask(listOf(task), 7, MapProvider.AMAP))
+            if (provider == MapProvider.BAIDU) {
+                assertFalse(MapApps.hasMapTask(listOf(task, task.copy(id = 12, topPackageName = "other")), 7, provider))
+                for (other in listOf(null, "com.baidu.hicar.HiCarWelcomeScreen", "com.baidu.drivemode.HiCarMapsActivity")) {
+                    assertFalse(MapApps.hasMapTask(listOf(task.copy(topClassName = other)), 7, provider))
+                }
+            }
+        }
     }
 
     @Test fun autoCanBindWithoutUcarAndFallbackInvalidatesItsLastFrame() {
@@ -221,11 +242,11 @@ class MapAppsTest {
         val auto = MapProvider.AMAP_AUTO
         val phone = MapProvider.AMAP
         assertFalse(phone.instrumentSource(false))
-        assertFalse(MapProvider.BAIDU.instrumentSource(true))
+        assertFalse(MapProvider.BAIDU.instrumentSource(false))
         assertFalse(MapProvider.GOOGLE.instrumentSource(false))
         val session = MapLaunchSession()
         for (mode in listOf(MapPresentation.CARD, MapPresentation.FULLSCREEN, MapPresentation.CARD)) {
-            source.bind(12, 800, 480, mode, auto.instrumentSource(false)) { true }
+            source.bind(12, 800, 480, mode, nativeLayout = false, provider = auto) { true }
             assertEquals(mode, source.current?.presentation)
         }
         val last = checkNotNull(source.current)
@@ -233,7 +254,7 @@ class MapAppsTest {
         assertTrue(session.fallbackToPhone(listOf(auto, phone)))
         val actual = checkNotNull(session.resolve(auto, listOf(auto, phone)))
         assertEquals(phone, actual)
-        source.bind(12, 800, 480, MapPresentation.CARD, actual.instrumentSource(true)) { true }
+        source.bind(12, 800, 480, MapPresentation.CARD, nativeLayout = true, provider = actual) { true }
         assertEquals(0L, source.tryAcquire(last))
         assertNotEquals(last.generation, source.current?.generation)
     }
@@ -245,6 +266,44 @@ class MapAppsTest {
         assertTrue(MapApps.supportsAmapOutputs(auto, listOf(MapProvider.AMAP)))
         assertFalse(hasResumedUcarActivity("Display #7\n mResumedActivity: ActivityRecord{u0 com.autonavi.amapauto/.MainMapActivity t8}", 7))
         assertFalse(auto.packageName in ProjectionApps.eligiblePackages(listOf(auto.packageName), "self"))
+    }
+
+    @Test fun baiduConfirmsALateHiCarLaunchAndStopsOnAStaleDisplay() = runTest {
+        val baidu = MapProvider.BAIDU
+        val task = MediaTaskWindow.Task(1, "", baidu.packageName, 9, 1, true,
+            topPackageName = baidu.packageName, topClassName = MapProvider.BAIDU_MAP_ACTIVITY)
+        var polls = 0
+        assertTrue(MapApps.confirmMapDisplay(9, baidu, { true }) {
+            when (++polls) {
+                1 -> null
+                in 2..6 -> listOf(task.copy(topClassName = "com.baidu.hicar.HiCarWelcomeScreen"))
+                else -> listOf(task)
+            }
+        })
+        assertEquals(7, polls)
+        var current = true
+        assertFalse(MapApps.confirmMapDisplay(9, baidu, { current }) {
+            current = false
+            listOf(task)
+        })
+        polls = 0
+        assertFalse(MapApps.confirmMapDisplay(9, baidu, { true }) { polls++; null })
+        assertEquals(7, polls)
+        polls = 0
+        assertFalse(MapApps.confirmMapDisplay(9, MapProvider.AMAP_AUTO, { true }) { polls++; null })
+        assertEquals(1, polls)
+    }
+
+    @Test fun onlyNativeBaiduCanSupplyItsOwnInstrumentPixelsWithoutAmapFeatures() {
+        val baidu = MapProvider.BAIDU
+        assertTrue(baidu.supportsInstrumentMap)
+        assertTrue(baidu.instrumentSource(true))
+        assertFalse(baidu.instrumentSource(false))
+        assertFalse(baidu.supportsAmapOutputs)
+        for (other in listOf(MapProvider.GOOGLE, MapProvider.YANDEX)) {
+            assertFalse(other.supportsInstrumentMap)
+            assertFalse(other.instrumentSource(true))
+        }
     }
 
     @Test fun resumedUcarDisplayActivityDistinguishesMapSplashOtherAndEmptyDisplay() {

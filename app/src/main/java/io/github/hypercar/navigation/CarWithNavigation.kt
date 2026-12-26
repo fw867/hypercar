@@ -69,24 +69,15 @@ internal object CarWithNavigation {
         val now = SystemClock.elapsedRealtime()
         val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
         val continuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed
-        val linkCluster = if (useLinkTrip) AmapLinkNavigation.clusterRoute(now, forHud) else null
         val cue = if (forHud && HyperCarRepo.systemCarLifeBmwHudTripAllowed) {
             state.systemHudSnapshot(now, AmapLinkNavigation.systemHudTrip(now)) { HyperCarRepo.log(it) }
         } else if (HyperCarRepo.carPlusLinkTripAllowed) {
             state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now, forHud), continuity)
         } else {
-            state.snapshot(now, linkCluster, continuity)
+            state.snapshot(now, if (useLinkTrip) AmapLinkNavigation.clusterRoute(now, forHud) else null, continuity)
         }
-        val linkFallback = if (forHud && useLinkTrip && (cue == null || cue.remainingDistanceMeters == null)) {
-            val freshLink = linkCluster?.takeIf { it.guidanceAt != null && now - it.guidanceAt in 0..10_000L }
-            freshLink?.cue?.takeIf { link ->
-                link.state == 1 && link.maneuver != null && link.remainingDistanceMeters != null &&
-                    (link.estimatedArrivalEpochSeconds ?: 0L) > 0L &&
-                    (cue == null || cue.maneuver == link.maneuver ||
-                        cue.nextRoad.isNotBlank() && cue.nextRoad == link.nextRoad)
-            }?.copy(routeGeneration = freshLink.routeGeneration, usesMatchedTrip = false)
-        } else null
-        linkFallback ?: cue?.copy(usesMatchedTrip = useLinkTrip)
+        // The gateway owns the turn and route lifetime. Only its matcher may add Link fields.
+        cue?.copy(usesMatchedTrip = useLinkTrip)
     } else null
 
     fun ownedRouteGeneration(): Long? = state.ownedRouteGeneration(SystemClock.elapsedRealtime())
@@ -128,11 +119,13 @@ internal object NavigationSources {
         val live = when {
             HyperCarRepo.carWithHudNavigationAllowed -> CarWithNavigation.snapshot(forHud = true)
             HyperCarRepo.googleHudNavigationAllowed -> GoogleNavigation.snapshot()
+            HyperCarRepo.baiduHudNavigationAllowed -> BaiduNavigation.snapshot()
             HyperCarRepo.autoMapNavigationAllowed -> AmapAutoNavigation.snapshot(forHud = true)
-            else -> {
+            HyperCarRepo.mapNavigationAllowed -> {
                 val now = SystemClock.elapsedRealtime()
                 AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
             }
+            else -> null
         }
         val cue = if (simulation == null) live else {
             val simulated = if (live == null && ownedRouteGeneration() == null)
@@ -149,16 +142,19 @@ internal object NavigationSources {
         if (HyperCarRepo.googleHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
         if (HyperCarRepo.carWithHudNavigationAllowed) return CarWithNavigation.ownedRouteGeneration()
+        if (HyperCarRepo.baiduHudNavigationAllowed) return BaiduNavigation.ownedRouteGeneration(now)
         if (HyperCarRepo.autoMapNavigationAllowed) return AmapAutoNavigation.snapshot(now)?.routeGeneration
+        if (!HyperCarRepo.mapNavigationAllowed) return null
         return AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
     }
 
     fun clear() {
         if (io.github.hypercar.BuildConfig.DEBUG) HudSourceWrites.publish { preview.set(null) }
         AmapAutoNavigation.stop()
-        AmapUcarAppearance.stop()
+        UcarMapAppearance.stop()
         AmapNavigation.clear()
         GoogleNavigation.clear()
+        BaiduNavigation.clear()
         AmapLinkNavigation.clear()
         CarWithNavigation.clear()
         AmapLinkProbe.stop()

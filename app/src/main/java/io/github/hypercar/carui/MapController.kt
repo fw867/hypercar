@@ -64,28 +64,38 @@ object MapController {
             val output = target.output ?: return@withLock false
             if (encoder !== fullscreenEncoder || output.mode != MapPresentation.FULLSCREEN ||
                 output !== MapPreview.currentProjectionOutput() || output.display.id != fullscreenDisplayId) return@withLock false
-            if (!probe.claim(target, current)) return@withLock false
-            if (!SpikeShell.refreshProjectionSurface(service, fullscreenDisplayId, overlay.inputSurface, current)) return@withLock false
+            val dispatched = probe.claim(target, current) ?: return@withLock false
+            if (!SpikeShell.refreshProjectionSurface(service, fullscreenDisplayId, overlay.inputSurface,
+                    map = true, current = current)) return@withLock false
             if (!current() || !encoder.requestProjectionSync(target.binding)) return@withLock false
-            overlay.refreshFrame { current() && fullscreenInputActive && mapOverlay === overlay && mapCaster === encoder }
+            overlay.refreshFrame(dispatched) { current() && fullscreenInputActive && mapOverlay === overlay && mapCaster === encoder }
         } else {
             val window = target.home ?: return@withLock false
-            val surface = encoder.encoderSurface ?: return@withLock false
+            val surface = target.stream.surface
             if (encoder !== homeCaster || window !== CarHomeWindow.current) return@withLock false
-            if (!probe.claim(target, current)) return@withLock false
+            val reconnect = probe.reconnectHome
+            val dispatched = probe.claim(target, current) ?: return@withLock false
             // A private Presentation owns its Surface locally. Only invalidate its content.
-            if (target.presentation == null) {
-                if (!SpikeShell.refreshProjectionSurface(service, window.displayId, surface, current)) return@withLock false
+            if (reconnect) {
+                val result = SpikeShell.reconnectLockedHomeSurface(service, window.displayId, surface, current)
+                if (result != "OK") {
+                    HyperCarRepo.log("CARUI: locked_home_rebind displayId=${window.displayId} result=$result")
+                    return@withLock false
+                }
+            } else if (target.presentation == null) {
+                if (!SpikeShell.refreshProjectionSurface(service, window.displayId, surface,
+                        map = false, current = current)) return@withLock false
             } else if (!target.presentation.active) return@withLock false
             if (!current() || !encoder.requestProjectionSync(target.binding)) return@withLock false
             window.root.post {
-                if (current()) {
+                if (current() && window === CarHomeWindow.current && window.root.isAttachedToWindow) {
+                    if (reconnect) window.root.requestLayout()
                     window.root.invalidate()
                     window.refreshFrame()
+                    dispatched()
                 }
             }
         }
-        true
     }
 
     internal suspend fun rebindVideoEngine(home: SpikeCaster, engineToken: Long,
@@ -110,6 +120,7 @@ object MapController {
     internal class VoicePage(
         private val pages: AtomicReference<PageRequest>,
         private val display: () -> MapPreview.ProjectionDisplay? = { null },
+        private val blocked: () -> Boolean = { false },
         private val valid: () -> Boolean,
     ) {
         private val initial = pages.get()
@@ -118,8 +129,18 @@ object MapController {
 
         fun current(): Boolean {
             val page = pages.get()
-            return (page === initial || page === fullscreen) && valid() &&
+            return (page === initial || page === fullscreen) && valid() && !blocked() &&
                 (initialDisplay == null || display() === initialDisplay)
+        }
+
+        fun canTapAmap(target: MapPreview.ProjectionDisplay, provider: MapProvider?) =
+            provider == MapProvider.AMAP && current() && display() === target
+
+        // Stopping remains available under limitedUI. Never stop a replacement display,
+        // even when the old page had no display or Android has reused its numeric ID.
+        fun claimStop(): PageRequest? {
+            if (!valid() || display() !== initialDisplay) return null
+            return PageRequest(false).takeIf { pages.compareAndSet(initial, it) }
         }
 
         fun promote(queue: (PageRequest) -> Unit): Boolean {
@@ -236,7 +257,7 @@ object MapController {
 
     internal fun requestEnter(expectedPage: CarTouchPage.Stamp) {
         val expectedHome = homeCaster ?: return
-        if (mapPausedForLock || touchPage.snapshot() != expectedPage) return
+        if (mapPausedForLock || receiverBlocksMap() || touchPage.snapshot() != expectedPage) return
         val request = PageRequest(true)
         if (pageRequest.updateAndGet { if (it.fullscreen) it else request } !== request) return
         queueEnter(expectedHome, expectedPage, request)
@@ -246,7 +267,7 @@ object MapController {
                            allowed: () -> Boolean = { true }) {
         scope.launch {
             transitions.withLock {
-                fun current() = pageRequest.get() === request && !mapPausedForLock &&
+                fun current() = pageRequest.get() === request && !mapPausedForLock && !receiverBlocksMap() &&
                     touchPage.snapshot() == expectedPage && homeCaster === expectedHome && allowed()
                 if (current() && !mapActive) {
                     HyperCarRepo.log("CARUI-MAP: ${enter(::current)}")
@@ -277,25 +298,25 @@ object MapController {
     ): VoiceMapResult {
         val appCtx = context.applicationContext
         val home = homeCaster ?: return VoiceMapResult.FAILED
-        val page = VoicePage(pageRequest, MapPreview::diagnosticDisplay) { isCurrent() && homeCaster === home && !mapPausedForLock }
+        val page = VoicePage(pageRequest, MapPreview::diagnosticDisplay, ::receiverBlocksMap) {
+            isCurrent() && homeCaster === home && !mapPausedForLock
+        }
         val origin = touchPage.snapshot()
         val provider = MapApps.selected(appCtx) ?: return VoiceMapResult.FAILED
         if (!isCurrent() || provider == MapProvider.AMAP_AUTO) return VoiceMapResult.FAILED
         if (stop) {
-            val stopSent = provider == MapProvider.AMAP &&
-                runCatching {
-                    appCtx.sendBroadcast(android.content.Intent("AUTONAVI_STANDARD_BROADCAST_RECV").apply {
-                        setPackage(provider.packageName)
-                        putExtra("KEY_TYPE", 10010)
-                    })
-                }.isSuccess
-            if (!isCurrent() || homeCaster !== home) return VoiceMapResult.FAILED
-            val request = PageRequest(false)
-            pageRequest.set(request)
             // Finish the transition on the map owner's scope even if the voice turn is cancelled.
             return scope.async {
                 transitions.withLock {
-                    if (pageRequest.get() !== request || homeCaster !== home) return@withLock VoiceMapResult.FAILED
+                    if (touchPage.snapshot() != origin) return@withLock VoiceMapResult.FAILED
+                    val request = page.claimStop() ?: return@withLock VoiceMapResult.FAILED
+                    val stopSent = provider == MapProvider.AMAP &&
+                        runCatching {
+                            appCtx.sendBroadcast(android.content.Intent("AUTONAVI_STANDARD_BROADCAST_RECV").apply {
+                                setPackage(provider.packageName)
+                                putExtra("KEY_TYPE", 10010)
+                            })
+                        }.isSuccess
                     val wasActive = mapActive
                     if (wasActive) exit()
                     when {
@@ -363,12 +384,22 @@ object MapController {
 
     /** Directly wake AMap's built-in voice assistant (小德) by tapping its voice button on the map virtual display. */
     fun wakeAmapVoice(context: Context) {
+        if (receiverBlocksMap() || mapPausedForLock) return
+        val home = homeCaster ?: return
+        val session = MapApps.launchSession
+        val origin = touchPage.snapshot()
+        val page = VoicePage(pageRequest, MapPreview::diagnosticDisplay, ::receiverBlocksMap) {
+            homeCaster === home && MapApps.launchSession === session && !mapPausedForLock
+        }
         val wasFullscreen = mapActive
-        requestEnter()
         scope.launch {
+            if (MapApps.selected(context) != MapProvider.AMAP ||
+                !page.promote { queueEnter(home, origin, it, page::current) }) return@launch
             if (!wasFullscreen) kotlinx.coroutines.delay(450)
-            val targetDisplayId = mapDisplayId.takeIf { it > 0 } ?: MapPreview.currentDisplayId.takeIf { it > 0 } ?: -1
-            if (targetDisplayId <= 0 || !io.github.hypercar.shizuku.ShizukuTools.isReady) {
+            val display = MapPreview.diagnosticDisplay() ?: return@launch
+            val targetDisplayId = display.id
+            fun current() = page.canTapAmap(display, MapPreview.projectedProvider.value)
+            if (!current() || !io.github.hypercar.shizuku.ShizukuTools.isReady) {
                 HyperCarRepo.log("CARUI-VOICE: 唤醒小德失败 display=$targetDisplayId shizukuReady=${io.github.hypercar.shizuku.ShizukuTools.isReady}")
                 return@launch
             }
@@ -377,11 +408,12 @@ object MapController {
                 cachedAmapVoiceButton = Triple(W, H, it)
             }
             if (point != null) {
+                if (!current()) return@launch
                 val (cx, cy) = point
                 val tapRes = SpikeShell.tap(targetDisplayId, cx, cy)
                 val ok = !tapRes.startsWith("ERR")
                 if (!ok) {
-                    runCatching { io.github.hypercar.shizuku.ShizukuTools.exec("input -d $targetDisplayId tap $cx $cy") }
+                    runCatching { io.github.hypercar.shizuku.ShizukuTools.exec("input -d $targetDisplayId tap $cx $cy", canStart = ::current) }
                 }
                 HyperCarRepo.log("CARUI-VOICE: 唤醒高德小德语音 display=$targetDisplayId tap=($cx,$cy) cached=${cached != null} res=$tapRes")
             } else {
@@ -528,7 +560,7 @@ object MapController {
 
     internal suspend fun updateLockFallback(blocked: Boolean, current: () -> Boolean, evidenceCurrent: () -> Boolean,
                                             locked: () -> Boolean, canRestore: () -> Boolean,
-                                            expectedRecovery: MapRecoveryTarget?) =
+                                            expectedRecovery: MapRecoveryTarget?, expectedOutput: MapPreview.ProjectionOutput) =
         transitions.withLock {
             if (!current() || !evidenceCurrent() || homeCaster == null || mapPausedForLock == blocked) return@withLock
             if (blocked) {
@@ -563,9 +595,18 @@ object MapController {
             if (!current()) return@withLock
             if (mapActive && !mayRestoreFullscreen()) exit()
             if (!canRestore()) return@withLock
-            if (!mapActive && !MapPreview.restoreCardAfterUnlock {
-                    current() && canRestore() && recoveryTarget() == expectedRecovery
-                }) return@withLock
+            if (!mapActive) {
+                fun sameCard() = current() && canRestore() && recoveryTarget() == expectedRecovery
+                if (!MapPreview.restoreCardAfterUnlock(expectedOutput, ::sameCard)) {
+                    // Only failed layout attempts need backoff. A successful handoff
+                    // needs a new window + frame before the 2 s freshness limit.
+                    if (sameCard() && expectedOutput.completedDeferredLayout(MapPreview.currentProjectionOutput())) {
+                        nextLockRestoreAt = 0L
+                    }
+                    return@withLock
+                }
+                if (!evidenceCurrent()) return@withLock
+            }
             if (!current() || !canRestore() || (!mapActive && recoveryTarget() != expectedRecovery)) return@withLock
             CarUiCaster.cancelHomeLayoutTouches()
             lockState.value = LockState.NORMAL

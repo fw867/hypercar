@@ -108,7 +108,7 @@ mod platform {
             }
             Ok(frames)
         }
-        fn drain(&mut self) -> io::Result<Vec<Vec<u8>>> {
+        pub(crate) fn drain(&mut self) -> io::Result<Vec<Vec<u8>>> {
             let mut frames = Vec::new();
             for _ in 0..64 { // Bound work even if a broken vendor codec keeps reporting changes.
                 unsafe {
@@ -158,6 +158,7 @@ pub struct AacEncoder;
 #[cfg(not(target_os = "android"))]
 impl AacEncoder {
     pub fn at_rate(_: u32) -> io::Result<Self> { Err(io::Error::other("AAC encoder requires Android")) }
+    pub(crate) fn drain(&mut self) -> io::Result<Vec<Vec<u8>>> { Err(io::Error::other("AAC encoder requires Android")) }
     pub fn sample_rate(&self) -> u32 { 48000 }
     pub fn realtime(rate: u32) -> io::Result<Self> { Self::at_rate(rate) }
     pub fn encode(&mut self, _: &[i16]) -> io::Result<Vec<Vec<u8>>> { Err(io::Error::other("AAC encoder requires Android")) }

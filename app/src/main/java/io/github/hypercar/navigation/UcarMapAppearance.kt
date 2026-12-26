@@ -2,6 +2,7 @@ package io.github.hypercar.navigation
 
 import android.content.Context
 import android.content.res.Configuration
+import io.github.hypercar.carui.BaiduMapAccess
 import io.github.hypercar.carui.CarReceiverUi
 import io.github.hypercar.carui.CarThemeMode
 import io.github.hypercar.carui.CarUiSettings
@@ -29,10 +30,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Pure state machine for mobile AMap's UCar day/night setting (`Settings.Global.ucar_night_mode`).
- * Verified on `com.autonavi.minimap`: `0` = day (`isCarProjectionDayMode() == true`), `1` = night.
+ * Mobile AMap and Baidu HiCar observe the same global setting (0 day, 1 night).
+ * Both must share the original value and any in-flight shell command.
  */
-internal class AmapUcarAppearanceState {
+internal class UcarMapAppearanceState {
     private data class SavedOriginal(val value: String?)
     private class Pending(val target: String?, val command: ShellMutation.Uncertain)
 
@@ -126,10 +127,10 @@ internal class AmapUcarAppearanceState {
 }
 
 /** One stopped binding owns the retry. Only its display ID survives while Shizuku is down. */
-internal class AmapUcarRestore(
+internal class UcarMapRestore(
     private val scope: CoroutineScope,
     private val mutex: Mutex,
-    private val state: AmapUcarAppearanceState,
+    private val state: UcarMapAppearanceState,
     private val grants: StateFlow<Any?>,
     private val currentGrant: () -> Any?,
     private val execute: suspend (String?, () -> Boolean) -> ShellMutation,
@@ -174,14 +175,14 @@ internal class AmapUcarRestore(
     }
 }
 
-/** Syncs CarUI day/night state into `Settings.Global.ucar_night_mode` while mobile AMap runs in UCar mode. */
-internal object AmapUcarAppearance {
+/** Syncs the active native UCar map only. Layout changes retain the original setting until disconnect. */
+internal object UcarMapAppearance {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
-    private val state = AmapUcarAppearanceState()
-    private val restore = AmapUcarRestore(scope, mutex, state, ShizukuTools.grantFlow, { ShizukuTools.currentGrant }, ::execSetting,
+    private val state = UcarMapAppearanceState()
+    private val restore = UcarMapRestore(scope, mutex, state, ShizukuTools.grantFlow, { ShizukuTools.currentGrant }, ::execSetting,
         readLive = ::readSetting) {
-        HyperCarRepo.log("AMAP-UCAR: 已恢复原 ucar_night_mode display=$it")
+        HyperCarRepo.log("MAP-UCAR: 已恢复原 ucar_night_mode display=$it")
     }
     @Volatile private var active: Binding? = null
 
@@ -190,6 +191,7 @@ internal object AmapUcarAppearance {
         val display: MapPreview.ProjectionDisplay,
         val session: MapLaunchSession,
         val uiSession: Long,
+        val baidu: BaiduMapAccess?,
     ) {
         @Volatile var job: Job? = null
 
@@ -197,22 +199,25 @@ internal object AmapUcarAppearance {
             active === this &&
                 CarReceiverUi.state.value.session == uiSession &&
                 session === MapApps.launchSession &&
-                MapPreview.ownsPhoneAmapDisplay(display)
+                MapPreview.ownsUcarDisplay(display, baidu)
 
         fun systemNight(): Boolean =
             (app.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     }
 
     @Synchronized
-    fun bind(context: Context, display: MapPreview.ProjectionDisplay, session: MapLaunchSession) {
+    fun bind(context: Context, display: MapPreview.ProjectionDisplay, session: MapLaunchSession, baidu: BaiduMapAccess? = null) {
+        // A delayed Baidu confirmation must never cancel another map's writer or pending restore.
+        if (session !== MapApps.launchSession || !MapPreview.ownsUcarDisplay(display, baidu)) return
         val uiSession = CarReceiverUi.state.value.session
         val existing = active
-        if (existing != null && existing.display === display && existing.session === session && existing.uiSession == uiSession) {
+        if (existing != null && existing.display === display && existing.session === session &&
+            existing.uiSession == uiSession && existing.baidu === baidu) {
             return
         }
         existing?.job?.cancel()
         restore.bind()
-        val binding = Binding(context.applicationContext, display, session, uiSession)
+        val binding = Binding(context.applicationContext, display, session, uiSession, baidu)
         active = binding
         binding.job = scope.launch {
             var previousGrant: Any? = null
@@ -223,8 +228,11 @@ internal object AmapUcarAppearance {
                     previousGrant = grant
                     if (grant == null) return@collect
                     mutex.withLock {
-                        fun current() = binding.current() && ShizukuTools.currentGrant === grant
                         val sysNight = binding.systemNight()
+                        val targetNight = desiredMapNight(ui, theme, sysNight)
+                        fun current() = binding.current() && ShizukuTools.currentGrant === grant &&
+                            desiredMapNight(CarReceiverUi.state.value, CarUiSettings.themeModeFlow.value, sysNight) == targetNight
+                        val tag = if (baidu == null) "AMAP-UCAR" else "BAIDU-UCAR"
                         val wrote = state.sync(
                             uiSession = binding.uiSession,
                             ui = ui,
@@ -232,12 +240,18 @@ internal object AmapUcarAppearance {
                             systemNight = sysNight,
                             current = ::current,
                             bindingKey = bindingKey,
-                            readCurrent = { readSetting(::current) },
+                            readCurrent = {
+                                readSetting(::current).also { result ->
+                                    if (baidu != null && current()) {
+                                        HyperCarRepo.log("$tag: display=${display.id} night=$targetNight theme=$theme " +
+                                            "ucar_night_mode=${result.fold({ it ?: "unset" }, { "unavailable" })}")
+                                    }
+                                }
+                            },
                             writeValue = { value -> execSetting(value, ::current) },
                         )
                         if (wrote) {
-                            val targetNight = desiredMapNight(ui, theme, sysNight)
-                            HyperCarRepo.log("AMAP-UCAR: ucar_night_mode=${if (targetNight == true) 1 else 0} night=$targetNight display=${binding.display.id}")
+                            HyperCarRepo.log("$tag: ucar_night_mode=${if (targetNight == true) 1 else 0} night=$targetNight display=${binding.display.id}")
                         }
                     }
                 }
@@ -253,7 +267,7 @@ internal object AmapUcarAppearance {
     }
 
     private suspend fun readSetting(current: () -> Boolean): Result<String?> = try {
-        val result = ShizukuTools.exec("settings get global ${AmapUcarAppearanceState.SETTING_KEY}", 2_000, current)
+        val result = ShizukuTools.exec("settings get global ${UcarMapAppearanceState.SETTING_KEY}", 2_000, current)
         check(result.ok && result.out.isNotBlank() && result.err.isBlank())
         val value = result.out.takeUnless { it == "null" }
         check(value == null || value.all { it in '0'..'9' })
@@ -265,12 +279,12 @@ internal object AmapUcarAppearance {
     }
 
     private suspend fun execSetting(value: String?, current: () -> Boolean): ShellMutation {
-        val key = AmapUcarAppearanceState.SETTING_KEY
+        val key = UcarMapAppearanceState.SETTING_KEY
         val command = if (value == null) "settings delete global $key" else "settings put global $key $value"
         val result = ShizukuTools.mutateSetting(command, current)
         if (result != ShellMutation.Succeeded) {
             val reason = if (result is ShellMutation.Uncertain) "结果待核对" else "未派发"
-            HyperCarRepo.log("AMAP-UCAR: 写入 $key=$value $reason")
+            HyperCarRepo.log("MAP-UCAR: 写入 $key=$value $reason")
         }
         return result
     }

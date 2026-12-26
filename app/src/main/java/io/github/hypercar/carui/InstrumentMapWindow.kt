@@ -4,10 +4,12 @@ private val displayHeader = Regex("""Display: mDisplayId=(\d+)\b""")
 private const val MAP_WINDOW = """Window\{([0-9a-fA-F]+) u(\d+) com\.autonavi\.minimap/com\.autonavi\.map\.activity\.UcarMapActivity\}"""
 private val mapFocus = Regex("""\bmCurrentFocus=$MAP_WINDOW""")
 private val autoFocus = Regex("""\bmCurrentFocus=Window\{([0-9a-fA-F]+) u(\d+) com\.autonavi\.amapauto/com\.autonavi\.amapauto\.MainMapActivity\}""")
+private val baiduFocus = Regex("""\bmCurrentFocus=Window\{([0-9a-fA-F]+) u(\d+) com\.baidu\.BaiduMap/${Regex.escape(MapProvider.BAIDU_MAP_ACTIVITY)}\}""")
 
 internal fun instrumentMapProvider(displayName: String) = when (displayName) {
     "hypercar-map-amap" -> MapProvider.AMAP
     "hypercar-map-amap_auto" -> MapProvider.AMAP_AUTO
+    "hypercar-map-baidu" -> MapProvider.BAIDU
     else -> null
 }
 private val windowHeader = Regex("""^\s*Window #\d+ Window\{""")
@@ -34,28 +36,46 @@ internal fun forDisplayLines(lines: Sequence<String>, displayId: Int, visit: (St
 
 internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
     provider: MapProvider = MapProvider.AMAP, visibleMap: (() -> InstrumentMapWindow?)? = null): InstrumentMapWindow? {
-    if (displayId <= 0 || !provider.supportsAmapOutputs) return null
-    val focus = if (provider == MapProvider.AMAP_AUTO) autoFocus else mapFocus
-    var map: InstrumentMapWindow? = null
+    if (displayId <= 0) return null
+    val focus = when (provider) {
+        MapProvider.AMAP -> mapFocus
+        MapProvider.AMAP_AUTO -> autoFocus
+        MapProvider.BAIDU -> baiduFocus
+        else -> return null
+    }
+    val current = instrumentMapFocus(lines, displayId) ?: return null
+    val map = focus.find(current)?.let { match ->
+        match.groupValues[2].toIntOrNull()?.let { InstrumentMapWindow(match.groupValues[1], it) }
+    }
+    return map ?: if (provider == MapProvider.AMAP) visibleMap?.invoke() else null
+}
+
+/** Null means an unsafe or incomplete display dump. "mCurrentFocus=null" means
+ * the display explicitly has no input focus, which is normal for a map card. */
+internal fun instrumentMapFocus(lines: Sequence<String>, displayId: Int): String? {
+    if (displayId <= 0) return null
+    var focus = ""
     var hidden = false
     var visible = false
     val complete = forDisplayLines(lines, displayId) { line ->
-        if (line.contains("mCurrentFocus=")) map = focus.find(line)?.let { match ->
-            match.groupValues[2].toIntOrNull()?.let { InstrumentMapWindow(match.groupValues[1], it) }
-        }
+        if (line.contains("mCurrentFocus=")) focus = line.trim()
         if (line.trim() == "mImeWindow=null") hidden = true
         when (imeVisibility.find(line)?.groupValues?.get(1)) {
             "true" -> visible = true
             "false" -> hidden = true
         }
     }
-    if (!complete || !hidden || visible) return null
-    return map ?: if (provider == MapProvider.AMAP) visibleMap?.invoke() else null
+    return focus.takeIf { complete && hidden && !visible }
 }
 
 /** A CarWith map can keep drawing on its virtual display while the launcher owns input focus. */
 internal fun visibleInstrumentMapWindow(lines: List<String>, displayId: Int): InstrumentMapWindow? =
     visibleInstrumentMapWindows(lines, setOf(displayId)).singleOrNull()?.second
+
+internal fun visibleMapSurface(fields: List<String>): Boolean =
+    fields.any { it.trim().substringBefore(" mWindowRemovalAllowed=") == "mHasSurface=true isReadyForDisplay()=true" } &&
+        fields.any { it.trim() == "isVisible=true" } && fields.any { it.trim() == "isOnScreen=true" } &&
+        fields.none { "mObscured=true" in it }
 
 /** Count windows across all candidate displays before resolving ambiguity. */
 internal fun visibleInstrumentMapWindows(lines: List<String>, displayIds: Set<Int>): List<Pair<Int, InstrumentMapWindow>> {
@@ -67,9 +87,7 @@ internal fun visibleInstrumentMapWindows(lines: List<String>, displayIds: Set<In
         val displayId = fields.firstNotNullOfOrNull { windowDisplay.find(it)?.groupValues?.get(1)?.toIntOrNull() }
             ?: return@mapIndexedNotNull null
         if (displayId <= 0 || displayId !in displayIds) return@mapIndexedNotNull null
-        val surfaceReady = fields.any { it.trim().substringBefore(" mWindowRemovalAllowed=") == "mHasSurface=true isReadyForDisplay()=true" }
-        val visible = fields.any { it.trim() == "isVisible=true" } && fields.any { it.trim() == "isOnScreen=true" }
-        if (!surfaceReady || !visible || fields.any { "mObscured=true" in it }) return@mapIndexedNotNull null
+        if (!visibleMapSurface(fields)) return@mapIndexedNotNull null
         val userId = match.groupValues[2].toIntOrNull() ?: return@mapIndexedNotNull null
         displayId to InstrumentMapWindow(match.groupValues[1], userId)
     }

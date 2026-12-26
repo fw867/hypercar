@@ -331,6 +331,7 @@ internal class RouteGuidanceSession(
         }
         if (receiveSupport == false) return emptyList()
         if (subscribers.isEmpty()) { published = false; previous = null; publishedComponents.clear(); return emptyList() }
+        if (enabled) io.github.hypercar.navigation.BaiduNavigation.requestTrip(cue)
         val current = hudCue(cue).takeIf { enabled }
         // Box 0x6317c..0x6323c stores the subscription without inventing an initial
         // navigation state. Still clear a route once when a previously published source ends.

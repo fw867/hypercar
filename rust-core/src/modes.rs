@@ -8,6 +8,8 @@ const NEVER: i64 = 1000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BorrowId {
     Anonymous,
+    // Inferred only from ccNC modesChanged. A formal Borrow supersedes this hint.
+    Snapshot,
     Number(i64),
     Text(String),
     // Keep /info ownership intact on malformed input. Only a formal release can clear it.
@@ -147,13 +149,15 @@ impl Resource {
                     self.permanent = other;
                     self.current = actor;
                 }
+                if self.snapshot_hold() { self.borrows.clear(); }
                 self.record_borrow(id, unborrow).then_some(()).ok_or("borrow-limit")
             }
             Some(4) => {
                 if !release_fields_empty(value) { return Err("release-fields"); }
                 let Some(id) = BorrowId::parse(value) else { return Err("borrow-id"); };
                 if self.current == actor {
-                    if let Some(index) = self.borrows.iter().rposition(|b| b.id == id) {
+                    if let Some(index) = self.borrows.iter().rposition(|b| b.id == id ||
+                        b.id == BorrowId::Snapshot && id == BorrowId::Anonymous) {
                         self.borrows.remove(index);
                         if self.borrows.is_empty() { self.current = self.permanent; }
                     }
@@ -162,6 +166,9 @@ impl Resource {
             }
             _ => Err("transfer-type"),
         }
+    }
+    fn snapshot_hold(&self) -> bool {
+        matches!(self.borrows.as_slice(), [Borrow { id: BorrowId::Snapshot, .. }])
     }
 }
 
@@ -517,6 +524,10 @@ impl Modes {
         true
     }
     pub fn screen_owned(&self) -> bool { self.resources[0].current == 1 }
+    pub(crate) fn ccnc_screen_owners(&self) -> Option<(i64, i64)> {
+        let screen = &self.resources[0];
+        self.ccnc.then_some((screen.current, screen.permanent))
+    }
     fn sole_anonymous_screen_hold(&self) -> bool {
         let screen = &self.resources[0];
         screen.current == 2 && screen.permanent == 1 && !self.receiver_screen_requested &&
@@ -1081,12 +1092,19 @@ impl Modes {
                     },
                 };
                 let before = next.resources[id].clone();
+                // A camera may borrow an already receiver-owned screen (2/2). A
+                // snapshot carries no borrow IDs or release constraints, even
+                // when it echoes our own snapshot. Only changeModes can release
+                // formal holds. Continue processing unrelated audio/app rows.
+                if id == 0 && !before.borrows.is_empty() && !before.snapshot_hold() {
+                    continue;
+                }
                 next.resources[id].current = entity;
                 next.resources[id].permanent = permanent;
-                if entity == permanent || entity == 0 {
+                if id == 0 && entity == 2 && permanent == 1 {
+                    next.resources[id].record_borrow(BorrowId::Snapshot, ANYTIME);
+                } else if id == 0 || entity == permanent || entity == 0 {
                     next.resources[id].borrows.clear();
-                } else if id == 0 && entity == 2 && permanent == 1 && next.resources[0].borrows.is_empty() {
-                    next.resources[0].record_borrow(BorrowId::Anonymous, ANYTIME);
                 }
                 if next.resources[id] != before {
                     resource_changed = true;
@@ -1199,7 +1217,10 @@ impl Modes {
     pub fn request_ui(&mut self) {
         let before=self.resources[0].clone();
         crate::emit_log(&format!("MODES: requestUI before {}", self.diagnostics()));
-        let accepted = self.resources[0].take_by(1, USER_INITIATED, ANYTIME, ANYTIME);
+        // ccNC may send requestUI while the camera or parking UI still holds
+        // the screen. Wait for the last return, even for interruptible holds.
+        let accepted = (!self.ccnc || before.borrows.is_empty())
+            && self.resources[0].take_by(1, USER_INITIATED, ANYTIME, ANYTIME);
         self.track_screen_change(&before);
         crate::emit_log(&format!("MODES: requestUI local screen claim accepted={accepted} screen={}/{} audio={}/{}; receiver display unconfirmed",
             self.resources[0].current, self.resources[0].permanent, self.resources[1].current, self.resources[1].permanent));
@@ -1224,9 +1245,9 @@ impl Modes {
 
     /// #478: only the legacy ANYTIME claim can commit here. The RTSP writer
     /// commits a manual priority-500 claim when the first byte is written.
-    pub(crate) fn claim_ccnc_screen(&mut self, manual: bool) -> Option<i64> {
+    pub(crate) fn claim_ccnc_screen(&mut self) -> Option<i64> {
         if self.screen_owned() || self.revision != 0 || self.receiver_screen_requested { return None; }
-        if manual && !self.resources[0].borrows.is_empty() { return None; }
+        if !self.resources[0].borrows.is_empty() { return None; }
         let before = self.resources[0].clone();
         if !self.resources[0].take_by(1, ANYTIME, ANYTIME, ANYTIME) { return None; }
         self.track_screen_change(&before);
@@ -1322,9 +1343,20 @@ mod tests {
     fn ccnc_startup_does_not_steal_a_reasserted_screen_take() {
         let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
         assert!(m.change(&Value::dict(vec![("resources", Value::array(vec![resource(1,1)]))])));
-        assert_eq!(m.claim_ccnc_screen(true), None);
+        assert_eq!(m.claim_ccnc_screen(), None);
         assert!(!m.screen_owned());
         assert!(!m.audio_owned());
+    }
+
+    #[test]
+    fn ccnc_startup_waits_for_initial_camera_even_when_interruptible() {
+        let info = Value::dict(vec![("modes", change(1, 3))]);
+        let mut m = Modes::ccnc_initial(&info, true);
+        assert_eq!(m.claim_ccnc_screen(), None);
+        assert!(!m.claim_startup_500());
+        assert!(!m.screen_owned());
+        assert!(m.change(&change(1, 4)));
+        assert!(m.screen_owned());
     }
 
     fn resource(id: i64, transfer: i64) -> Value {
@@ -1954,6 +1986,85 @@ mod tests {
     }
 
     #[test]
+    fn ccnc_snapshot_cannot_release_camera_or_parking_even_when_receiver_already_owned_screen() {
+        for receiver_owner in [true, false] {
+            let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
+            if receiver_owner { assert!(m.change(&change(1, 1))); }
+            else { assert!(m.claim_ccnc_screen().is_some()); }
+            assert!(m.change(&resources(vec![camera_borrow(NEVER), held(1, Value::str("park"))])));
+            let before = m.resources[0].clone();
+            let audio_gen = Default::default();
+            let echo = Value::dict(vec![("type", Value::str("modesChanged")), ("params", m.snapshot())]);
+            m.response(&echo, &audio_gen).unwrap();
+            assert_eq!(m.resources[0], before);
+            let stale = Value::dict(vec![("type", Value::str("modesChanged")), ("params", resources(vec![
+                Value::dict(vec![("resourceID", Value::int(1)), ("entity", Value::int(1)), ("permanentEntity", Value::int(1))]),
+                Value::dict(vec![("resourceID", Value::int(2)), ("entity", Value::int(1)), ("permanentEntity", Value::int(1))]),
+            ]))]);
+            m.response(&stale, &audio_gen).unwrap();
+            assert!(m.audio_owned());
+            assert_eq!(m.resources[0], before);
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(!m.screen_owned());
+            assert!(m.change(&change(1, 4)));
+            m.request_ui();
+            assert!(!m.screen_owned());
+            assert!(m.change(&resources(vec![named(1, 4, Value::str("park"))])));
+            m.request_ui();
+            assert!(m.screen_owned());
+        }
+    }
+
+    #[test]
+    fn ccnc_ui_waits_for_both_interruptible_holds_in_either_return_order() {
+        for receiver_owner in [true, false] {
+            for camera_first in [true, false] {
+                let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
+                if !receiver_owner { assert!(m.claim_ccnc_screen().is_some()); }
+                let parking = |transfer| named(1, transfer, Value::str("park"));
+                assert!(m.change(&resources(vec![camera_borrow(USER_INITIATED), parking(3)])));
+                let grant = m.screen_grant_generation();
+                let returns = if camera_first { [resource(1, 4), parking(4)] } else { [parking(4), resource(1, 4)] };
+                for release in returns {
+                    let before = m.resources[0].clone();
+                    m.receiver_request_ui_at(std::time::Instant::now());
+                    m.request_ui();
+                    assert_eq!(m.resources[0], before);
+                    assert_eq!(m.screen_grant_generation(), grant);
+                    assert!(m.change(&resources(vec![release])));
+                }
+                assert_eq!(m.screen_owned(), !receiver_owner);
+                m.request_ui();
+                assert!(m.screen_owned());
+            }
+        }
+    }
+
+    #[test]
+    fn ccnc_inferred_borrow_returns_by_snapshot_or_release_without_stacking_a_formal_hold() {
+        for release in 0..3 {
+            let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
+            let snapshot = |entity| Value::dict(vec![("type", Value::str("modesChanged")), ("params", resources(vec![
+                Value::dict(vec![("resourceID", Value::int(1)), ("entity", Value::int(entity)), ("permanentEntity", Value::int(1))]),
+            ]))]);
+            m.response(&snapshot(2), &Default::default()).unwrap();
+            m.receiver_request_ui_at(std::time::Instant::now());
+            assert!(m.resources[0].snapshot_hold());
+            match release {
+                0 => { m.response(&snapshot(1), &Default::default()).unwrap(); }
+                1 => assert!(m.change(&change(1, 4))),
+                _ => {
+                    assert!(m.change(&resources(vec![held(1, Value::str("camera"))])));
+                    m.response(&snapshot(1), &Default::default()).unwrap();
+                    assert!(!m.screen_owned());
+                    assert!(m.change(&resources(vec![named(1, 4, Value::str("camera"))])));
+                }
+            }
+            assert!(m.screen_owned() && m.resources[0].borrows.is_empty());
+        }
+    }
+
+    #[test]
     fn ccnc_absorbs_receiver_modes_changed_and_protects_other_profiles_and_active_call() {
         let take_screen = Value::dict(vec![
             ("type", Value::str("modesChanged")),
@@ -1976,7 +2087,7 @@ mod tests {
 
         // ccNC absorbs screen borrow + audio grant, bumps receiver_audio_generation, and preserves an active phone call.
         let mut ccnc = Modes::ccnc_initial(&Value::dict(vec![]), true);
-        ccnc.claim_ccnc_screen(false);
+        ccnc.claim_ccnc_screen();
         assert!(ccnc.screen_owned());
         ccnc.set_phone_entity(1);
         let audio_gen = std::sync::atomic::AtomicU64::new(0);

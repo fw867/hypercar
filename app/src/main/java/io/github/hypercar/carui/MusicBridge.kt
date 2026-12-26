@@ -16,6 +16,9 @@ import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import android.provider.Settings
@@ -24,6 +27,8 @@ import androidx.core.app.NotificationManagerCompat
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.EngineCallbackGate
+import io.github.hypercar.shizuku.ExecResult
+import io.github.hypercar.shizuku.ShellDispatchCancelled
 import io.github.hypercar.shizuku.ShizukuTools
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -89,6 +94,33 @@ internal fun <T : Any, K> shortVideoPauseTargets(
 
 internal fun supersedesMusicResume(selected: String, pending: String?, autoPlayPending: Boolean) =
     autoPlayPending || pending != null && pending != selected
+
+/** Capture the selection before queuing work. A user transport command supersedes autoplay. */
+internal class MusicLaunchRequest(
+    private val owner: Long, private val selection: Long, private val browser: Any?,
+    private val autoCommand: Long? = null,
+) {
+    fun matches(engine: Long, revision: Long, scope: Any?, command: Long, taken: Boolean): Boolean =
+        owner == engine && selection == revision && browser === scope &&
+            (autoCommand == null || owner != 0L && !taken && autoCommand == command)
+}
+
+// The package lock must outlive the receipt, even when the request itself was cancelled.
+internal suspend fun musicStartResult(pkg: String, execute: suspend () -> ExecResult): Result<ExecResult> {
+    val result = runCatching { execute() }
+    val error = result.exceptionOrNull()
+    if (result.getOrNull()?.unconfirmed == true || error is ShellDispatchCancelled) {
+        MusicApps.noteUnconfirmedLaunch(pkg)
+    }
+    if (error is ShellDispatchCancelled) throw error.cancellation
+    if (error is CancellationException) throw error
+    return result
+}
+
+// A failed pre-dispatch check can be retried. A lost receipt cannot. Looking up the
+// player can suspend, so a reconnect or a change of player must invalidate that lookup.
+internal suspend fun canRetryMusicLaunch(result: ExecResult?, current: () -> Boolean, running: suspend () -> Boolean) =
+    result != null && !result.ok && !result.unconfirmed && current() && !running() && current()
 
 // Browsing a projected player is not a request to stop the current song.
 internal fun pausePreviousPlayer(launchOnPhone: Boolean, automatic: Boolean, state: Int?) =
@@ -267,6 +299,7 @@ class MusicNotificationListener : NotificationListenerService() {
                 it.key == dialerCall.value?.popup?.id) refreshDialerCall()
             io.github.hypercar.navigation.AmapNavigation.posted(it)
             io.github.hypercar.navigation.GoogleNavigation.posted(this, it)
+            io.github.hypercar.navigation.BaiduNavigation.posted(it)
         }
     }
 
@@ -286,12 +319,17 @@ class MusicNotificationListener : NotificationListenerService() {
             if (it.key == dialerCall.value?.popup?.id) refreshDialerCall()
             io.github.hypercar.navigation.AmapNavigation.removed(it)
             io.github.hypercar.navigation.GoogleNavigation.removed(it)
+            io.github.hypercar.navigation.BaiduNavigation.removed(it)
         }
     }
 
     private fun replayNavigation() {
-        runCatching { activeNotifications?.let(io.github.hypercar.navigation.AmapNavigation::activeSnapshot) }
-        runCatching { activeNotifications?.let { io.github.hypercar.navigation.GoogleNavigation.activeSnapshot(this, it) } }
+        val baidu = io.github.hypercar.navigation.BaiduNavigation.display()
+        runCatching { activeNotifications }.getOrNull()?.let { notices ->
+            runCatching { io.github.hypercar.navigation.AmapNavigation.activeSnapshot(notices) }
+            runCatching { io.github.hypercar.navigation.GoogleNavigation.activeSnapshot(this, notices) }
+            if (baidu != null) runCatching { io.github.hypercar.navigation.BaiduNavigation.activeSnapshot(baidu, notices) }
+        }
         refreshDialerCall()
         refreshWechatCall()
     }
@@ -349,6 +387,7 @@ class MusicNotificationListener : NotificationListenerService() {
         publishDialerCall(null)
         io.github.hypercar.navigation.AmapNavigation.listenerDisconnected()
         io.github.hypercar.navigation.GoogleNavigation.listenerDisconnected()
+        io.github.hypercar.navigation.BaiduNavigation.clear()
     }
 
     companion object {
@@ -356,6 +395,18 @@ class MusicNotificationListener : NotificationListenerService() {
         // Keep the system-granted listener separate from optional media work. requestUnbind
         // during an idle callback can race requestRebind and leave a bound but idle service.
         @Volatile private var connected: MusicNotificationListener? = null
+        internal fun refreshBaiduNavigation() {
+            val listener = connected ?: return
+            val binding = io.github.hypercar.navigation.BaiduNavigation.display() ?: return
+            main.post {
+                if (connected !== listener || !shouldListen() ||
+                    binding !== io.github.hypercar.navigation.BaiduNavigation.display()) return@post
+                runCatching {
+                    listener.activeNotifications?.let { io.github.hypercar.navigation.BaiduNavigation.activeSnapshot(binding, it) }
+                }
+            }
+        }
+
         private var lastDisconnectedSyncDiag: String? = null
         private var lastDisconnectedSyncDiagAt = 0L
         private val mutableDialerCall = MutableStateFlow<DialerCallNotification?>(null)
@@ -823,6 +874,7 @@ object MusicBridge {
             // 而 resumeAfterReconnect() 又因为没有会话直接 return，结果永远不拉。
             // 现在只要「开了自动播放」就执行；resumePackage 只作为 pkg 的兜底来源。
             if (autoPlayPending && CarUiSettings.autoPlayOnConnect) {
+                val command = playbackCommand.get()
                 val pkg = CarUiSettings.defaultMusicPackage.takeIf { it.isNotBlank() }
                     ?: preferredPackage ?: resumePackage ?: controller?.packageName
                 if (pkg != null) {
@@ -838,11 +890,11 @@ object MusicBridge {
                     // 这里主动启动默认音乐 App，再等它的会话出现（15s 超时）。
                     if (ctx != null && controller?.packageName != pkg) {
                         // 异步拉起（Shizuku exec 是挂起函数，不能占住音乐线程）
-                        val revision = packageSwitchRevision.get()
+                        val request = MusicLaunchRequest(playbackEngine, packageSwitchRevision.get(), browserScope, command)
                         launchScope.launch {
                             val r = runCatching {
-                                MusicApps.withLaunchLock(pkg) { launchMusicApp(ctx, pkg, revision) }
-                            }.getOrElse { "err" }
+                                MusicApps.withLaunchLock(pkg) { launchMusicApp(ctx, pkg, request) }
+                            }.getOrElse { if (it is CancellationException) throw it else "err" }
                             HyperCarRepo.log("MUSIC: 自动播放 → 拉起 $pkg（$r）")
                         }
                     }
@@ -884,8 +936,10 @@ object MusicBridge {
             val intent = ctx?.packageManager?.getLaunchIntentForPackage(pkg)
             val comp = intent?.component
             if (io.github.hypercar.shizuku.ShizukuTools.isReady && comp != null) {
-                runCatching {
-                    io.github.hypercar.shizuku.ShizukuTools.exec("am force-stop $pkg", 6_000)
+                val stopped = ShizukuTools.exec("am force-stop $pkg", 6_000)
+                if (!stopped.ok) {
+                    HyperCarRepo.log("MUSIC: 手机屏幕切换取消 $pkg stopExit=${stopped.code} unconfirmed=${stopped.unconfirmed}")
+                    return@launch
                 }
                 val r = runCatching {
                     io.github.hypercar.shizuku.ShizukuTools.exec(
@@ -914,34 +968,47 @@ object MusicBridge {
         }.getOrDefault(false)
     }
 
-    private suspend fun launchMusicApp(ctx: Context, pkg: String, revision: Long): String {
-        fun current() = packageSwitchRevision.get() == revision && !MediaCardProjection.ownsPlayer(pkg)
+    private fun launchCurrent(request: MusicLaunchRequest, pkg: String) =
+        request.matches(playbackEngine, packageSwitchRevision.get(), browserScope, playbackCommand.get(),
+            receiverAudioTake?.invoke() == true) && !MediaCardProjection.ownsPlayer(pkg)
+
+    private suspend fun launchMusicApp(ctx: Context, pkg: String, request: MusicLaunchRequest): String {
+        val grant = ShizukuTools.currentGrant
+        fun current() = launchCurrent(request, pkg) && (grant == null || grant === ShizukuTools.currentGrant)
+        suspend fun canRetry(result: ExecResult?) = canRetryMusicLaunch(result, ::current) { packageRunning(ctx, pkg) }
         if (!current()) return "cancelled"
+        if (!MusicApps.canColdStart(pkg)) return "previous-launch-unconfirmed"
         if (packageRunning(ctx, pkg)) return "already-running"
         if (!current()) return "cancelled"
         val intent = runCatching { ctx.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
             ?: return "no-launch-intent"
         val comp = intent.component
-        if (comp != null && io.github.hypercar.shizuku.ShizukuTools.isReady) {
+        if (comp != null && grant != null) {
             // ① 复用/新建一块不可见虚显（1080×1920：窗口越小播放器解码的封面越小、显得模糊）
-            val dId = ensureIdleDisplay(ctx)
+            // Different players have separate launch locks but share the same idle display.
+            val dId = idleCreation.withLock {
+                if (!current()) return "cancelled"
+                ensureIdleDisplay(ctx)
+            }
             if (!current()) return "cancelled"
             if (dId > 0) {
-                val r = runCatching {
-                    io.github.hypercar.shizuku.ShizukuTools.exec(
-                        "am start -W -n ${comp.flattenToShortString()} --display $dId", 8_000, ::current)
+                val reader = idleReader ?: return "cancelled"
+                fun sameDisplay() = liveIdleDisplay(ctx) == dId && idleReader === reader && current()
+                val r = musicStartResult(pkg) {
+                    ShizukuTools.execLaunch(
+                        "am start -W -n ${comp.flattenToShortString()} --display $dId", 8_000, ::sameDisplay)
                 }.getOrNull()
                 if (r != null && r.ok) return "display-$dId"
-                if (r == null || r.code < 0 || !current() || packageRunning(ctx, pkg)) return "display-start-unconfirmed"
+                if (!canRetry(r) || !sameDisplay()) return "display-start-unconfirmed"
                 HyperCarRepo.log("MUSIC: 虚显 $dId 启动失败（${r?.err?.take(80)}），回退普通启动")
             }
             // ② 虚显不可用 → 退回普通 am start（会短暂跳到前台）
-            val r = runCatching {
-                io.github.hypercar.shizuku.ShizukuTools.exec(
+            val r = musicStartResult(pkg) {
+                ShizukuTools.execLaunch(
                     "am start -W -n ${comp.flattenToShortString()}", 8_000, ::current)
             }.getOrNull()
             if (r != null && r.ok) return "am-start-ok(前台)"
-            if (r == null || r.code < 0 || !current() || packageRunning(ctx, pkg)) return "start-unconfirmed"
+            if (!canRetry(r)) return "start-unconfirmed"
         }
         if (!current()) return "cancelled"
         return runCatching {
@@ -959,7 +1026,8 @@ object MusicBridge {
         val display = ctx.getSystemService(android.hardware.display.DisplayManager::class.java)?.getDisplay(id)
         return if (display?.isValid == true && display.name == IDLE_DISPLAY_NAME) id else -1
     }
-    private var idleReader: android.media.ImageReader? = null
+    private val idleCreation = Mutex()
+    @Volatile private var idleReader: android.media.ImageReader? = null
 
     private const val MUSIC_DISPLAY_W = 1080
     private const val MUSIC_DISPLAY_H = 1920
@@ -1217,10 +1285,11 @@ object MusicBridge {
 
     fun selectPackage(context: Context, packageName: String, launchOnPhone: Boolean = true, automatic: Boolean = false) {
         if (packageName.isBlank()) return
+        val owner = playbackEngine
         val browser = browserScope
         if (browser != null && Looper.myLooper() != main.looper) {
             main.post {
-                if (browserScope === browser) selectPackage(context, packageName, launchOnPhone, automatic)
+                if (browserScope === browser && playbackEngine == owner) selectPackage(context, packageName, launchOnPhone, automatic)
             }
             return
         }
@@ -1257,15 +1326,15 @@ object MusicBridge {
         val intent = if (launchOnPhone) context.packageManager.getLaunchIntentForPackage(packageName) else null
         if (intent != null) {
             val component = intent.component
+            val request = MusicLaunchRequest(owner, switchRevision, browser)
             launchScope.launch {
                 MusicApps.withLaunchLock(packageName) {
-                    fun current() = packageSwitchRevision.get() == switchRevision &&
-                        !MediaCardProjection.ownsPlayer(packageName)
-                    if (!current()) return@withLaunchLock
+                    fun current() = launchCurrent(request, packageName)
+                    if (!current() || !MusicApps.canColdStart(packageName)) return@withLaunchLock
                     if (packageRunning(context, packageName) || !current()) return@withLaunchLock
                     if (component != null && ShizukuTools.isReady) {
                         val cmd = "am start -W -n ${component.flattenToShortString()} --display 0"
-                        val result = runCatching { ShizukuTools.exec(cmd, 4_000, ::current) }
+                        val result = musicStartResult(packageName) { ShizukuTools.execLaunch(cmd, 4_000, ::current) }
                         if (current()) {
                             HyperCarRepo.log("MUSIC: launch app=$packageName via=shell code=${result.getOrNull()?.code} error=${result.exceptionOrNull()?.javaClass?.simpleName}")
                         }

@@ -2657,6 +2657,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn late_eak_write_cannot_complete_a_reused_ticket_after_link_reset() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 807;
+        set_handoff_session(id);
+        let retry = |generation, ticket| WriteStart {
+            id, generation, ticket, startup_detect: false, syn_ack: false, hud_start: None,
+            first_write_deadline: 0, live_first: false, hud_replay: None,
+        };
+        // Leave one completion unread and another write in progress across the reset.
+        assert_eq!(retry(0, -3).try_first_write(1, || Ok(1)).unwrap().unwrap(), 1);
+        let old = retry(0, -4);
+        assert_eq!(old.try_first_write(3, || Ok(1)).unwrap().unwrap(), 1);
+        cancel_pending_start(id, 0, 4);
+        cancel_pending_start(id, 0, 4);
+        assert!(mark_ready_generation(id, Some(0), false));
+        let current = retry(1, -4);
+        assert_eq!(current.try_first_write(3, || Ok(1)).unwrap().unwrap(), 1);
+        old.finish_tracked(3, 1, || std::future::ready(Ok(())), |_| Ok(2)).await.unwrap();
+        cancel_pending_start(id, 0, 4);
+        cancel_pending_start(id, 1, 4);
+        assert!(take_write_completions(id, 0).is_empty());
+        assert!(take_write_completions(id, 1).is_empty());
+        current.finish_tracked(3, 1, || std::future::ready(Ok(())), |_| Ok(2)).await.unwrap();
+        cancel_pending_start(id, 1, 4);
+        let written = take_write_completions(id, 1);
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0], 4);
+        assert!(written[1] >= 0);
+        assert!(take_write_completions(id, 1).is_empty());
+        clear_handoff(id);
+    }
+
+    #[tokio::test]
     async fn enqueue_snapshots_only_the_syn_ack_whose_final_byte_has_been_written() {
         let _guard = OUTPUT_TEST_LOCK.lock();
         let id = 781;

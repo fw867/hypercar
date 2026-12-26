@@ -25,6 +25,15 @@ import java.util.Locale
  *  9. AirPlay 主会话 —— 由上层（Rust 核心层）接管，iAP2 只负责产出端点
  */
 object Iap2MessageIds {
+    // Bluetooth OOB pairing is observed only. No exchange is initiated or answered.
+    const val START_OOB_BT_PAIRING = 0x00B0 // phone -> accessory
+    const val OOB_BT_PAIRING_ACCESSORY_INFORMATION = 0x00B1 // accessory -> phone
+    const val OOB_BT_PAIRING_LINK_KEY_INFORMATION = 0x00B2 // phone -> accessory
+    const val OOB_BT_PAIRING_COMPLETION_INFORMATION = 0x00B3 // accessory -> phone
+    const val STOP_OOB_BT_PAIRING = 0x00B4 // phone -> accessory
+
+    fun isOob(messageId: Int) = messageId in START_OOB_BT_PAIRING..STOP_OOB_BT_PAIRING
+
     // ---- 识别（Identification）----
     const val START_IDENTIFICATION = 0x1D00 // 手机 → 配件
     const val IDENTIFICATION_INFORMATION = 0x1D01 // 配件 → 手机
@@ -94,8 +103,20 @@ object Iap2MessageIds {
     const val EA_CLOSE_SESSION = 0xEA01 // 手机 → 配件
     const val EA_SESSION_STATUS = 0xEA03 // 配件 → 手机
 
+    // Unsolicited control messages should never trigger a pairing or credential dump.
+    internal fun sensitiveBody(id: Int): Boolean =
+        isOob(id) || id == IDENTIFICATION_INFORMATION ||
+            id in MFI_REQUEST_CERTIFICATE..ACCESSORY_AUTHENTICATION_SERIAL_NUMBER ||
+            id == CARPLAY_START_SESSION || id == ACCESSORY_WIFI_CONFIGURATION ||
+            id in 0x4154..0x4156 || id in 0xfffa..0xfffc
+
     fun nameOf(messageId: Int): String =
         when (messageId) {
+            START_OOB_BT_PAIRING -> "StartOOBBTPairing"
+            OOB_BT_PAIRING_ACCESSORY_INFORMATION -> "OOBBTPairingAccessoryInformation"
+            OOB_BT_PAIRING_LINK_KEY_INFORMATION -> "OOBBTPairingLinkKeyInformation"
+            OOB_BT_PAIRING_COMPLETION_INFORMATION -> "OOBBTPairingCompletionInformation"
+            STOP_OOB_BT_PAIRING -> "StopOOBBTPairing"
             0x4c00 -> "StartMediaLibraryInformation"
             0x4c01 -> "MediaLibraryInformation"
             0x4c02 -> "StopMediaLibraryInformation"
@@ -223,6 +244,8 @@ object Iap2Messages {
         internal val id9U12: Boolean = false,
         internal val consistentIdentityFields: Boolean = true,
         internal val bluetoothComponents: Map<Int, String> = emptyMap(),
+        // Preserve an explicitly empty list for diagnostics without changing the legacy handshake.
+        internal val declaredSendIds: Set<Int>? = sendIds,
     ) {
         /** 车机是否声明会发某消息；null = 未提供清单（未知）。 */
         fun declaresSend(messageId: Int): Boolean? = sendIds?.contains(messageId)
@@ -342,6 +365,7 @@ object Iap2Messages {
             sendIds = sendIds,
             receiveIds = receiveIds,
             acceptsRouteGuidance = routeGuidance,
+            declaredSendIds = sendDeclaration,
             declaredReceiveIds = declaredReceiveIds,
             locationNmeaTypes = locationTypes,
             guidanceTextLimits = if (whole) guidanceTextLimits(params) else emptyMap(),

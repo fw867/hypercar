@@ -155,11 +155,13 @@ Test Wi-Fi Direct, phone preview touch, vehicle Bluetooth audio, and projection 
 
 | What you want to see | Requirements and setup |
 |---|---|
-| **Amap on the cluster** | The receiver must offer a CarPlay map display. The map fills the declared viewing area. Turn prompts and ETA stay in the safe area. Select Amap when using the HyperCar interface. |
+| **Cluster map with the HyperCar interface** | The receiver must offer a CarPlay map display. Start Shizuku, authorize HyperCar and select Amap, Amap Auto or Baidu Maps. Turn prompts and ETA stay in the safe area. |
 | **Cluster maps from CarWith, Car+, or system CarLife+** | Disconnect, start Shizuku, and authorize HyperCar. Enable **Instrument cluster map** under **Settings → Display and sound → Projection source**, then reconnect. The switch defaults to on for CarWith and Car+ and off for system CarLife+. System CarLife+ needs a separate Amap window. |
 | **Turn instructions on the HUD or cluster** | The head unit must subscribe to navigation data. The source must supply the current maneuver, remaining trip distance, and ETA. Turn guidance and the full map can work independently. |
 
-If HyperCar cannot verify the Amap window, it skips capture to avoid using the phone’s main display. BMW ID8.5 owners have reported both cluster maps and HUD directions in the vehicle. DiPlay has been tested with a secondary display and turn data subscriptions. Car+ updates at intersections and system CarLife+ display support still need testing on individual phones. [Navigation and cluster details](docs/NAVIGATION.md)
+**Baidu Maps support is experimental.** Xiaomi CarWith can supply the cluster map from a dedicated Baidu Maps window. Only the HyperCar interface uses Baidu notifications for HUD directions. Allow driving notifications in Baidu Maps and grant HyperCar notification access. HyperCar can supplement a turn notification with trip details from the matching projected map window. The cluster map works independently when the turn or trip details are missing. Vehicle testing is still pending.
+
+If HyperCar cannot verify the map window, it skips capture to avoid using the phone’s main display. BMW ID8.5 owners have reported both cluster maps and HUD directions in the vehicle. DiPlay has been tested with a secondary display and turn data subscriptions. Car+ updates at intersections and system CarLife+ display support still need testing on individual phones. [Navigation and cluster details](docs/NAVIGATION.md)
 
 ### Calls and voice
 

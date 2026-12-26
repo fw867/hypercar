@@ -22,6 +22,7 @@ mod audio_selfcheck;
 mod audio_metrics;
 mod realtime_flush;
 mod audio_pacing;
+mod audio_thread;
 mod media_log;
 mod async_logger;
 mod audio_resample;
@@ -193,6 +194,7 @@ static TOUCH_LISTENER: RwLock<Option<GlobalRef>> = RwLock::new(None);
 
 struct EngineHandle {
     receiver_audio_generation: Arc<std::sync::atomic::AtomicU64>,
+    playback_fence: Arc<audio_resource::PlaybackFence>,
     voice_input: voice_key::Input,
     shutdown: Arc<shutdown::EngineShutdown>,
     abort: tokio::task::AbortHandle,
@@ -1214,6 +1216,8 @@ fn native_start_impl(
     let engine_pipeline = pipeline.clone();
     let receiver_audio_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let generation_for_engine = receiver_audio_generation.clone();
+    let playback_fence = Arc::new(audio_resource::PlaybackFence::default());
+    let fence_for_engine = playback_fence.clone();
     let shutdown = Arc::new(shutdown::EngineShutdown::new());
 
     let stop_run = shutdown.clone();
@@ -1238,6 +1242,7 @@ fn native_start_impl(
             touch_size_engine,
             engine_pipeline,
             generation_for_engine,
+            fence_for_engine,
         )
         .await;
         if let Err(e) = &result {
@@ -1261,6 +1266,7 @@ fn native_start_impl(
     *ENGINE.lock() = Some(EngineHandle {
         ringtone,
         receiver_audio_generation,
+        playback_fence,
         voice_input,
         shutdown,
         abort,
@@ -1456,7 +1462,7 @@ fn navigation_audio_format(rate:jint,channels:jint,samples:Option<usize>)->Optio
 fn navigation_audio_event(rate:jint,channels:jint,pcm:Option<&[i16]>)->Option<engine::SourceEvent> {
     let (rate,channels)=navigation_audio_format(rate,channels,pcm.map(<[i16]>::len))?;
     Some(match pcm {
-        None=>engine::SourceEvent::AudioInit{tts:true,rate,channels},
+        None=>engine::SourceEvent::audio_init(true, rate, channels),
         Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),capture_nanos:None,media_lane:None,tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
     })
 }
@@ -1512,7 +1518,7 @@ mod navigation_audio_jni_tests {
         assert_eq!(navigation_audio_format(48000,2,None),Some((48000,2)));
     }
     #[test] fn navigation_events_preserve_pcm_and_use_only_the_tts_lane() {
-        assert!(matches!(navigation_audio_event(48000,2,None),Some(engine::SourceEvent::AudioInit{tts:true,rate:48000,channels:2})));
+        assert!(matches!(navigation_audio_event(48000,2,None),Some(engine::SourceEvent::AudioInit{tts:true,rate:48000,channels:2,..})));
         assert!(matches!(navigation_audio_event(16000,1,Some(&[1,-2])),Some(engine::SourceEvent::AudioData{tts:true,rate:16000,channels:1,data,..}) if data==[1,0,254,255]));
         assert!(navigation_audio_event(48000,2,Some(&[1])).is_none());
     }
@@ -1559,10 +1565,14 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetCarR
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyMediaPlayback(
     _env: JNIEnv, _class: JClass, playing: jboolean,
 ) -> jboolean {
-    ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested()
-        && h.source_tx.send(engine::SourceEvent::PhoneMediaPlayback {
-            playing: playing == JNI_TRUE, at: std::time::Instant::now(),
-        }).is_ok()) as jboolean
+    ENGINE.lock().as_ref().is_some_and(|h| {
+        if h.shutdown.requested() { return false; }
+        let at = std::time::Instant::now();
+        let playing = playing == JNI_TRUE;
+        // Do not wait for the video/PCM dispatcher before invalidating an in-flight claim.
+        if !playing { h.playback_fence.pause(at); }
+        h.source_tx.send(engine::SourceEvent::PhoneMediaPlayback { playing, at }).is_ok()
+    }) as jboolean
 }
 
 #[no_mangle]

@@ -7,12 +7,17 @@ internal object NotificationTrip {
     private val amap = Regex(
         """^(?:全程)?剩余\s*$amount\s*[，,、]\s*预计(?:还需)?\s*(?:(?<hours>\d{1,2})\s*小时\s*)?(?:(?<minutes>\d{1,3})\s*分钟)?\s*(?:到达)?[。]?$""",
     )
+    private val baidu = Regex(
+        """^(?:剩余\s*)?$amount\s*[，,、·\s]\s*(?:预计(?:还需)?\s*)?(?:(?<hours>\d{1,2})\s*小时\s*)?(?:(?<minutes>\d{1,3})\s*分钟?)?\s*(?:到达)?[。]?$""",
+    )
     private val google = Regex(
         """^(?:(?<hours>\d{1,2})\s*(?:h|hr|hrs|hours?)\s*)?(?:(?<minutes>\d{1,3})\s*(?:min|mins|minutes?))?\s*[·•]\s*$amount\s*[·•]\s*(?:Arrive\s+)?(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?$""",
         RegexOption.IGNORE_CASE,
     )
 
     fun amap(cue: NavigationCue, texts: List<String>, posted: Long) = apply(cue, texts, posted, amap)
+    fun baidu(cue: NavigationCue, texts: List<String>, posted: Long) =
+        apply(cue, texts, posted, baidu).takeUnless { (it.remainingTimeSeconds ?: 0) > 86_400 } ?: cue
     fun google(cue: NavigationCue, texts: List<String>, posted: Long) = apply(cue, texts, posted, google)
 
     private fun apply(cue: NavigationCue, texts: List<String>, posted: Long, pattern: Regex): NavigationCue {

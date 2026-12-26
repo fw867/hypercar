@@ -12,8 +12,10 @@ import java.net.URLEncoder
 
 // Keep recent failures even when a long startup would exhaust the Issue body.
 // Collect actual observations only. Absence of a log entry is not a timeout.
-internal fun feedbackExcerpt(lines: List<String>): String {
-    if (lines.isEmpty()) return ""
+internal fun feedbackExcerpt(recent: List<String>): String {
+    if (recent.isEmpty()) return ""
+    // Select the tail after redaction. Truncating first could remove the marker but leave its bytes.
+    val lines = recent.map(::redactIap2Log)
     val stages = linkedMapOf<String, Int>()
     val markers = listOf("CORE-OWNER: start", "CARWITH-HS: waiting", "CARWITH-START: stage=channels_ready",
         "CARWITH-START: stage=video_start_written", "CARWITH-START: stage=video_packet",

@@ -1,5 +1,8 @@
 package io.github.hypercar.carui
 
+import io.github.hypercar.shizuku.ExecResult
+import io.github.hypercar.shizuku.ShellDispatchCancelled
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -144,6 +147,59 @@ class MusicCardModeTest {
         assertTrue(handoffs.owns(pkg))
         next.ownerAlive = { false }
         assertFalse(handoffs.owns(pkg))
+    }
+
+    @Test fun timedOutStartPreventsAQueuedSecondColdLaunchButLeavesOtherPlayersAvailable() = runTest {
+        val first = "com.spotify.music"
+        val dispatched = CompletableDeferred<Unit>()
+        val timeout = CompletableDeferred<Unit>()
+        var starts = 0
+        val auto = launch {
+            MusicApps.withLaunchLock(first) {
+                musicStartResult(first) {
+                    starts++
+                    dispatched.complete(Unit)
+                    timeout.await()
+                    ExecResult(-1, "", "timeout", unconfirmed = true)
+                }
+            }
+        }
+        dispatched.await()
+        val card = launch {
+            MusicApps.withLaunchLock(first) {
+                if (MusicApps.canColdStart(first)) starts++
+            }
+        }
+        yield()
+        timeout.complete(Unit)
+        auto.join()
+        card.join()
+        assertEquals(1, starts)
+        MusicApps.withLaunchLock("com.luna.music") { assertTrue(MusicApps.canColdStart("com.luna.music")) }
+    }
+
+    @Test fun repeatedChecksCannotExtendTheColdStartDeadline() = runTest {
+        val player = "ru.yandex.music"
+        MusicApps.withLaunchLock(player) {
+            MusicApps.noteUnconfirmedLaunch(player, 1_000L)
+            assertFalse(MusicApps.canColdStart(player, 1_000L))
+            assertFalse(MusicApps.canColdStart(player, 3_000_000_999L))
+            assertTrue(MusicApps.canColdStart(player, 3_000_001_000L))
+        }
+    }
+
+    @Test fun onlyCancellationAfterDispatchBlocksAnotherStartAndPreservesTheOriginalCancellation() = runTest {
+        val player = "cmccwm.mobilemusic"
+        val cancelled = CancellationException("caller left")
+        MusicApps.withLaunchLock(player) {
+            for (sent in listOf(false, true)) {
+                val thrown = runCatching {
+                    musicStartResult(player) { throw if (sent) ShellDispatchCancelled(cancelled) else cancelled }
+                }.exceptionOrNull()
+                assertSame(cancelled, thrown)
+                assertEquals(!sent, MusicApps.canColdStart(player))
+            }
+        }
     }
 
     @Test fun autoPlayAndCardCannotSimultaneouslyColdStartTheSamePlayer() = runTest {
