@@ -134,6 +134,8 @@ private fun CarHomeContent(
     // reset() clears limitedUI before the old home window finishes closing.
     // Never interpret that reset as permission to open a video in this window.
     val homeSession = remember { receiver.session }
+    val immersive = remember { CarUiCaster.immersiveDesktop }
+    var manuallyCollapsed by remember(homeSession) { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     LaunchedEffect(receiver.phoneFocus) {
         if (receiver.phoneFocus == false) {
@@ -256,6 +258,24 @@ private fun CarHomeContent(
     val projectionInteractive = projection?.allowsInteraction(limits) == true &&
         (!projectionInMusicCard || !limits.musicLists)
     val restrictedVideo = projectedApp?.let { limits.restrictsVideo(it.packageName, projectionInMusicCard) } == true
+    var musicPicker by remember(receiver.session) { mutableStateOf(destination == CarUiDestination.MUSIC) }
+    val badgeEnabled = immersive && receiver.session == homeSession && CarUiSettings.navigationMusicCard
+    val guidance = if (badgeEnabled) activeDesktopGuidance() else null
+    val fold = remember(guidance) { guidance?.let { GuidanceFold() } }
+    val nativeCard = projectionOwner == null && !musicPicker
+    val mapVisible = !apps && !settings && !about && (destination == null || destination == CarUiDestination.MAPS)
+    // Guidance can fold the native card automatically. In cruise only a user action folds it.
+    if (fold != null && nativeCard && mapVisible && !manuallyCollapsed && music.hasNavigationTrack()) {
+        LaunchedEffect(fold) { fold.onPlayback() }
+    }
+    val collapsed = fold?.collapsed(manuallyCollapsed, nativeCard) ?: manuallyCollapsed
+    fun setPaneCollapsed(value: Boolean) {
+        fold?.onUserAction()
+        manuallyCollapsed = value
+    }
+    LaunchedEffect(collapsed) {
+        if (immersive) CarUiCaster.cancelHomeLayoutTouches()
+    }
     fun ownsMusicCard() = selection === presentedSelection && projectionOwner === currentOwner &&
         CarReceiverUi.state.value.session == receiver.session
     fun selectProjection(next: MusicApps.Entry?, inMusicCard: Boolean = false) {
@@ -280,6 +300,8 @@ private fun CarHomeContent(
     }
     fun returnHome() {
         if (!ownsMusicCard()) return
+        // Returning from settings must also preserve a manually folded card in cruise.
+        if (!immersive || !(apps || settings || about)) setPaneCollapsed(false)
         CarReceiverUi.showDestination(null)
         apps = false
         settings = false
@@ -296,8 +318,12 @@ private fun CarHomeContent(
         apps = false
         settings = false
         about = false
-        selectProjection(null)
-        if (limits.blockMapApp) CarReceiverUi.showDestination(CarUiDestination.MAPS) else MapController.requestEnter()
+        if (immersive) {
+            setPaneCollapsed(true)
+        } else {
+            selectProjection(null)
+            if (limits.blockMapApp) CarReceiverUi.showDestination(CarUiDestination.MAPS) else MapController.requestEnter()
+        }
     }
     LaunchedEffect(cardMode, fixedApp) {
         // A newly selected card preference supersedes a manual card, never a fullscreen app.
@@ -341,12 +367,12 @@ private fun CarHomeContent(
             settings -> settings = false
             about -> about = false
             apps -> apps = false
+            immersive -> setPaneCollapsed(!collapsed)
             projectedApp != null && !projectionInMusicCard -> returnHome()
             projectedApp != null -> closeMusicCard()
             autoProjection != null -> dismissAutoCard()
         }
     }
-    var musicPicker by remember(receiver.session) { mutableStateOf(destination == CarUiDestination.MUSIC) }
     fun expandMusicCard() {
         if (!ownsMusicCard() || musicPicker) return
         val activeProjection = projection ?: return
@@ -380,6 +406,7 @@ private fun CarHomeContent(
             leaveVideoForMusic()
             MusicBridge.selectPackage(context, app.packageName, launchOnPhone = false)
         }
+        setPaneCollapsed(false)
         selectProjection(app, inMusicCard)
         apps = false
         settings = false
@@ -417,7 +444,8 @@ private fun CarHomeContent(
     }
     LaunchedEffect(receiver.route, host) {
         val request = receiver.route ?: return@LaunchedEffect
-        if (host.display?.displayId != CarUiCaster.currentDisplayId || !CarReceiverUi.consumeRoute(request)) return@LaunchedEffect
+        if (CarHomeWindow.current?.hosts(host) != true || !CarReceiverUi.consumeRoute(request)) return@LaunchedEffect
+        setPaneCollapsed(immersive && request.value == CarUiDestination.MAPS)
         MapController.requestExit()
         apps = false
         settings = false
@@ -434,7 +462,7 @@ private fun CarHomeContent(
         if (receiver.route != null) return@LaunchedEffect
         withFrameNanos { }
         val owner = CarHomeWindow.current ?: return@LaunchedEffect
-        if (host.display?.displayId != CarUiCaster.currentDisplayId || owner.displayId != host.display?.displayId ||
+        if (!owner.hosts(host) ||
             !CarReceiverUi.consumeFocus(request)) return@LaunchedEffect
         val applied = if (MapController.fullscreenInputActive) MapController.transferFocus(request.value) else {
             inputMode.requestInputMode(InputMode.Keyboard)
@@ -495,6 +523,18 @@ private fun CarHomeContent(
                 .width(DockSideWidth)
                 .fillMaxHeight()
         }
+            if (immersive) {
+                // Keep this slot mounted through picker, settings, app, and music changes.
+                // Reserve only the rail so native map buttons at either edge remain reachable.
+                val side = DockSideWidth + dockOuterMargin * 2
+                MapCard(Modifier.fillMaxSize().absolutePadding(
+                    left = if (!bottomDock && !dockOnRight) side else 0.dp,
+                    right = if (dockOnRight) side else 0.dp,
+                    bottom = if (bottomDock) DockBottomHeight + dockBottomMargin * 2 else 0.dp),
+                    limits.blockMapApp, embedded = true,
+                    interactive = !apps && !settings && !about &&
+                        (destination == null || destination == CarUiDestination.MAPS))
+            }
             DockItems(bottomDock,
                 dockPosition
                     .carGlass(if (bottomDock) 24.dp else 28.dp, CarGlass.Dock)
@@ -526,7 +566,9 @@ private fun CarHomeContent(
                     val mapIcon = remember(mapProvider?.packageName) {
                         mapProvider?.let { MusicApps.iconFor(context, it.packageName) }
                     }
-                    val mapActive = destination == CarUiDestination.MAPS
+                    // The immersive map is the permanent background. Only hover or live
+                    // rotary focus should outline its icon, even when the pane is folded.
+                    val mapActive = !immersive && destination == CarUiDestination.MAPS
                     val musicActive = destination == CarUiDestination.MUSIC ||
                         destination == CarUiDestination.NOW_PLAYING ||
                         (projection != null && projection.isMusicPlayer && !projectionInMusicCard)
@@ -536,6 +578,7 @@ private fun CarHomeContent(
                         bitmap = mapIcon, active = mapActive) { enterMap() }
                     DockButton(Icons.Rounded.MusicNote, musicLabel, Color(0xFF7B51EB),
                         bitmap = musicIcon, active = musicActive) {
+                        setPaneCollapsed(false)
                         leaveVideoForMusic()
                         MusicBridge.noteMusicDockClick(when {
                             limits.blockMusicApp -> "now_playing"
@@ -663,15 +706,15 @@ private fun CarHomeContent(
             }
             // Reserve the dock edge inside the receiver's safe rectangle.
             val expandedPane = projection != null && !projectionInMusicCard && !apps && !settings && !about
-            val appMargin = if (expandedPane && projectingWeChat) 0.dp else 22.dp
-            val dockInset = DockSideWidth + dockOuterMargin + if (expandedPane && projectingWeChat) 0.dp else 14.dp
+            val appMargin = if (!immersive && expandedPane && projectingWeChat) 0.dp else 22.dp
+            val dockInset = DockSideWidth + dockOuterMargin + if (!immersive && expandedPane && projectingWeChat) 0.dp else 14.dp
             Column(Modifier.fillMaxSize().absolutePadding(
                 left = if (bottomDock || dockOnRight) appMargin else dockInset,
                 right = if (!bottomDock && dockOnRight) dockInset else appMargin,
                 bottom = if (bottomDock) DockBottomHeight + dockBottomMargin else 0.dp)
-                .padding(vertical = if (expandedPane) 0.dp else cardVerticalInset)) {
+                .padding(vertical = if (expandedPane && !immersive) 0.dp else cardVerticalInset)) {
                 if (destination == CarUiDestination.MAPS) {
-                    MapCard(Modifier.weight(1f).fillMaxWidth(), limits.blockMapApp)
+                    if (!immersive) MapCard(Modifier.weight(1f).fillMaxWidth(), limits.blockMapApp)
                 } else if (destination == CarUiDestination.PHONE) {
                     ReceiverPhonePage(Modifier.weight(1f).fillMaxWidth(), dialer, limits.blockPhoneApp) { CarReceiverUi.showDestination(null) }
                 } else if (destination == CarUiDestination.MUSIC || destination == CarUiDestination.NOW_PLAYING) {
@@ -688,23 +731,23 @@ private fun CarHomeContent(
                     AppsPage(Modifier.weight(1f), mediaApps,
                         onSettings = { settings = true }, onAbout = { about = true },
                         onMapSelected = { apps = false }, onMediaSelected = { openMediaApp(it) })
-                } else if (expandedPane) {
-                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        key(projection) {
-                            ProjectedMediaPanel(
-                                projection, Modifier.fillMaxSize().clip(CardShape), interactive = projectionInteractive,
-                                hideVideo = restrictedVideo || musicStarted,
-                                showClose = !projectingWeChat,
-                            ) {
-                                if (projection.isMusicPlayer) closeMusicCard()
-                                else if (ownsMusicCard()) selectProjection(null)
-                            }
-                        }
-                    }
                 } else {
-                    HomeSplitRow(Modifier.weight(1f), safe.width, drivingArrangement.mapOnRight,
-                        map = { modifier, interactive -> MapCard(modifier, limits.blockMapApp, interactive) },
-                        music = { modifier ->
+                    val pane: @Composable (Modifier) -> Unit = { modifier ->
+                        if (expandedPane) {
+                            Box(modifier, contentAlignment = Alignment.Center) {
+                                key(projection) {
+                                    ProjectedMediaPanel(
+                                        projection, Modifier.fillMaxSize().clip(CardShape), interactive = projectionInteractive,
+                                        hideVideo = restrictedVideo || musicStarted,
+                                        showClose = immersive || !projectingWeChat,
+                                        floating = immersive,
+                                    ) {
+                                        if (projection.isMusicPlayer) closeMusicCard()
+                                        else if (ownsMusicCard()) selectProjection(null)
+                                    }
+                                }
+                            }
+                        } else {
                             MusicCard(music, musicCardApps, displayedPackage, musicLabel, musicIcon,
                                 modifier, musicPicker, ::openMusicPicker,
                                 onClosePicker = { musicPicker = false }, limits = limits, lightPhase = lightPhase,
@@ -712,7 +755,7 @@ private fun CarHomeContent(
                                 projection = cardProjection,
                                 autoProjected = autoProjection != null,
                                 onCloseProjection = { if (autoProjection != null) dismissAutoCard() else closeMusicCard() },
-                                onExpandProjection = ::expandMusicCard,
+                                onExpandProjection = if (immersive) null else ::expandMusicCard,
                                 onOpenApp = displayedApp?.takeIf { !limits.blockMusicApp }?.let { app ->
                                     { if (ownsMusicCard()) openMediaApp(app, inMusicCard = true) }
                                 },
@@ -724,15 +767,52 @@ private fun CarHomeContent(
                                         else selectMusicSource(app)
                                     }
                                 })
-                        },
-                    )
+                        }
+                    }
+                    if (immersive) {
+                        ImmersivePane(Modifier.weight(1f).fillMaxWidth(), right = !drivingArrangement.mapOnRight,
+                            collapsed = collapsed, toggle = { setPaneCollapsed(!collapsed) }, content = pane)
+                    } else if (expandedPane) {
+                        pane(Modifier.weight(1f).fillMaxWidth())
+                    } else {
+                        HomeSplitRow(Modifier.weight(1f), safe.width, drivingArrangement.mapOnRight,
+                            map = { modifier, interactive -> MapCard(modifier, limits.blockMapApp, interactive) },
+                            music = pane,
+                        )
+                    }
                 }
-                if (!expandedPane) {
+                if (!expandedPane && !immersive) {
                     Row(Modifier.fillMaxWidth().height(homeFooterHeight), horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.Bottom) {
                         repeat(2) { index ->
                             Box(Modifier.padding(horizontal = 4.dp).size(5.dp).clip(CircleShape)
                                 .background(if ((index == 1) == apps) CarInk else CarInk.copy(alpha = .3f)))
+                        }
+                    }
+                }
+            }
+            if (music.showMusicBadge(badgeEnabled, mapVisible && !musicPicker,
+                    collapsed || destination == CarUiDestination.MAPS, activeApp?.packageName)) {
+                // Reserve the same Dock and pane margins as above, plus the collapsed handle.
+                val grip = FloatingPaneBounds.GRIP_DP.dp
+                key(homeSession) {
+                    NavigationMusicCard(music, Modifier.fillMaxSize().absolutePadding(
+                        left = (if (bottomDock || dockOnRight) appMargin else dockInset) +
+                            if (drivingArrangement.mapOnRight) grip else 0.dp,
+                        right = (if (dockOnRight) dockInset else appMargin) +
+                            if (drivingArrangement.mapOnRight) 0.dp else grip,
+                        top = 16.dp,
+                        bottom = if (bottomDock) DockBottomHeight + dockBottomMargin * 2 + 16.dp else 16.dp,
+                    ), homeSession, close = {
+                        if (ownsMusicCard()) {
+                            // Disabling the badge disposes the guidance fold. Keep the map unobstructed.
+                            setPaneCollapsed(true)
+                            CarUiSettings.updateNavigationMusicCard(false)
+                        }
+                    }) {
+                        if (ownsMusicCard()) {
+                            CarReceiverUi.showDestination(null)
+                            setPaneCollapsed(false)
                         }
                     }
                 }
@@ -977,22 +1057,26 @@ private fun DockButton(
 }
 
 @Composable
-private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean = true) {
+private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean = true, embedded: Boolean = false) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
     val provider by MapPreview.projectedProvider.collectAsStateWithLifecycle()
     val cardRetry by MapPreview.cardRetry.collectAsStateWithLifecycle()
     val lockState by MapController.mapLockState.collectAsStateWithLifecycle()
     val pausedForLock = lockState != MapController.LockState.NORMAL
-    Box(modifier.carGlassFrame(22.dp).background(Color(0xFF1B2637))) {
-        // Keep the SurfaceTexture attached so a new map frame can be observed after unlock.
-        MapPreviewView(Modifier.fillMaxSize(), interactive = interactive && !limited && !pausedForLock && cardRetry == null)
+    Box((if (embedded) modifier else modifier.carGlassFrame(22.dp)).background(Color(0xFF1B2637))) {
+        // The desktop stays mounted behind Apps and Settings. Give a new map its own
+        // texture and input binding, but retain both through lock and pane changes.
+        val session = if (embedded) MapApps.launchSessions.collectAsStateWithLifecycle().value else null
+        key(session) {
+            MapPreviewView(Modifier.fillMaxSize(), desktopSession = session, interactive = interactive && !limited && !pausedForLock && cardRetry == null)
+        }
         if (pausedForLock) {
             Box(Modifier.fillMaxSize().background(Color(0xFF1B2637)))
         } else if (provider?.needsNightShade(receiver.effectiveMapNight) == true) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .25f)))
         }
-        if ((status == null || pausedForLock) && MapGuidanceLayout.showOverlay(provider, pausedForLock)) {
+        if ((status == null || pausedForLock) && MapGuidanceLayout.showOverlay(provider, pausedForLock, embedded)) {
             // Discard the old snapshot immediately when Auto falls back to the phone app.
             key(provider) {
                 val guidance by produceState<NavigationCue?>(null) {
@@ -1207,7 +1291,7 @@ private fun MusicCard(
     projection: MediaCardProjection? = null,
     autoProjected: Boolean = false,
     onCloseProjection: () -> Unit = {},
-    onExpandProjection: () -> Unit = {},
+    onExpandProjection: (() -> Unit)? = null,
     onOpenApp: (() -> Unit)? = null,
     onSelectApp: (MusicApps.Entry) -> Unit,
 ) {
@@ -1219,10 +1303,14 @@ private fun MusicCard(
         if (!autoProjected && inputMode.inputMode == InputMode.Keyboard) pickerButton.requestFocus()
         Unit
     }
-    androidx.activity.compose.BackHandler(enabled = picker && !limits.musicLists, onBack = closePicker)
+    val collapsed = LocalPaneCollapsed.current
+    androidx.activity.compose.BackHandler(enabled = !collapsed && picker && !limits.musicLists, onBack = closePicker)
     val themeDark = CarDark
     val projecting = projectedApp != null && projection != null
     var expanded by remember(displayedPackage, limits.musicLists, projecting) { mutableStateOf(false) }
+    // Drop native lyric subscriptions and animations after the exit slide. Keep the
+    // expanded preference above this boundary and never detach an app's TextureView.
+    if (!keepPaneContent(LocalPaneHidden.current, projecting)) return
     val showLyrics = expanded && music.available && !limits.musicLists && !projecting
     val cover = music.albumArt?.takeUnless { it.isRecycled }
     val frame = when {
@@ -1250,7 +1338,7 @@ private fun MusicCard(
                             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                         if (!limits.musicLists) Icon(Icons.Rounded.ExpandMore, null, tint = White, modifier = Modifier.size(18.dp))
                     }
-                    IconButton(onClick = onExpandProjection, enabled = !picker && !limits.nonMusicLists && !hideVideo) {
+                    if (onExpandProjection != null) IconButton(onClick = onExpandProjection, enabled = !picker && !limits.nonMusicLists && !hideVideo) {
                         Icon(Icons.Rounded.OpenInFull, carString(R.string.car_expand_projected_app), tint = White,
                             modifier = Modifier.size(20.dp))
                     }
@@ -1423,7 +1511,7 @@ private fun MusicCard(
             }
         }
       }
-        if (picker && !limits.musicLists) {
+        if (!collapsed && picker && !limits.musicLists) {
             val ink = if (themeDark) White else Color(0xFF1B1730)
             val sub = if (themeDark) White.copy(alpha = .90f) else Color(0xFF39344B)
             val selectedPackage = projectedApp?.packageName ?: displayedPackage
@@ -1776,6 +1864,7 @@ private class MediaProjectionTextureView(
     context: android.content.Context,
     projection: MediaCardProjection,
     musicCardDensity: Float?,
+    floating: Boolean,
     onFrame: (android.graphics.SurfaceTexture?) -> Unit,
 ) : android.view.TextureView(context) {
     private val binding = projection.bindView()
@@ -1790,11 +1879,11 @@ private class MediaProjectionTextureView(
         }
         surfaceTextureListener = object : SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(texture: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                if (binding.attach(texture) && projection.show(texture, width, height, musicCardDensity)) onFrame(null)
+                if (binding.attach(texture) && projection.show(texture, width, height, musicCardDensity, floating)) onFrame(null)
             }
 
             override fun onSurfaceTextureSizeChanged(texture: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                if (binding.owns(texture) && projection.show(texture, width, height, musicCardDensity)) onFrame(null)
+                if (binding.owns(texture) && projection.show(texture, width, height, musicCardDensity, floating)) onFrame(null)
             }
 
             override fun onSurfaceTextureDestroyed(texture: android.graphics.SurfaceTexture): Boolean {
@@ -1827,16 +1916,18 @@ private fun ProjectedMediaPanel(
     showClose: Boolean = true,
     hideVideo: Boolean = false,
     musicCardDensity: Float? = null,
+    floating: Boolean = false,
     onClose: () -> Unit,
 ) {
-    val inMusicCard = musicCardDensity != null
+    val paneDensity = if (floating) LocalDensity.current.density else musicCardDensity
+    val inMusicCard = paneDensity != null
     val error by projection.error.collectAsStateWithLifecycle()
     val viewport by projection.windowViewport.collectAsStateWithLifecycle()
     var updatedTexture by remember { mutableStateOf<android.graphics.SurfaceTexture?>(null) }
     val waitForFrame = inMusicCard || projection.isMusicPlayer
     val readyWindow = if (waitForFrame) projection.readyViewport(updatedTexture, viewport) else viewport
     val settlingWindow = (inMusicCard || projection.stabilizeExpandedWindow) && readyWindow == null
-    val allowInput = interactive && !hideVideo
+    val allowInput = interactive && !hideVideo && !LocalPaneCollapsed.current
     DisposableEffect(projection, readyWindow, allowInput, error) {
         val release = projection.bindVideoKeys(readyWindow, allowInput && error == null)
         onDispose { release() }
@@ -1845,7 +1936,7 @@ private fun ProjectedMediaPanel(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
-                MediaProjectionTextureView(context, projection, musicCardDensity) { texture ->
+                MediaProjectionTextureView(context, projection, paneDensity, floating) { texture ->
                     if (waitForFrame) updatedTexture = texture
                 }
             },

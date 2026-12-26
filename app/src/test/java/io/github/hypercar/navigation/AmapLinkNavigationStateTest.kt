@@ -7,6 +7,36 @@ import io.github.hypercar.iap2.Iap2Csm
 import io.github.hypercar.iap2.RouteGuidanceSession
 
 class AmapLinkNavigationStateTest {
+    @Test fun desktopGuidanceSurvivesReplanningAndFreshNotificationAfterLinkExpiry() {
+        val link = AmapLinkNavigationState()
+        val token = link.begin()
+        val empty = ClusterRouteObservation(null, null, null)
+        assertTrue(link.accept(token, 4, info(), 1_000))
+        assertTrue(link.desktopGuidanceActive(1_100, empty))
+        assertFalse(link.desktopGuidanceActive(20_000, empty))
+        val turn = NavigationCue("Turn", 1, 80)
+        val live = ClusterRouteObservation(turn, 18_000, null, guidanceAt = 19_000)
+        assertTrue(link.desktopGuidanceActive(20_000, live))
+        val replan = live.copy(cue = turn.copy(state = 5))
+        assertTrue(link.desktopGuidanceActive(20_500, replan))
+        assertTrue(link.desktopGuidanceActive(21_000, live))
+        assertFalse(link.desktopGuidanceActive(21_500, live.copy(cue = turn.copy(state = 2))))
+        assertFalse(link.desktopGuidanceActive(22_000, live.copy(cue = turn.copy(state = 0))))
+        assertFalse(link.desktopGuidanceActive(65_000, live))
+    }
+
+    @Test fun desktopPollDoesNotResurrectGuidanceAfterLinkStopOrChangeHud() {
+        val link = AmapLinkNavigationState()
+        val token = link.begin()
+        val old = ClusterRouteObservation(NavigationCue("Turn", 1, 80), 1_200, null, guidanceAt = 1_300)
+        assertTrue(link.accept(token, 4, info(), 1_000))
+        val original = link.hudSnapshot(1_500, old)
+        assertTrue(link.desktopGuidanceActive(1_500, old.copy(cue = old.cue?.copy(state = 5))))
+        assertEquals(original, link.hudSnapshot(1_500, old))
+        assertTrue(link.accept(token, 100, null, 2_000))
+        assertFalse(link.desktopGuidanceActive(2_100, old))
+    }
+
     @Test fun linkAcceptsOnlyTheActivePathsVerifiedNextSegment() {
         val state = AmapLinkNavigationState()
         val token = state.begin()

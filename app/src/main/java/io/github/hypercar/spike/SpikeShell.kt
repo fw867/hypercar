@@ -8,6 +8,7 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.provider.Settings
+import android.util.Log
 import android.view.Surface
 import android.view.MotionEvent
 import io.github.hypercar.BuildConfig
@@ -238,11 +239,21 @@ object SpikeShell {
     fun updateDisplaySurface(id: Int, surface: Surface?, width: Int, height: Int, dpi: Int): String =
         call("updateDisplaySurface") { it.updateDisplaySurface(id, surface, width, height, dpi) }
 
+    internal fun updateDisplaySurface(id: Int, surface: Surface?, width: Int, height: Int, dpi: Int, owner: IBinder): String =
+        runCatching {
+            val bound = currentBinding()?.service?.takeIf { it.asBinder() == owner }
+                ?: return "ERR display owner changed"
+            bound.updateDisplaySurface(id, surface, width, height, dpi)
+        }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
     fun touchEvent(displayId: Int, event: MotionEvent): String =
         call("touchEvent") { it.touchEvent(displayId, event) }
 
-    internal fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission): String =
-        call("touchMapCard") { it.touchMapCard(displayId, event, admission) }
+    internal fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission, owner: IBinder? = null): String =
+        call("touchMapCard") {
+            if (owner != null && it.asBinder() !== owner) "ERR display owner changed"
+            else it.touchMapCard(displayId, event, admission)
+        }
 
     internal fun startAmapActivity(id: Int, layout: MapPresentation, entry: AmapEntry, current: () -> Boolean): String =
         call("startAmapActivity") { service ->
@@ -251,8 +262,10 @@ object SpikeShell {
             })
         }
 
-    fun prepareProjection(retainedMapName: String): String =
-        call("prepareProjection") { it.prepareProjection(retainedMapName) }
+    fun prepareProjection(retainedMapName: String, owner: IBinder): String =
+        call("prepareProjection") {
+            if (it.asBinder() !== owner) "ERR display owner changed" else it.prepareProjection(retainedMapName)
+        }
 
     internal fun captureInstrumentMap(id: Int, w: Int, h: Int, plan: InstrumentMapCapture): android.graphics.Bitmap? {
         val shell = service ?: return null
@@ -608,8 +621,11 @@ object SpikeShell {
         dpi: Int,
         flags: Int = 0,
         name: String = "hypercar-d2",
+        expectedOwner: IBinder? = null,
     ): String = runCatching {
-        service?.createDisplay(displayOwner, surface, width, height, dpi, flags, name) ?: "ERR 未连接"
+        val bound = service ?: return "ERR 未连接"
+        if (expectedOwner != null && bound.asBinder() !== expectedOwner) return "ERR display owner changed"
+        bound.createDisplay(displayOwner, surface, width, height, dpi, flags, name)
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
     fun releaseDisplay(): String = runCatching {
@@ -637,6 +653,15 @@ object SpikeShell {
             ?: return "ERR display owner changed"
         bound.releaseDisplayById(displayId)
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
+    // Only for a newly created, unpublished map reservation. A rebind may have
+    // replaced currentBinding() before createDisplay returned. Never use the new service.
+    internal fun releaseReservedDisplay(id: Int, creator: IBinder) {
+        if (id <= 0 || !creator.isBinderAlive) return
+        val result = runCatching { ISpikeShell.Stub.asInterface(creator).releaseDisplayById(id) }
+            .getOrElse { "ERR ${it.javaClass.simpleName}" }
+        if (!result.startsWith("OK")) Log.w("SpikeShell", "Reserved display cleanup failed id=$id $result")
+    }
 
     fun status(): String = runCatching {
         service?.status() ?: "ERR 未连接"

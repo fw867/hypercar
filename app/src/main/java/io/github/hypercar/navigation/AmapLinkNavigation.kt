@@ -595,6 +595,14 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
 
     fun ownsRoute(now: Long, notification: ClusterRouteObservation): Boolean = ownedRouteGeneration(now, notification) != null
 
+    // Read-only desktop check. HUD rendering also updates signal/replanning state, so do
+    // not call hudSnapshot from the desktop poller or let an expired Link hide fresh guidance.
+    @Synchronized fun desktopGuidanceActive(now: Long, notification: ClusterRouteObservation): Boolean {
+        if (snapshot(now).isGuiding() && !notificationEndedLinkRoute(notification)) return true
+        return notification.cue.isGuiding() && usableNotificationRoute(notification) &&
+            notification.guidanceWithinLease(now)
+    }
+
     @Synchronized fun hudSnapshot(now: Long, notification: ClusterRouteObservation): NavigationCue? {
         val fallback = notification.cue?.takeIf {
             when (it.state) {
@@ -700,5 +708,6 @@ internal object AmapLinkNavigation {
     fun snapshot(): NavigationCue? = state.snapshot(android.os.SystemClock.elapsedRealtime())
     fun ownedRouteGeneration(now: Long, notification: ClusterRouteObservation) = state.ownedRouteGeneration(now, notification)
     fun ownsRoute(now: Long, notification: ClusterRouteObservation) = state.ownsRoute(now, notification)
+    fun desktopGuidanceActive(now: Long) = state.desktopGuidanceActive(now, AmapNavigation.clusterRoute(now))
     fun hudSnapshot(now: Long, notification: ClusterRouteObservation) = state.hudSnapshot(now, notification)
 }

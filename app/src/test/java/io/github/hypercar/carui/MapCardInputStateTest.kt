@@ -98,7 +98,7 @@ class MapCardInputStateTest {
             val visible = cards.outputVisibility(MapPresentation.CARD)
             val firstJob = observer
             val old = BaiduMapAccess { firstJob.isActive && visible() }
-            source.bind(8, 700, 400, MapPresentation.CARD, true, MapProvider.BAIDU, old, visible)
+            source.bind(8, 700, 400, MapPresentation.CARD, true, MapProvider.BAIDU, old, cardVisible = visible)
             val original = checkNotNull(source.current)
             source.setPausedForLock(true)
             val texture = if (resize) first.texture else Any()
@@ -118,7 +118,7 @@ class MapCardInputStateTest {
             observer = Job()
             val nextVisible = cards.outputVisibility(MapPresentation.CARD)
             val fresh = BaiduMapAccess { observer.isActive && nextVisible() }
-            source.bind(8, 600, 400, MapPresentation.CARD, true, MapProvider.BAIDU, fresh, nextVisible)
+            source.bind(8, 600, 400, MapPresentation.CARD, true, MapProvider.BAIDU, fresh, cardVisible = nextVisible)
             fresh.confirm()
             if (!resize) assertFalse(cards.retire(first.texture))
             assertTrue(checkNotNull(source.current).gpuAllowed)
@@ -138,7 +138,7 @@ class MapCardInputStateTest {
             assertTrue(cards.install(target))
             val visible = cards.outputVisibility(MapPresentation.CARD)
             val access = BaiduMapAccess(visible)
-            source.bind(8, width, 400, MapPresentation.CARD, true, MapProvider.BAIDU, access, visible)
+            source.bind(8, width, 400, MapPresentation.CARD, true, MapProvider.BAIDU, access, cardVisible = visible)
             return access
         }
         val previous = attach(700)

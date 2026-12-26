@@ -101,6 +101,10 @@ internal class LockedFrameCheck {
     companion object {
         private const val MAX_SAMPLE_GAP_MS = 6_000L
 
+        // Direct home has no virtual display of its own. Only its current map clock may be queried.
+        inline fun directReady(clockId: Int?, mapId: Int?, isOn: (Int) -> Boolean): Boolean =
+            mapId != null && mapId > 0 && clockId == mapId && isOn(mapId)
+
         // The fullscreen display can go OFF independently while a repair is waiting for the page lock.
         inline fun displaysReady(homeId: Int, fullscreen: Boolean, mapId: Int?, isOn: (Int) -> Boolean): Boolean =
             homeId > 0 && isOn(homeId) && (!fullscreen || (mapId != null && mapId > 0 && isOn(mapId)))

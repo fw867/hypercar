@@ -703,7 +703,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         // No resize or activity relaunch: navigation and the manually selected camera survive.
         vd.surface = null
         val size = displaySizes.getValue(retained)
-        "OK id=$retained width=${size.first} height=${size.second} dpi=${size.third}"
+        val flags = displayCreationFlags[retained]?.toString(16) ?: "0"
+        "OK id=$retained flags=0x$flags width=${size.first} height=${size.second} dpi=${size.third}"
     }
 
     // ---- 物理主屏电源（真息屏；系统保持唤醒，虚拟屏继续渲染） ----

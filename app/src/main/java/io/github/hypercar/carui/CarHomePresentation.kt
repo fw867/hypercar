@@ -27,16 +27,16 @@ import io.github.hypercar.R
 
 /** App-owned home output. Its lifetime belongs to the projection, independent of the phone UI. */
 internal class CarHomePresentation private constructor(context: Context, private val output: VirtualDisplay) :
-    Presentation(context, output.display, R.style.Theme_HyperCar) {
+    Presentation(context, output.display, R.style.Theme_HyperCar), LocalHomeOutput {
     private val owners = Owners()
     private var home: CarHomeWindow? = null
     private var released = false
-    @Volatile var active = false
+    @Volatile override var active = false
         private set
-    @Volatile var hasDrawn = false
+    @Volatile override var hasDrawn = false
         private set
 
-    val displayId: Int get() = display.displayId
+    override val displayId: Int get() = display.displayId
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,13 +71,13 @@ internal class CarHomePresentation private constructor(context: Context, private
         try { super.onStop() } finally { release() }
     }
 
-    fun dispatchConsoleKey(key: CarConsoleKey) {
+    override fun dispatchConsoleKey(key: CarConsoleKey) {
         if (!active) return
         if (key == CarConsoleKey.BACK) owners.onBackPressedDispatcher.onBackPressed()
         else home?.dispatchConsoleKey(key)
     }
 
-    fun close() {
+    override fun close() {
         if (released) return
         try { dismiss() } finally { release() }
     }
@@ -93,7 +93,7 @@ internal class CarHomePresentation private constructor(context: Context, private
         } finally { output.release() }
     }
 
-    private class Owners : SavedStateRegistryOwner, ViewModelStoreOwner, OnBackPressedDispatcherOwner {
+    internal class Owners : SavedStateRegistryOwner, ViewModelStoreOwner, OnBackPressedDispatcherOwner {
         override val lifecycle = LifecycleRegistry(this)
         override val viewModelStore = ViewModelStore()
         override val onBackPressedDispatcher = OnBackPressedDispatcher()

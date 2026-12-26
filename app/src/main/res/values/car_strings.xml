@@ -58,6 +58,14 @@
     <string name="car_not_connected">Car is disconnected</string>
     <string name="car_distance_meters">%1$d m</string>
     <string name="car_distance_km">%1$.1f km</string>
+    <string name="car_desktop_layout">Desktop layout</string>
+    <string name="car_classic_desktop">Classic</string>
+    <string name="car_immersive_desktop">Immersive map desktop</string>
+    <string name="car_nav_music_card">Navigation music card</string>
+    <string name="car_nav_music_card_hint">When the large card is collapsed, the mini card appears during playback and hides on pause. Tap to expand or drag to save its position. Turn it back on here after closing it.</string>
+    <string name="car_immersive_hint">Immersive mode keeps the map open behind collapsible music and app windows. Layout changes apply on the next connection.</string>
+    <string name="car_collapse_window">Collapse window</string>
+    <string name="car_restore_window">Restore window</string>
     <string name="car_driver_side">Driving side</string>
     <string name="car_driver_side_hint">Auto uses the driving side reported by the car. The fallback is left-hand drive.</string>
     <string name="car_navigation">Navigation</string>

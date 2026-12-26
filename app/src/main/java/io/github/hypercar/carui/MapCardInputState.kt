@@ -26,7 +26,9 @@ internal class MapCardTargets<T : Any>(
         }
     }
 
-    class Target<T : Any>(val texture: T, val width: Int, val height: Int) {
+    class Target<T : Any>(val texture: T, val width: Int, val height: Int,
+                          private val desktopSession: MapLaunchSession? = null) {
+        fun current() = desktopSession == null || desktopSession === MapApps.launchSession
         @Volatile var frames = Frames()
         val lastFrameAtMs get() = frames.lastAtMs
         val firstFrame get() = frames.probe
@@ -37,11 +39,12 @@ internal class MapCardTargets<T : Any>(
     @Volatile var routed: Target<T>? = null
         private set
 
-    fun show(texture: T, width: Int, height: Int, resize: Boolean): Target<T>? {
+    fun show(texture: T, width: Int, height: Int, resize: Boolean, desktopSession: MapLaunchSession? = null): Target<T>? {
         val current = visible
         if (width <= 0 || height <= 0 || resize && current?.texture !== texture) return null
         if (current != null && current.texture === texture && current.width == width && current.height == height) return null
-        val next = Target(texture, width, height)
+        val next = Target(texture, width, height, desktopSession)
+        if (!next.current()) return null
         instrument.cardVisibilityChanged {
             visible = next
             true
@@ -58,7 +61,7 @@ internal class MapCardTargets<T : Any>(
     }
 
     fun install(next: Target<T>): Boolean {
-        if (visible !== next) return false
+        if (visible !== next || !next.current()) return false
         // The old texture can be replaced without a detach, including during a
         // deferred lock-screen layout. Retire its observer before closing the bridge.
         if (routed != null && routed !== next) onCardRetired()
@@ -76,11 +79,11 @@ internal class MapCardTargets<T : Any>(
     fun outputVisibility(layout: MapPresentation): () -> Boolean {
         if (layout == MapPresentation.FULLSCREEN) return { true }
         val card = routed
-        return { card != null && visible === card && routed === card }
+        return { card != null && visible === card && routed === card && card.current() }
     }
 
     fun frameTarget(texture: T): Target<T>? =
-        visible?.takeIf { it === routed && it.texture === texture }
+        visible?.takeIf { it === routed && it.texture === texture && it.current() }
 
     fun readyForTouch(texture: T, width: Int, height: Int): Boolean {
         val current = frameTarget(texture) ?: return false
@@ -131,13 +134,14 @@ internal class BaiduMapAccess(val current: () -> Boolean) {
 /** Publishes the routed map display independently of card touch input. */
 internal class InstrumentMapSource {
     class Binding(val displayId: Int, val width: Int, val height: Int, val presentation: MapPresentation,
-                  val provider: MapProvider = MapProvider.AMAP, val baidu: BaiduMapAccess? = null) {
+                  val provider: MapProvider = MapProvider.AMAP, val baidu: BaiduMapAccess? = null,
+                  private val appLayout: MapPresentation = presentation) {
         val generation = nextGeneration.incrementAndGet()
         val authorized get() = provider != MapProvider.BAIDU || baidu?.current?.invoke() == true
         val gpuAllowed get() = authorized && (provider != MapProvider.BAIDU || baidu?.confirmed == true)
         // Only the AMap layout has a measured left-hand maneuver panel.
-        val hasGuidancePanel get() = provider.supportsAmapOutputs && presentation == MapPresentation.FULLSCREEN
-        fun renewed() = Binding(displayId, width, height, presentation, provider, baidu)
+        val hasGuidancePanel get() = provider.supportsAmapOutputs && appLayout == MapPresentation.FULLSCREEN
+        fun renewed() = Binding(displayId, width, height, presentation, provider, baidu, appLayout)
     }
 
     private val lock = StampedLock()
@@ -157,11 +161,11 @@ internal class InstrumentMapSource {
 
     fun bind(displayId: Int, width: Int, height: Int, presentation: MapPresentation,
              nativeLayout: Boolean, provider: MapProvider? = MapProvider.AMAP,
-             baidu: BaiduMapAccess? = null, cardVisible: () -> Boolean) = update {
+             baidu: BaiduMapAccess? = null, appLayout: MapPresentation = presentation, cardVisible: () -> Boolean) = update {
         val binding = if (displayId > 0 && width > 0 && height > 0 &&
             provider != null && provider.instrumentSource(nativeLayout) &&
             (presentation == MapPresentation.FULLSCREEN || cardVisible())
-        ) Binding(displayId, width, height, presentation, provider, baidu).takeIf { it.authorized } else null
+        ) Binding(displayId, width, height, presentation, provider, baidu, appLayout).takeIf { it.authorized } else null
         fullscreenOutput = binding?.takeIf { presentation == MapPresentation.FULLSCREEN }
         binding
     }

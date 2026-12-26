@@ -4,6 +4,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.StampedLock
 import kotlin.math.roundToLong
 
+internal fun NavigationCue?.isGuiding() = this?.state == 1 || this?.state == 5
+
 /** Actual source facts only, from a map notification or verified CarWith navigation message. */
 data class NavigationCue(
     val instruction: String,

@@ -23,13 +23,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.session.HyperCarRepo
 
 internal val LocalDockFocusVisible = compositionLocalOf { false }
 
 /** The same home content and input handling for an Activity or an app-owned Presentation. */
-internal class CarHomeWindow(val context: Context, private val window: Window, val displayId: Int) {
+internal class CarHomeWindow(val context: Context, private val window: Window?, val displayId: Int) {
     private var downTime = 0L
     private var touchLogs = 0
     private var showDockFocus by mutableStateOf(false)
@@ -62,6 +63,9 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         }
     }
     private val content = ComposeView(context).apply {
+        if (displayId == DirectCarHome.OUTPUT_ID) {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        }
         setContent {
             ProvideCarStringResources {
                 CompositionLocalProvider(LocalDockFocusVisible provides showDockFocus) {
@@ -144,6 +148,9 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         content.disposeComposition()
     }
 
+    fun hosts(view: View) = current === this && displayId == CarUiCaster.currentDisplayId &&
+        view.isAttachedToWindow && view.rootView === root.rootView
+
     fun ownsCallPopup() = current === this && displayId == CarUiCaster.currentDisplayId && root.isAttachedToWindow &&
         !MapController.mapActive && CarReceiverUi.state.value.screenOwned != false
 
@@ -170,8 +177,9 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         if (touchLogs++ < 12) HyperCarRepo.log("CARUI: dispatch(${frame.action} ${frame.x},${frame.y}) display=$displayId")
         try {
             runCatching {
-                window.decorView.dispatchTouchEvent(event)
-                window.decorView.postInvalidateOnAnimation()
+                val decor = window?.decorView ?: root
+                decor.dispatchTouchEvent(event)
+                decor.postInvalidateOnAnimation()
                 if (frame.masked == MotionEvent.ACTION_DOWN || frame.masked == MotionEvent.ACTION_UP) refreshFrame()
             }
         } finally {
@@ -189,8 +197,8 @@ internal class CarHomeWindow(val context: Context, private val window: Window, v
         val previous = dispatchHeading
         dispatchHeading = heading
         try {
-            val handled = window.superDispatchKeyEvent(down)
-            window.superDispatchKeyEvent(up)
+            val handled = window?.superDispatchKeyEvent(down) ?: root.dispatchKeyEvent(down)
+            window?.superDispatchKeyEvent(up) ?: root.dispatchKeyEvent(up)
             if (!handled) ReceiverFocus.directionForHeading(heading)?.let { direction ->
                 FocusFinder.getInstance().findNextFocus(root, root.findFocus(), direction)?.requestFocus(direction)
             }

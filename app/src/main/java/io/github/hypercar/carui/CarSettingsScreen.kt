@@ -20,7 +20,9 @@ import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -271,13 +273,32 @@ private fun DefaultMusicPicker(installed: List<MusicApps.Entry>) {
 
 @Composable
 private fun AppearanceSettings() {
+    SettingsGroup(carString(R.string.car_desktop_layout)) {
+        val immersive = CarUiSettings.immersiveDesktop
+        Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            AppearanceButton(carString(R.string.car_classic_desktop), Icons.Rounded.Dashboard, !immersive,
+                Modifier.weight(1f)) { CarUiSettings.updateImmersiveDesktop(false) }
+            AppearanceButton(carString(R.string.car_immersive_desktop), Icons.Rounded.Map, immersive,
+                Modifier.weight(1f)) { CarUiSettings.updateImmersiveDesktop(true) }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(carString(R.string.car_immersive_hint), color = CarMuted, fontSize = 12.sp)
+        if (immersive) {
+            SettingSwitch(
+                title = carString(R.string.car_nav_music_card),
+                subtitle = carString(R.string.car_nav_music_card_hint),
+                checked = CarUiSettings.navigationMusicCard,
+                onCheckedChange = CarUiSettings::updateNavigationMusicCard,
+            )
+        }
+    }
     SettingsGroup(carString(R.string.car_theme)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ThemeButton(carString(R.string.car_light), Icons.Rounded.LightMode, CarUiSettings.themeMode == CarThemeMode.LIGHT,
+        Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            AppearanceButton(carString(R.string.car_light), Icons.Rounded.LightMode, CarUiSettings.themeMode == CarThemeMode.LIGHT,
                 Modifier.weight(1f)) { CarUiSettings.updateThemeMode(CarThemeMode.LIGHT) }
-            ThemeButton(carString(R.string.car_dark), Icons.Rounded.DarkMode, CarUiSettings.themeMode == CarThemeMode.DARK,
+            AppearanceButton(carString(R.string.car_dark), Icons.Rounded.DarkMode, CarUiSettings.themeMode == CarThemeMode.DARK,
                 Modifier.weight(1f)) { CarUiSettings.updateThemeMode(CarThemeMode.DARK) }
-            ThemeButton(carString(R.string.car_auto), Icons.Rounded.DarkMode, CarUiSettings.themeMode == CarThemeMode.AUTO,
+            AppearanceButton(carString(R.string.car_auto), Icons.Rounded.DarkMode, CarUiSettings.themeMode == CarThemeMode.AUTO,
                 Modifier.weight(1f)) { CarUiSettings.updateThemeMode(CarThemeMode.AUTO) }
         }
         Spacer(Modifier.height(8.dp))
@@ -411,7 +432,7 @@ private fun MusicDefaultRow(
 }
 
 @Composable
-private fun ThemeButton(
+private fun AppearanceButton(
     text: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     selected: Boolean,
@@ -420,9 +441,9 @@ private fun ThemeButton(
 ) {
     Row(
         modifier
-            .height(48.dp)
+            .heightIn(min = 48.dp)
             .carGlass(12.dp, if (selected) CarGlass.Selected else CarGlass.Control)
-            .clickable(onClick = onClick),
+            .selectable(selected, role = Role.RadioButton, onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {

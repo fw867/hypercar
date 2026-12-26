@@ -264,7 +264,7 @@ internal fun Modifier.lyricWash(dark: Boolean) = drawWithCache {
     }
 }
 
-internal enum class CarGlass { Dock, Page, Group, Control, Selected, Popup }
+internal enum class CarGlass { Dock, Page, Group, Control, Selected, Popup, MapBadge }
 
 @Composable
 internal fun Modifier.carGlass(radius: Dp, style: CarGlass): Modifier {
@@ -276,11 +276,13 @@ internal fun Modifier.carGlass(radius: Dp, style: CarGlass): Modifier {
         CarGlass.Control -> if (dark) Color(0x98202C40) else Color(0xA8FFFFFF)
         CarGlass.Selected -> CarAccent.copy(alpha = if (dark) .22f else .13f)
         CarGlass.Popup -> if (dark) Color(0xED101C2E) else Color(0xEEF5FAFF)
+        CarGlass.MapBadge -> if (dark) Color(0xBA101C2E) else Color(0xB8F5FAFF)
     }
     val fixed = style == CarGlass.Dock || style == CarGlass.Page
     val rim = if (style == CarGlass.Selected) CarAccent.copy(alpha = .70f)
         else if (dark) Color(0x525CAFFF) else Color(0x596C97C6)
-    val glass = liquidSurface(radius, tint, rim, frosted = fixed, refract = fixed || style == CarGlass.Popup)
+    val glass = liquidSurface(radius, tint, rim, frosted = fixed,
+        refract = fixed || style == CarGlass.Popup || style == CarGlass.MapBadge)
     return if (style == CarGlass.Dock && !dark) glass.dayDockCrystal(radius) else glass
 }
 

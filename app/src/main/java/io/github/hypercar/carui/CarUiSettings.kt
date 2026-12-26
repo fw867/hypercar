@@ -23,6 +23,8 @@ enum class MusicCardMode {
  */
 object CarUiSettings {
     private const val PREFS = "car_ui_settings"
+    private const val IMMERSIVE_DESKTOP = "immersive_desktop"
+    private const val DEFAULT_IMMERSIVE_DESKTOP = true
     private const val VIDEO_AUDIO = "restricted_video_audio_v1"
 
     private var prefs: android.content.SharedPreferences? = null
@@ -52,6 +54,10 @@ object CarUiSettings {
         private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
         private set
+    var immersiveDesktop by mutableStateOf(DEFAULT_IMMERSIVE_DESKTOP)
+        private set
+    var navigationMusicCard by mutableStateOf(true)
+        private set
     var musicCardMode: MusicCardMode by mutableStateOf(MusicCardMode.INFO)
         private set
     /** 投屏模式下指定的包名；空 = 跟随当前/默认音乐 App。 */
@@ -62,6 +68,8 @@ object CarUiSettings {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs = p
+        immersiveDesktop = p.getBoolean(IMMERSIVE_DESKTOP, DEFAULT_IMMERSIVE_DESKTOP)
+        navigationMusicCard = p.getBoolean("navigation_music_card", true)
         homeMusicRatio = p.getFloat("home_music_ratio", Float.NaN).takeIf { it.isFinite() }
         defaultMap = MapApps.fromId(p.getString("default_map", MapProvider.AMAP.id))
         savedMap = defaultMap
@@ -101,6 +109,22 @@ object CarUiSettings {
 
     internal fun saveMapButtonPosition(position: MapButtonPosition) {
         prefs?.edit()?.putFloat("map_buttons_x", position.x)?.putFloat("map_buttons_y", position.y)?.apply()
+    }
+
+    fun updateNavigationMusicCard(enabled: Boolean) {
+        navigationMusicCard = enabled
+        prefs?.edit()?.putBoolean("navigation_music_card", enabled)?.apply()
+    }
+
+    internal fun navigationMusicPosition(): MapButtonPosition? {
+        val p = prefs ?: return null
+        val x = p.getFloat("navigation_music_x", Float.NaN)
+        val y = p.getFloat("navigation_music_y", Float.NaN)
+        return if (x.isFinite() && y.isFinite()) MapButtonPosition(x, y) else null
+    }
+
+    internal fun saveNavigationMusicPosition(position: MapButtonPosition) {
+        prefs?.edit()?.putFloat("navigation_music_x", position.x)?.putFloat("navigation_music_y", position.y)?.apply()
     }
 
     @Synchronized fun updateDefaultMap(provider: MapProvider, fromPhone: Boolean = false) {
@@ -173,6 +197,11 @@ object CarUiSettings {
         if (drivingMode == mode) return
         drivingMode = mode
         prefs?.edit()?.putString("driving_mode", mode.name)?.apply()
+    }
+
+    fun updateImmersiveDesktop(enabled: Boolean) {
+        immersiveDesktop = enabled
+        prefs?.edit()?.putBoolean(IMMERSIVE_DESKTOP, enabled)?.apply()
     }
 
     fun updateMusicCardMode(mode: MusicCardMode) {

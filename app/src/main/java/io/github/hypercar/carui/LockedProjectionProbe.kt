@@ -21,7 +21,7 @@ internal class LockedProjectionProbe(private val worker: CoroutineScope, private
         val encoder: SpikeCaster,
         val home: CarHomeWindow?,
         val output: MapPreview.ProjectionOutput?,
-        val presentation: CarHomePresentation?,
+        val presentation: LocalHomeOutput?,
         val stream: LockedFrameCheck.Stream<Surface>,
         val binding: io.github.hypercar.spike.VideoFrameAdmission.Binding = encoder.videoBinding,
     )

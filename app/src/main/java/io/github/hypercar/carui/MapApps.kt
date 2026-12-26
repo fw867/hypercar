@@ -4,8 +4,17 @@ import android.content.Context
 import android.os.SystemClock
 import io.github.hypercar.R
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
-enum class MapPresentation(val mode: Int) { CARD(2), FULLSCREEN(1) }
+enum class MapPresentation(val mode: Int) {
+    CARD(2), FULLSCREEN(1);
+
+    // The desktop still uses the card GPU bridge and input coordinates. Only
+    // the phone AMap activity needs full UCar controls instead of MAP_PREVIEW.
+    internal fun nativeLayout(provider: MapProvider, immersive: Boolean): MapPresentation =
+        if (immersive && provider == MapProvider.AMAP) FULLSCREEN else this
+}
 
 internal enum class AmapEntry { CAR_SPLASH, CAR_MAP, PHONE_LAUNCHER, PHONE_SPLASH }
 
@@ -194,11 +203,12 @@ internal class MapLaunchSession(retainedPhone: Boolean = false) {
 }
 
 object MapApps {
-    @Volatile internal var launchSession = MapLaunchSession()
-        private set
+    private val sessions = MutableStateFlow(MapLaunchSession())
+    internal val launchSessions = sessions.asStateFlow()
+    internal val launchSession get() = sessions.value
 
     internal fun resetLaunchSession(retained: MapProvider? = null) {
-        launchSession = launchSession.forReconnect(retained)
+        sessions.value = launchSession.forReconnect(retained)
     }
 
     private const val NAVIGATION_PACKAGE_CHECK_MS = 1_000L

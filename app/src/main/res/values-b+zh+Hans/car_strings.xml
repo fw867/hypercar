@@ -58,6 +58,14 @@
     <string name="car_not_connected">尚未连接车机</string>
     <string name="car_distance_meters">%1$d 米</string>
     <string name="car_distance_km">%1$.1f 公里</string>
+    <string name="car_desktop_layout">桌面布局</string>
+    <string name="car_classic_desktop">经典</string>
+    <string name="car_immersive_desktop">沉浸式地图桌面</string>
+    <string name="car_nav_music_card">导航音乐小卡片</string>
+    <string name="car_nav_music_card_hint">大卡收起时，播放音乐会自动显示小卡，暂停时隐藏。点击展开，拖动可记住位置，关闭后可在这里重新开启。</string>
+    <string name="car_immersive_hint">沉浸模式下地图常驻，音乐和应用窗口可收起。切换布局后下次连接生效。</string>
+    <string name="car_collapse_window">收起窗口</string>
+    <string name="car_restore_window">展开窗口</string>
     <string name="car_driver_side">驾驶位</string>
     <string name="car_driver_side_hint">自动跟随车机，未识别时使用左舵布局。</string>
     <string name="car_navigation">导航</string>
