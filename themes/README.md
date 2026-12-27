@@ -6,6 +6,28 @@
 
 升级时优先保留已选主题或样式。没有选过主题或样式的用户，如果旧版选了经典布局，或旧版没有布局开关且存有有效分栏比例，会自动使用「经典 · 分栏」。已选沉浸式的用户和新安装用户保持原来的默认桌面。切换主题时保留分栏比例和个人壁纸。
 
+## 用图形编辑器制作主题
+
+Windows 双击 `HyperCar-Theme-Studio.exe`，编辑器使用 WebView2 在独立窗口中运行，无需安装 Python。关闭窗口后，编辑器会自动停止本机回环服务并退出。请在关闭前导出需要保留的草稿。
+
+从源码启动需要 Python 3.10 及以上和 WebView2 运行时。执行 `python -m pip install pywebview==6.2.1` 后，双击 [tools/theme-studio.pyw](../tools/theme-studio.pyw)，或在仓库根目录运行 `pythonw tools/theme-studio.pyw`。
+
+1. 点击左上角「＋ 新建主题」，选择模板，点击横屏或竖屏预览卡片，再选择屏幕尺寸。竖屏新建会保留横屏布局，优先使用模板自带的竖屏布局，缺少时自动排版。撤销新建可恢复原主题和画布尺寸。也可以导入 JSON、分享链接、主题包。商店模板自动生成独立 ID。没有自定义组件的标准主题会转换为可编辑的分栏示例，经典布局的专有分隔条无法导出。
+2. 输入屏幕安全区宽高（每边 240–4096 像素），拖动组件，拉动右下角缩放。方向键每次移动千分之一，按住 Shift 移动百分之一。用左侧列表切换音乐与应用窗口。需要单独适配竖屏时，在「主题」中创建竖屏布局，再交换宽高分别调整。像素尺寸只影响预览和 PNG。
+3. 在「组件」中选择材质。修改共享材质会同步到引用它的组件，选择「新建独立材质」可单独调整。切换日夜检查颜色。在「壁纸」设置渐变或选择图片，夜间未选图片时复用日间图。带图包导入和导出会重新编码图片，建议另存原图。
+4. 点击顶部「主题信息」，填写主题名称、作者、版本、简介和主题 ID。这些信息也可以在「导出与分享」中直接修改，两处共用同一份数据。版本为 1 到 999999 的整数，简介按单行保存。
+5. 「预览」可保存当前尺寸的 PNG。「导出与分享」提供主题包、纯 JSON 和分享链接，带图片时只提供主题包。将文件发给手机，按下节操作。再次修改已安装的主题时，选择「生成新 ID」避免冲突。
+
+导出时按画布当前的安全区分辨率校验。高度大于宽度时使用竖屏布局，宽高相等时和横屏一样使用 `box`。竖屏缺少独立布局时，可自动排版并返回画布检查，或在当前尺寸检查通过后确认沿用通用布局。地图净空不足、窗口尺寸过小或 Dock 遮挡会阻止导出主题包、JSON 和分享链接，仍可保存 PNG。其他基准尺寸的布局问题只作提醒。主题文件保留横竖屏坐标，实际使用哪套由车机安全区决定。
+
+画布使用模拟数据和静态材质。实际安全区、系统密度、收起按钮可用性、材质动效和绘制预算以车机为准。
+
+开发者可用 `python -m unittest discover -s tools -p test_theme_studio.py` 测试文件交换。Windows 安装 PyInstaller 6 后，在项目根目录打包单文件版。
+
+```powershell
+python -m PyInstaller --onefile --windowed --icon "$PWD/tools/theme_editor/studio.ico" --name HyperCar-Theme-Studio --distpath release --specpath release --workpath release/build --add-data "$PWD/tools/theme_editor:theme_editor" --add-data "$PWD/themes/builtin/desktops:themes/builtin/desktops" --add-data "$PWD/themes/community:themes/community" "$PWD/tools/theme_studio.py"
+```
+
 ## 在手机间分享
 
 在「设置 → 车机界面 → 主题商店」打开已安装主题的详情，点右上角分享。可以分享二维码、复制或发送链接、导出带完整性校验的 `.hctheme` 文件，也可以导出便于修改的原始 JSON。若详情页正在预览新版，先点「查看已安装版本」即可分享或选用本地版本。

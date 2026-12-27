@@ -1,0 +1,89 @@
+"""Run with python -m unittest discover -s tools -p test_theme_studio.py."""
+import base64
+import io
+import json
+import socket
+import unittest
+import zipfile
+from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+from theme_studio import b64, export_theme, import_theme, run_editor, templates
+
+
+class WindowLifetimeTest(unittest.TestCase):
+    def test_server_lifetime_follows_window(self):
+        for fail in (False, True):
+            gui = Mock(settings={})
+
+            def message_loop(**kwargs):
+                url = gui.create_window.call_args.args[1]
+                with urlopen(url + "templates", timeout=2) as response:
+                    self.assertEqual(json.load(response), templates())
+                if fail:
+                    raise RuntimeError("window failed")
+
+            gui.start.side_effect = message_loop
+            with self.subTest(fail=fail), patch.dict("sys.modules", webview=gui):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "window failed"):
+                        run_editor()
+                else:
+                    run_editor()
+                endpoint = urlsplit(gui.create_window.call_args.args[1])
+                with socket.socket() as probe:
+                    probe.settimeout(0.3)
+                    self.assertNotEqual(probe.connect_ex((endpoint.hostname, endpoint.port)), 0)
+
+
+class StudioTest(unittest.TestCase):
+    def setUp(self):
+        self.theme = next(t for t in templates() if t["id"] == "lagoon")
+        self.theme["id"] = "studio_demo"
+
+    def test_all_templates_round_trip(self):
+        for t in templates():
+            with self.subTest(template=t["id"]):
+                with self.assertRaises(ValueError):
+                    export_theme(t, {}, "json")
+                t["id"] = "test_" + t["id"]
+                link = export_theme(t, {}, "link")
+                package = base64.b64decode(export_theme(t, {}, "package"))
+                self.assertEqual(package, link.encode())
+                for raw in [package, base64.b64decode(export_theme(t, {}, "json"))]:
+                    self.assertEqual(import_theme(raw), dict(theme=t, images={}))
+
+    def test_pictures_and_manifest(self):
+        photos = {"day": b64(b"\xff\xd8day"), "night": b64(b"\xff\xd8night")}
+        for kind in ["json", "link"]:
+            with self.assertRaises(ValueError):
+                export_theme(self.theme, photos, kind)
+        for files in [dict(day=photos["day"]), photos]:
+            data = base64.b64decode(export_theme(self.theme, files, "package"))
+            self.assertEqual(import_theme(data)["images"], files)
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                entries = {k: archive.read(k) for k in archive.namelist()}
+            self.assertEqual(json.loads(entries["theme.json"])["api"], 2)
+            self.assertIn("wallpaper", self.theme)
+            entries["day.jpg"] += b"x"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as archive:
+                for name, payload in entries.items():
+                    archive.writestr(name, payload)
+            with self.assertRaises(ValueError):
+                import_theme(buf.getvalue())
+
+    def test_invalid_link_layout_and_duplicate_fields(self):
+        link = export_theme(self.theme, {}, "link")
+        with self.assertRaises(ValueError):
+            import_theme(link.replace("/v1/", "/v1/0").encode())
+        with self.assertRaises(ValueError):
+            import_theme(b'{"id":1,"id":2}')
+        self.theme["widgets"]["map"]["box"] = [1, 0, 1000, 1000]
+        with self.assertRaises(ValueError):
+            export_theme(self.theme, {}, "json")
+
+
+if __name__ == "__main__":
+    unittest.main()

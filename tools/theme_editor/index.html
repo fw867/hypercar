@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>HyperCar · 主题工作室</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/style.css" />
+  <header>
+    <img src="/favicon.ico" width="32" height="32" alt="" style="border-radius: 8px" />
+    <strong>HyperCar</strong> 主题工作室 <i></i>
+    <button id="metadata" title="编辑主题名称、作者、版本、简介和 ID">✎ 主题信息</button>
+    <span id="title"></span>
+    <div class="grow"></div>
+    <button id="undo" title="撤销 Ctrl+Z">↶</button
+    ><button id="redo" title="重做 Ctrl+Y">↷</button>
+    <button id="open">导入</button><button id="preview">预览</button
+    ><button class="primary" id="export">导出与分享 ↗</button>
+  </header>
+  <main>
+    <aside>
+      <button id="newTheme">＋ 新建主题</button>
+      <div id="layers"></div>
+    </aside>
+    <section>
+      <nav>
+        <select id="size" aria-label="尺寸预设">
+          <option value="">自定义</option>
+          <option>1280×480</option>
+          <option>1920×720</option>
+          <option>1920×1080</option>
+          <option>2560×720</option>
+          <option>540×960</option>
+          <option>1080×1920</option>
+        </select>
+        <input type="number" id="width" value="1920" aria-label="屏幕宽度" /> ×
+        <input type="number" id="height" value="720" aria-label="屏幕高度" />
+        <button id="swap" title="交换宽高">⇄</button>
+        <div class="grow"></div>
+        <button id="day">☀ 日间</button><button id="night">☾ 夜间</button>
+      </nav>
+      <div id="stage">
+        <div id="frame">
+          <canvas></canvas>
+          <div id="selection"></div>
+        </div>
+      </div>
+      <footer>
+        <span id="status"></span>
+        <div class="grow"></div>
+        <span id="scale"></span>
+      </footer>
+    </section>
+    <aside id="right">
+      <div id="tabs">
+        <button id="panel">组件</button><button id="global">主题</button
+        ><button id="wall">壁纸</button>
+      </div>
+      <div id="inspector"></div>
+    </aside>
+  </main>
+  <dialog>
+    <form method="dialog"><button aria-label="关闭">✕</button></form>
+    <div id="dialogBody"></div>
+  </dialog>
+  <div id="toast" hidden></div>
+  <script src="/preview.js"></script>
+  <script src="/studio.js"></script>
+</html>

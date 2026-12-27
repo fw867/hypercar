@@ -10,6 +10,12 @@ HyperCar 可以把 Android 手机上的地图、音乐和应用投到[无线 Car
 
 自绘车机首页 · 地图已替换为示意图 · [更多界面示例](#界面示例) · [主题开发与投稿](themes/README.md)
 
+![HyperCar 主题编辑器主页，左侧选择组件，中间预览车机布局，右侧调整位置和材质](docs/images/theme-studio.png)
+
+**[快来定制属于你自己的车机主题！下载 HyperCar 主题编辑器（Windows）](https://github.com/fw867/hypercar/raw/refs/heads/main/tools/HyperCar-Theme-Studio.exe)**
+
+如果你觉得自己的主题独一无二，欢迎[提交 PR](themes/README.md#从示例开始)！主题商店收录后，更多车友就能用上你的作品。
+
 [选择画面来源](#手机要求与画面来源) · [车机档案](#车机档案) · [显示与声音](#显示与声音) · [仪表地图与 HUD](#仪表地图与-hud) · [通话与语音](#通话与语音)
 
 ## 注意事项
