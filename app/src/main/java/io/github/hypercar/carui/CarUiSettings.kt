@@ -28,6 +28,25 @@ internal object DesktopPreferences {
     private const val STYLE = "desktop_style"
     private const val ACTIVE = "active_theme_v1"
     private const val RATIO = "home_music_ratio"
+    private const val REMOVAL = "pending_theme_removal"
+
+    // ThemeLibrary serializes removals. Persist intent before changing the other
+    // preferences file, so a crash on either side of its commit is distinguishable.
+    fun prepareRemoval(p: SharedPreferences, id: String): String {
+        val token = "$id:${java.util.UUID.randomUUID()}"
+        check(p.edit().putString(REMOVAL, token).commit())
+        return token
+    }
+
+    fun finishRemoval(p: SharedPreferences, selectedId: String?, token: String): Boolean {
+        // An older completion must not consume the recovery marker for a reinstall.
+        if (p.getString(REMOVAL, null) != token) return false
+        val reset = token.substringBefore(':') == selectedId
+        val edit = p.edit().remove(REMOVAL)
+        if (reset) edit.remove(LEGACY_IMMERSIVE).putString(STYLE, DesktopStyle.LIQUID.id).remove(ACTIVE)
+        edit.apply()
+        return reset
+    }
 
     fun ratio(p: SharedPreferences) = runCatching { p.getFloat(RATIO, Float.NaN) }.getOrNull()
         ?.takeIf { it > 0f && it < 1f }
@@ -44,12 +63,19 @@ internal object DesktopPreferences {
         edit.apply()
     }
 
-    fun load(p: SharedPreferences, readSplit: () -> ByteArray): DesktopSelection {
+    fun load(p: SharedPreferences, committedRemoval: () -> String? = { null }, readSplit: () -> ByteArray): DesktopSelection {
         val photo = p.getString("desktop_photo", null)
         val hasSwitch = p.contains(LEGACY_IMMERSIVE)
         // A theme with no widgets may still carry its own wallpaper and colours.
         // Even a theme from an unsupported format must keep its original bytes.
         val selected = p.contains(ACTIVE) || p.contains(STYLE)
+        val pack = runCatching { p.getString(ACTIVE, null)?.let { ThemeFormat.parse(it.toByteArray()) } }.getOrNull()
+        p.getString(REMOVAL, null)?.let { pending ->
+            // Only startup can discard an uncommitted intent. Avoid loading the
+            // download preferences on normal starts or for a different selection.
+            val removed = pack?.id?.takeIf { it == pending.substringBefore(':') && committedRemoval() == pending }
+            if (finishRemoval(p, removed, pending)) return DesktopSelection(photo = photo)
+        }
         if (!selected) {
             // Builds predating the layout switch could only save a divider width.
             val classic = if (hasSwitch) !p.getBoolean(LEGACY_IMMERSIVE, true) else ratio(p) != null
@@ -65,7 +91,6 @@ internal object DesktopPreferences {
             return DesktopSelection(photo = photo)
         }
         if (hasSwitch) p.edit().remove(LEGACY_IMMERSIVE).apply()
-        val pack = runCatching { p.getString(ACTIVE, null)?.let { ThemeFormat.parse(it.toByteArray()) } }.getOrNull()
         return DesktopSelection(pack?.style ?: DesktopStyle.fromId(p.getString(STYLE, null)), pack, photo)
     }
 
@@ -127,7 +152,7 @@ object CarUiSettings {
         prefs = p
         homeMusicRatio = DesktopPreferences.ratio(p)
         nextDesktop = runCatching {
-            DesktopPreferences.load(p) {
+            DesktopPreferences.load(p, { ThemeLibrary.committedRemoval(context) }) {
                 context.assets.open("desktops/classic_split.json").use { it.readThemeBytes(ThemeFormat.MAX_PACK) }
             }
         }.getOrElse {
@@ -247,14 +272,28 @@ object CarUiSettings {
         prefs?.edit()?.putString("recent_projection_package", packageName)?.apply()
     }
 
+    internal fun prepareThemeRemoval(id: String): String {
+        val store = synchronized(this) { checkNotNull(prefs) }
+        return DesktopPreferences.prepareRemoval(store, id)
+    }
+
+    @Synchronized internal fun finishThemeRemoval(token: String) {
+        if (DesktopPreferences.finishRemoval(checkNotNull(prefs), desktopPack?.id, token)) {
+            nextDesktop = DesktopSelection(photo = nextDesktop.photo)
+        }
+    }
+
     @Synchronized internal fun updateDesktopStyle(style: DesktopStyle) {
         prefs?.let { DesktopPreferences.save(it, style, null) }
         nextDesktop = DesktopSelection(style, photo = nextDesktop.photo)
     }
 
-    @Synchronized internal fun applyTheme(theme: InstalledTheme) {
+    @Synchronized internal fun applyTheme(theme: InstalledTheme): Boolean {
+        // A car-side button may still be visible for a frame after removal on the phone.
+        if (ThemeLibrary.shelf.value.installed[theme.pack.id] !== theme) return false
         prefs?.let { DesktopPreferences.save(it, theme.pack.style, theme.json) }
         nextDesktop = DesktopSelection(theme.pack.style, theme.pack, nextDesktop.photo)
+        return true
     }
 
     // Called under the wallpaper writer mutex on IO. Publish only after durable storage,

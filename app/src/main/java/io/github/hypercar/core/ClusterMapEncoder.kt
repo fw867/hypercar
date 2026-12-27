@@ -55,6 +55,7 @@ class ClusterMapEncoder private constructor(
     }
 
     private class SelfMap(private val binding: InstrumentMapSource.Binding) : MapInput {
+        val phoneUCarDpi = binding.phoneUCarDpi
         override val generation get() = binding.generation
         override val width get() = binding.width
         override val height get() = binding.height
@@ -223,7 +224,7 @@ class ClusterMapEncoder private constructor(
     private var layout = ClusterMapLayout(requireNotNull(clusterViewport(width, height, initialSafe)), initialSafe)
     private data class CaptureLog(val card: Long, val view: DisplayRect, val safe: DisplayRect,
                                   val width: Int, val height: Int, val nativeCrop: Boolean, val cropLeft: Int,
-                                  val cropTop: Int, val scene: Long)
+                                  val cropTop: Int, val scene: Long, val gpu: Boolean = false)
     private var lastCaptureLog: CaptureLog? = null
     private val pixels = ClusterPixelProbe()
     private var lastGrid = 0
@@ -297,7 +298,28 @@ class ClusterMapEncoder private constructor(
         lastGrid = grid
     }
 
-    private fun snapshot(): Frame? {
+    private fun ucarInset(source: MapInput, active: Boolean): Float {
+        val dpi = (source as? SelfMap)?.phoneUCarDpi ?: return 0f
+        if (!HyperCarRepo.bmwId85InstrumentSession) return 0f
+        return layout.phoneUCarInset(source.width, source.height, dpi, active)
+    }
+
+    private fun beginProbe(capture: CaptureLog, sync: Boolean): ClusterPixelProbe.Sample? {
+        val enabled = HyperCarRepo.instrumentPixelDiagnostics
+        if (!enabled || lastCaptureLog != capture) pixels.reset()
+        if (!enabled) return null
+        return pixels.begin(SystemClock.elapsedRealtime(), layout, gpu = capture.gpu, sync = sync)
+    }
+
+    private fun logProbe(probe: ClusterPixelProbe.Sample?, source: MapInput, guidance: Long, size: Int) {
+        if (probe == null || !HyperCarRepo.instrumentPixelDiagnostics) return
+        pixels.record(probe)?.let { report ->
+            HyperCarRepo.log("CLUSTER-PIXELS: card=${source.generation} scene=${lastCaptureLog?.scene} night=$mapNight " +
+                "guidance=$guidance encoded=${size}B gpu=${probe.gpu} $report")
+        }
+    }
+
+    private fun snapshot(sync: Boolean): Frame? {
         val source = card
         val before = mapSample(source)?.forCarWithWindow(source is CarWithMap && source.baidu) ?: return null
         performance.source(source.generation, before.sceneRevision)
@@ -305,7 +327,8 @@ class ClusterMapEncoder private constructor(
         val areaHeight = layout.view.height
         val fullscreenGuidance = source.hasGuidancePanel && before.routeActive
         val beganAt = SystemClock.elapsedRealtime()
-        val plan = layout.capture(source.width, source.height, fullscreenGuidance, before.routeActive) ?: return null
+        val inset = ucarInset(source, before.routeActive)
+        val plan = layout.capture(source.width, source.height, fullscreenGuidance, before.routeActive, inset) ?: return null
         val native = source.snapshot(plan)
         val fallback = if (native == null && source.isCurrent()) plan.fallback(source.width, source.height) else null
         val map = native ?: fallback?.let(source::snapshot) ?: return null
@@ -316,20 +339,18 @@ class ClusterMapEncoder private constructor(
             }
             val capture = CaptureLog(source.generation, layout.view, layout.safe, map.width, map.height,
                 native != null, crop?.left ?: plan.left, crop?.top ?: plan.top, before.sceneRevision)
-            val enabled = source is CarWithMap && HyperCarRepo.instrumentPixelDiagnostics
-            if (!enabled || lastCaptureLog != capture) pixels.reset()
-            val probe = if (enabled) pixels.begin(SystemClock.elapsedRealtime(), layout) else null
+            val probe = beginProbe(capture, sync)
             observeGrid(map, crop, lastCaptureLog != capture, probe)
+            val placement = layout.placement(plan, source.width, source.height, fullscreenGuidance, before.routeActive, inset)
             if (lastCaptureLog != capture) {
                 lastCaptureLog = capture
                 HyperCarRepo.log("CLUSTER: map sample card=${capture.card} area=${areaWidth}x$areaHeight " +
                     "sample=${map.width}x${map.height} nativeCrop=${capture.nativeCrop} " +
                     "source=${source.width}x${source.height} crop=(${plan.left},${plan.top},${plan.width},${plan.height}) " +
-                    "fallbackCrop=${crop?.toShortString() ?: "none"} fullscreenGuidance=$fullscreenGuidance routeActive=${before.routeActive} " +
+                    "fallbackCrop=${crop?.toShortString() ?: "none"} zoom=${placement.zoom} ucarInset=$inset fullscreenGuidance=$fullscreenGuidance routeActive=${before.routeActive} " +
                     "overlayAllowed=${layout.showGuidanceOverlay} bannerTop=${layout.bannerTop.toInt()} bannerHeight=${layout.bannerHeight.toInt()} " +
                     "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms")
             }
-            val placement = layout.placement(plan, source.width, source.height, fullscreenGuidance, before.routeActive)
             return Frame(source, before.cue, map, placement, crop, before.revision, probe)
         }
         map.recycle()
@@ -411,8 +432,9 @@ class ClusterMapEncoder private constructor(
         }
         // A route may start or end while waiting for an otherwise static map.
         val fullscreenGuidance = source.hasGuidancePanel && currentObs.routeActive
-        val plan = layout.capture(source.width, source.height, fullscreenGuidance, currentObs.routeActive) ?: return null
-        val placement = layout.placement(plan, source.width, source.height, fullscreenGuidance, currentObs.routeActive)
+        val inset = ucarInset(source, currentObs.routeActive)
+        val plan = layout.capture(source.width, source.height, fullscreenGuidance, currentObs.routeActive, inset) ?: return null
+        val placement = layout.placement(plan, source.width, source.height, fullscreenGuidance, currentObs.routeActive, inset)
         val scale = placement.scale
         val visW = bounds.width / scale
         val visH = bounds.height / scale
@@ -423,6 +445,9 @@ class ClusterMapEncoder private constructor(
         val v0 = (visTop / source.height).coerceIn(0f, 1f)
         val v1 = ((visTop + visH) / source.height).coerceIn(0f, 1f)
         val frameSeq = gpu.mapFrameSeq()
+        val capture = CaptureLog(source.generation, bounds, layout.safe, plan.width, plan.height,
+            nativeCrop = true, cropLeft = plan.left, cropTop = plan.top, scene = currentObs.sceneRevision, gpu = true)
+        val probe = beginProbe(capture, sync)
         if (sync) caster.requestSyncFrame()
         val pts = System.nanoTime() / 1000
         samples.begin(pts)
@@ -444,6 +469,7 @@ class ClusterMapEncoder private constructor(
             performance = performance,
             clusterMapNight = mapNight,
             frameFloorNs = source.frameFloorNs,
+            probe = probe,
         )
         performance.compose(prepNs + (System.nanoTime() - composeAt))
         if (!drawn) {
@@ -454,7 +480,7 @@ class ClusterMapEncoder private constructor(
             return null
         }
         val bytes = awaitEncoded(timeout) ?: return null
-        if (mapSample(source)?.revision != currentObs.revision) return null
+        if (!source.verifySample() || mapSample(source)?.revision != currentObs.revision) return null
         lastSampleGuidance = currentObs.revision
         lastGpuSeq = frameSeq
         lastGpuOverlayVersion = overlays.revision
@@ -465,14 +491,14 @@ class ClusterMapEncoder private constructor(
         lastGpuHeight = source.height
         lastGpuGuidance = currentObs.revision
         gpuFrames++
-        val capture = CaptureLog(source.generation, layout.view, layout.safe, plan.width, plan.height,
-            nativeCrop = true, cropLeft = plan.left, cropTop = plan.top, scene = currentObs.sceneRevision)
         if (lastCaptureLog != capture) {
             lastCaptureLog = capture
             HyperCarRepo.log("CLUSTER: gpu zero-copy card=${capture.card} area=${bounds.width}x${bounds.height} " +
                 "source=${source.width}x${source.height} crop=(${plan.left},${plan.top},${plan.width},${plan.height}) " +
+                "visible=($visLeft,$visTop,$visW,$visH) zoom=${placement.zoom} ucarInset=$inset safe=${layout.safe} " +
                 "fullscreenGuidance=$fullscreenGuidance routeActive=${currentObs.routeActive} overlayAllowed=${layout.showGuidanceOverlay}")
         }
+        logProbe(probe, source, currentObs.revision, bytes.size)
         return bytes
     }
 
@@ -569,7 +595,7 @@ class ClusterMapEncoder private constructor(
             performance.source(source.generation, before.sceneRevision)
             if (options and SHOW_ETA != 0) BaiduNavigation.requestTrip(before.cue)
             return samples.gpuOrCanvas(
-                gpu = { renderSampleViaGpu(source, before, sync, options, timeout)?.takeIf { source.verifySample() } },
+                gpu = { renderSampleViaGpu(source, before, sync, options, timeout) },
                 canvas = { sampleCanvas(sync, options, timeout) },
             )
         }
@@ -578,7 +604,7 @@ class ClusterMapEncoder private constructor(
 
     private fun sampleCanvas(sync: Boolean, options: Int, timeout: Long): ByteArray? {
         val captureAt = System.nanoTime()
-        val next = snapshot()
+        val next = snapshot(sync)
         performance.capture(System.nanoTime() - captureAt)
         if (next == null) {
             captureMisses++
@@ -595,12 +621,7 @@ class ClusterMapEncoder private constructor(
         }
         val bytes = awaitEncoded(timeout) ?: return null
         if (!next.source.verifySample() || mapSample(next.source)?.revision != next.guidance) return null
-        if (next.probe != null && HyperCarRepo.instrumentPixelDiagnostics) {
-            pixels.record(next.probe)?.let { report ->
-                HyperCarRepo.log("CLUSTER-PIXELS: card=${next.source.generation} scene=${lastCaptureLog?.scene} night=$mapNight " +
-                    "guidance=${next.guidance} encoded=${bytes.size}B $report")
-            }
-        }
+        logProbe(next.probe, next.source, next.guidance, bytes.size)
         lastSampleGuidance = next.guidance
         return bytes
     }

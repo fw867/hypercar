@@ -272,6 +272,12 @@
     <string name="theme_no_results">No themes found</string>
     <string name="theme_no_category">No themes in this category yet</string>
     <string name="theme_detail">Theme details</string>
+    <string name="theme_delete">Delete theme</string>
+    <string name="theme_delete_confirm">Delete “%1$s”?</string>
+    <string name="theme_delete_hint">This removes the theme from this device. Your current projection and exported files are unaffected.</string>
+    <string name="theme_delete_selected">This is your selected theme. The default theme will be used on the next connection. Your current projection and personal wallpaper are unaffected.</string>
+    <string name="theme_deleted">Local theme deleted</string>
+    <string name="theme_delete_failed">Could not delete the theme. Reopen its details and try again.</string>
     <string name="theme_preview_day">Day preview</string>
     <string name="theme_preview_night">Night preview</string>
     <string name="theme_save_selection">Select theme</string>

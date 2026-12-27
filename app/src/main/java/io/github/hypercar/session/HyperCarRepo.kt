@@ -1301,8 +1301,9 @@ object HyperCarRepo {
     internal val carLifeLinkTripAllowed: Boolean get() = carWithHudNavigationAllowed &&
         CarLifeSourcePolicy.allowsLinkTrip(sessionCarSource)
     internal val instrumentMapAllowed: Boolean get() = selfInstrumentMapAllowed || instrumentMapAccess != null
-    internal val instrumentPixelDiagnostics: Boolean get() = logRecording && sessionLive.get() &&
+    internal val bmwId85InstrumentSession: Boolean get() = sessionLive.get() &&
         sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id
+    internal val instrumentPixelDiagnostics: Boolean get() = logRecording && bmwId85InstrumentSession
 
     internal fun connect(context: Context, systemPrompt: SystemDiscoverabilityPrompt? = null) =
         requestConnect(context, manual = true, source = "manual", systemPrompt = systemPrompt,

@@ -11,6 +11,64 @@ class DesktopPreferencesTest {
     private fun bundled(id: String) = root.resolve("builtin/desktops/$id.json").readBytes()
     private fun reopen(p: SharedPreferences) = DesktopPreferences.load(p) { error("unexpected migration") }
 
+    @Test fun recoverOnlyCommittedRemovalAndKeepTheCurrentSessionUntilReconnect() {
+        val json = root.resolve("community/coast.json").readText()
+        val values = mutableMapOf<String, Any>("active_theme_v1" to json, "desktop_photo" to "photo.jpg",
+            "home_music_ratio" to .42f)
+        val p = preferences(values)
+        val initial = reopen(p)
+        val live = SessionTheme().apply { begin(1, initial) }
+        val token = DesktopPreferences.prepareRemoval(p, "coast")
+        val interrupted = values.toMutableMap()
+        // Death before committing the library change must leave the selection intact.
+        assertEquals(initial, DesktopPreferences.load(preferences(values.toMutableMap()), { null }) { error("migration") })
+        // Death after committing the library change must agree with the normal completion path.
+        assertTrue(DesktopPreferences.finishRemoval(p, "coast", token))
+        val restarted = preferences(interrupted)
+        val recovered = DesktopPreferences.load(restarted, { token }) { error("migration") }
+        assertEquals(DesktopSelection(photo = "photo.jpg"), recovered)
+        assertEquals(reopen(p), recovered)
+        assertEquals(.42f, DesktopPreferences.ratio(restarted))
+        assertEquals(values, interrupted)
+        assertEquals(recovered, DesktopPreferences.load(restarted, { error("journal already cleared") }) { error("migration") })
+        live.begin(1, recovered)
+        assertSame(initial, live.active)
+        live.begin(2, recovered)
+        assertEquals(recovered, live.active)
+    }
+
+    @Test fun staleRemovalCannotClearAReinstallOrAnotherSelection() {
+        val json = root.resolve("community/coast.json").readText()
+        val p = preferences(mutableMapOf("active_theme_v1" to json))
+        val original = reopen(p)
+        val old = DesktopPreferences.prepareRemoval(p, "coast")
+        assertTrue(DesktopPreferences.finishRemoval(p, "coast", old))
+        DesktopPreferences.save(p, original.style, json)
+        val newer = DesktopPreferences.prepareRemoval(p, "coast")
+        assertNotEquals(old, newer)
+        assertFalse(DesktopPreferences.finishRemoval(p, "coast", old))
+        assertEquals(original, DesktopPreferences.load(p, { old }) { error("migration") })
+        val current = DesktopPreferences.prepareRemoval(p, "coast")
+        DesktopPreferences.save(p, DesktopStyle.LIQUID, bundled("classic_split").decodeToString())
+        val restored = DesktopPreferences.load(p, { current }) { error("migration") }
+        assertEquals("classic_split", restored.pack?.id)
+        assertEquals(restored, reopen(p))
+    }
+
+    @Test fun staleCompletionCannotConsumeTheMarkerForASecondCommittedRemoval() {
+        val json = root.resolve("community/coast.json").readText()
+        val saved = mutableMapOf<String, Any>("active_theme_v1" to json)
+        val p = preferences(saved)
+        val first = DesktopPreferences.prepareRemoval(p, "coast")
+        assertTrue(DesktopPreferences.finishRemoval(p, "coast", first))
+        DesktopPreferences.save(p, DesktopStyle.LIQUID, json)
+        val second = DesktopPreferences.prepareRemoval(p, "coast")
+        val before = saved.toMap()
+        assertFalse(DesktopPreferences.finishRemoval(p, "coast", first))
+        assertEquals(before, saved)
+        assertNull(DesktopPreferences.load(preferences(saved.toMutableMap()), { second }) { error("migration") }.pack)
+    }
+
     @Test fun explicitClassicOrOlderDividerMigratesOnceAndLeavesOtherKeysAlone() {
         for (switch in listOf(false, null)) {
             val saved = mutableMapOf<String, Any>("desktop_photo" to "photo.jpg", "default_map" to "amap",
@@ -108,8 +166,9 @@ class DesktopPreferencesTest {
             return proxy(SharedPreferences.Editor::class.java) { self, name, args ->
                 when (name) {
                     "remove", "putString", "putFloat" -> self.also { pending[args[0] as String] = args.getOrNull(1) }
-                    "apply" -> null.also {
+                    "apply", "commit" -> {
                         pending.forEach { (key, value) -> if (value == null) values.remove(key) else values[key] = value }
+                        if (name == "commit") true else null
                     }
                     else -> error(name)
                 }

@@ -116,6 +116,51 @@ class ThemeMaterialTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun removingThemeKeepsSharedPicturesAndDefersTheLiveWallpaperUntilReconnect() {
+        val dir = java.nio.file.Files.createTempDirectory("theme-remove").toFile()
+        try {
+            val shared = ThemeArchive.withPictures(theme, listOf(a))
+            val removed = ThemeArchive.withPictures(theme, listOf(a, b))
+            ThemeArchive.install(dir, removed) {}
+            val unrelated = dir.resolve("0".repeat(64)).also { it.createNewFile() }
+            val shelf = ThemeShelf().withLocal(removed).withLocal(shared).withoutLocal(removed)
+            val pending = removed.pack.pictures.map { it.sha256 }.toSet() + "../unsafe"
+            val live = SessionTheme()
+            live.begin(1, DesktopSelection(removed.pack.style, removed.pack))
+            val deferred = ThemeArchive.prune(dir, pending, shelf, null, live.active.pack)
+            assertEquals(setOf(ThemeFormat.hash(b)), deferred)
+            assertArrayEquals(b, dir.resolve(ThemeFormat.hash(b)).readBytes())
+            live.begin(2, DesktopSelection())
+            assertTrue(ThemeArchive.prune(dir, deferred, shelf, null, live.active.pack).isEmpty())
+            assertFalse(dir.resolve(ThemeFormat.hash(b)).exists())
+            assertArrayEquals(a, dir.resolve(ThemeFormat.hash(a)).readBytes())
+            assertTrue(unrelated.exists())
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun reinstallProtectsRepairedLivePicturesAndSupersedesPendingCleanup() {
+        val dir = java.nio.file.Files.createTempDirectory("theme-reinstall").toFile()
+        try {
+            val active = ThemeArchive.withPictures(theme, listOf(a)).pack
+            val candidate = ThemeArchive.withPictures(theme, listOf(a, b))
+            val pending = candidate.pack.pictures.map { it.sha256 }.toSet()
+            // The live file was missing. An aborted reinstall repairs it, but must
+            // roll back the unrelated new picture.
+            assertThrows(IllegalStateException::class.java) {
+                ThemeArchive.install(dir, candidate, { hash -> active.pictures.any { it.sha256 == hash } }) {
+                    error("metadata write failed")
+                }
+            }
+            assertArrayEquals(a, dir.listFiles()!!.single().readBytes())
+            ThemeArchive.install(dir, candidate) {}
+            val shelf = ThemeShelf().withLocal(candidate)
+            // Replay the previous deletion's cleanup after both reinstall and reconnect.
+            assertTrue(ThemeArchive.prune(dir, pending, shelf, null, null).isEmpty())
+            assertArrayEquals(a, dir.resolve(ThemeFormat.hash(a)).readBytes())
+            assertArrayEquals(b, dir.resolve(ThemeFormat.hash(b)).readBytes())
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun changingWallpaperRetainsOnlyPendingAndLiveConnectionFiles() {
         val dir = java.nio.file.Files.createTempDirectory("desktop-photo").toFile()
         try {

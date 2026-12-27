@@ -522,6 +522,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
         performance: ClusterMapPerformance,
         clusterMapNight: Boolean,
         frameFloorNs: Long = Long.MIN_VALUE,
+        probe: ClusterPixelProbe.Sample? = null,
     ): Boolean {
         if (!hasLiveMapFrame(frameFloorNs) || !output.isValid) return false
         val config = eglConfig ?: return false
@@ -626,7 +627,7 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             ))
             clusterVertices.position(0)
             GLES20.glUseProgram(clusterProgram)
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(clusterProgram, "mapBrightness"), clusterMapBrightness(clusterMapNight))
+            val brightness = GLES20.glGetUniformLocation(clusterProgram, "mapBrightness")
             val pos = GLES20.glGetAttribLocation(clusterProgram, "p")
             val uv = GLES20.glGetAttribLocation(clusterProgram, "uv")
             GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 16, clusterVertices)
@@ -640,8 +641,14 @@ internal class CodecSurfaceBridge(output: Surface, private val sw: Int, private 
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
             GLES20.glUniform1i(GLES20.glGetUniformLocation(clusterProgram, "image"), 0)
+            if (probe != null) {
+                if (GLES20.glGetError() != GLES20.GL_NO_ERROR) return false
+                probe.readGpuSource(targetHeight, brightness)
+            }
+            GLES20.glUniform1f(brightness, clusterMapBrightness(clusterMapNight))
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             if (GLES20.glGetError() != GLES20.GL_NO_ERROR) return false
+            probe?.readBeforeSwap(targetHeight)
             if (!EGLExt.eglPresentationTimeANDROID(display, clusterWindow, ptsUs * 1000L)) return false
             return EGL14.eglSwapBuffers(display, clusterWindow)
         } finally {

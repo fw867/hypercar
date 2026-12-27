@@ -203,8 +203,8 @@ internal class LocalCallMute(
     private val persist: (CallOutputJournal.State) -> Boolean = { true },
     private val renewRecoveryScope: () -> Boolean = { true },
     private val authorizeRestore: (Boolean) -> (() -> Boolean)? = { { true } },
-    private val dispatchCurrent: () -> Boolean = { true },
-    private val commitDispatch: () -> Boolean = { true },
+    private val dispatchAccess: () -> CallMuteAccess = { CallMuteAccess.READY },
+    private val commitDispatch: (stillAuthorized: () -> Boolean) -> Boolean = { it() },
     private val cancelUndispatched: () -> Unit = { persist(CallOutputJournal.State.CLEAR) },
     private val handsetDevice: () -> Int? = { if (handsetRoute()) AudioDeviceInfo.TYPE_BUILTIN_EARPIECE else null },
     private val describeNonHandset: () -> String? = { null },
@@ -232,7 +232,9 @@ internal class LocalCallMute(
     private var compatibility = false
     private var compatibilitySuppressed = false
     private var rtcpConfirmed = false
-    private var pendingDeadline = 0L
+    private data class Receipt(val deadline: Long, val device: Int? = null)
+    private var pending: Receipt? = null
+    private var loggedReceipt = false
     private var reservedUntil = 0L
     private var nextRouteCheck = 0L
     private var nextScopeRenewal = 0L
@@ -267,7 +269,11 @@ internal class LocalCallMute(
         val now = elapsed()
         val deadline = raw and Long.MAX_VALUE
         val compat = raw < 0
-        if (deadline <= now || deadline - now > (if (compat) 350L else LEASE_MS)) return
+        if (deadline <= now || deadline - now > (if (compat) 350L else LEASE_MS)) {
+            traceSkip(if (deadline <= now) "local_output skip_receipt_expired_on_arrival"
+                else "local_output skip_receipt_out_of_range")
+            return
+        }
         if (compat && (rtcpConfirmed || compatibilitySuppressed)) return
         if (!compat) rtcpConfirmed = true
         compatibility = compat
@@ -280,32 +286,69 @@ internal class LocalCallMute(
             // and identity. Repeated arrivals cannot slide this bound forward.
             reservedUntil = maxOf(reservedUntil, minOf(deadline, until + 100))
         }
-        pendingDeadline = maxOf(pendingDeadline, deadline)
+        enqueue(Receipt(deadline))
     }
 
-    fun confirmPending(authorize: () -> Boolean) {
-        val deadline = synchronized(this) {
-            if (pendingDeadline == 0L) return
-            pendingDeadline.also { pendingDeadline = 0L }
+    // Keep the original monotonic deadline, even across a refresh or a volume fallback.
+    // A delayed decision must never displace a fresher receipt from the audio reader.
+    private fun enqueue(receipt: Receipt) {
+        if (receipt.deadline > (pending?.deadline ?: 0L)) pending = receipt
+    }
+
+    fun confirmPending(authorize: () -> CallMuteAccess) {
+        val receipt = synchronized(this) {
+            val next = pending ?: return
+            pending = null
+            if (!loggedReceipt) {
+                loggedReceipt = true
+                trace("local_output receipt compat=$compatibility remaining_ms=${next.deadline - elapsed()}")
+            }
+            next
         }
         try {
-            confirm(deadline, authorize)
+            confirm(receipt, authorize)
         } finally {
-            synchronized(this) { if (pendingDeadline == 0L) reservedUntil = 0L }
+            synchronized(this) { if (pending == null) reservedUntil = 0L }
         }
     }
 
-    fun confirm(validUntil: Long, authorize: () -> Boolean) {
+    fun confirm(validUntil: Long, authorize: () -> CallMuteAccess) = confirm(Receipt(validUntil), authorize)
+
+    private fun confirm(receipt: Receipt, authorize: () -> CallMuteAccess) {
+        val validUntil = receipt.deadline
         // Binder reads may return after the watchdog has already restored this mute.
         val (observedGeneration, heldVolume, useVolumeFallback) = synchronized(this) {
             if (retiring || restoreRequested || suppressed) return
             Triple(muteGeneration, activeVolume, streamMuteUnsupported)
         }
-        val now = elapsed()
-        if (validUntil <= now || validUntil - now > LEASE_MS || !authorize()) return
+        // Only an undispatched receipt for this live call may wait for the next watchdog tick.
+        // Neither the reservation for an existing mute nor the receipt itself is renewed here.
+        fun readyOrDefer(access: CallMuteAccess, device: Int? = receipt.device): Boolean {
+            val now = elapsed()
+            if (validUntil <= now || validUntil - now > LEASE_MS) {
+                traceSkip("local_output skip_receipt_expired")
+                return false
+            }
+            if (access == CallMuteAccess.READY) return true
+            if (access == CallMuteAccess.REFRESHING) {
+                // The first check can precede the route read. Pin the receipt on
+                // the mute worker so it cannot migrate to another handset route.
+                val pinned = device ?: currentHandsetDevice() ?: return false
+                synchronized(this) {
+                    if (retiring || restoreRequested || suppressed || muteGeneration != observedGeneration ||
+                        elapsed() >= validUntil) return false
+                    enqueue(Receipt(validUntil, pinned))
+                }
+                traceSkip("local_output receipt_deferred identity_refresh")
+            } else traceSkip("local_output skip_endpoint_revoked")
+            return false
+        }
+        if (!readyOrDefer(authorize())) return
         val device = currentHandsetDevice()
-        if (device == null || (heldVolume != null && device != heldVolume.device)) {
+        if (device == null || (heldVolume != null && device != heldVolume.device) ||
+            (receipt.device != null && device != receipt.device)) {
             if (synchronized(this) { ownsMute }) requestRestore()
+            else if (device != null) traceSkip("local_output skip_route_changed")
             else traceSkip(runCatching(describeNonHandset).getOrNull() ?: "local_output skip_not_handset")
             return
         }
@@ -319,7 +362,8 @@ internal class LocalCallMute(
         }
         // The call or socket can change during the volume read. Recheck the
         // live endpoint outside the watchdog lock before extending a lease.
-        if (muted == true && !runCatching(authorize).getOrDefault(false)) return
+        if (muted == null) traceSkip("local_output skip_mute_readback_unavailable")
+        if (muted == true && !readyOrDefer(runCatching(authorize).getOrDefault(CallMuteAccess.REVOKED), device)) return
         val ownedGeneration = synchronized(this) {
             if (compatibility) expire()
             if (muteGeneration != observedGeneration || retiring || restoreRequested || suppressed) return
@@ -366,7 +410,11 @@ internal class LocalCallMute(
             return
         }
         val currentDevice = currentHandsetDevice()
-        if (currentDevice == null || !runCatching(authorize).getOrDefault(false) || elapsed() >= validUntil) return
+        if (currentDevice == null || currentDevice != device) {
+            traceSkip("local_output skip_route_changed")
+            return
+        }
+        if (!readyOrDefer(runCatching(authorize).getOrDefault(CallMuteAccess.REVOKED), currentDevice)) return
         val candidateVolume = if (useVolumeFallback) {
             val reducer = reduceVolume
             if (reducer == null || restoreVolume == null || isVolumeReduced == null) {
@@ -388,11 +436,16 @@ internal class LocalCallMute(
             // The Android route query can block. Run it after all journal I/O and outside the
             // watchdog monitor, then fence cancellation, cached identity and time at dispatch.
             val latestDevice = currentHandsetDevice()
-            val routeMatches = if (candidateVolume != null) latestDevice == candidateVolume.device else latestDevice != null
+            val routeMatches = latestDevice == currentDevice
+            var access = CallMuteAccess.READY
             val dispatched = synchronized(this) {
-                val current = routeMatches && !retiring && !restoreRequested && dispatchCurrent()
-                val dispatchTime = elapsed()
-                if (current && dispatchTime < validUntil && commitDispatch()) {
+                var dispatchTime = 0L
+                val committed = routeMatches && commitDispatch {
+                    access = if (!retiring && !restoreRequested) dispatchAccess() else CallMuteAccess.REVOKED
+                    dispatchTime = elapsed()
+                    access == CallMuteAccess.READY && dispatchTime < validUntil
+                }
+                if (committed) {
                     ownsMute = true
                     activeVolume = candidateVolume
                     muteInFlight = true
@@ -406,13 +459,17 @@ internal class LocalCallMute(
             }
             if (!dispatched) {
                 cancelUndispatched()
+                if (!routeMatches) traceSkip("local_output skip_route_changed")
+                else if (readyOrDefer(access, currentDevice)) traceSkip("local_output skip_journal_commit_failed")
                 return
             }
         }
         val applied = runCatching {
             if (candidateVolume != null) {
                 checkNotNull(reduceVolume).invoke(candidateVolume) {
-                    synchronized(this) { !retiring && !restoreRequested && dispatchCurrent() && elapsed() < validUntil }
+                    synchronized(this) {
+                        !retiring && !restoreRequested && dispatchAccess() == CallMuteAccess.READY && elapsed() < validUntil
+                    }
                 }
             } else setMuted(true)
         }.isSuccess
@@ -429,7 +486,10 @@ internal class LocalCallMute(
                 return
             }
         }
-        if ((!applied && (candidateVolume != null || reduceVolume == null)) || !authorize() || elapsed() >= validUntil) {
+        // A dispatched write may have taken effect even when Binder threw. Never replay it.
+        val postWriteAccess = if (!applied && (candidateVolume != null || reduceVolume == null)) null else authorize()
+        if (postWriteAccess != CallMuteAccess.READY || elapsed() >= validUntil) {
+            traceSkip("local_output restore_after_dispatch applied=$applied access=$postWriteAccess expired=${elapsed() >= validUntil}")
             requestRestore()
             return
         }
@@ -462,7 +522,7 @@ internal class LocalCallMute(
                             muteUnconfirmed = false
                             streamMuteUnsupported = true
                             muteGeneration++
-                            pendingDeadline = maxOf(pendingDeadline, validUntil)
+                            enqueue(Receipt(validUntil, currentDevice))
                         }
                     }
                 }
@@ -484,7 +544,7 @@ internal class LocalCallMute(
             restoreRequested = true
             if (compatibility) {
                 compatibilitySuppressed = true
-                pendingDeadline = 0L
+                pending = null
             }
         }
     }
@@ -508,6 +568,8 @@ internal class LocalCallMute(
 
     @Synchronized fun requestRestore(retire: Boolean = false) {
         if (retire) retiring = true
+        pending = null
+        reservedUntil = 0L
         if (ownsMute) restoreRequested = true
     }
 
@@ -625,9 +687,11 @@ internal class CallOutputJournal(
         }
     }.isSuccess
 
-    @Synchronized fun commitArm(owner: Any): Boolean {
+    @Synchronized fun commitArm(owner: Any, stillAuthorized: () -> Boolean = { true }): Boolean {
         val prepared = beforeDispatch ?: return false
-        if (writer !== owner || rollback != null) return false
+        // Revalidate after acquiring the journal monitor. This callback only
+        // polls the socket and reads cached state, never a Telecom Binder call.
+        if (writer !== owner || rollback != null || !stillAuthorized()) return false
         // Dispatch starts at this shared byte store. A new shell sees either the original
         // record or the complete unconfirmed write, including when the Binder reply is lost.
         prepared.mapping.put(0, prepared.committed)
@@ -1115,9 +1179,12 @@ internal class ShellCallAudio(
                 try {
                     active.outputMute.checkRoute()
                     active.outputMute.confirmPending {
-                        !stopping && session === active && active.endpoint.runWhileAuthorized(startBefore = Long.MAX_VALUE) {
-                            runCatching { socketOpen(active.socket.fileDescriptor) }.getOrDefault(false)
-                        } == true
+                        if (stopping || session !== active) CallMuteAccess.REVOKED
+                        else active.endpoint.runWhileAuthorized {
+                            if (runCatching { socketOpen(active.socket.fileDescriptor) }.getOrDefault(false))
+                                callIdentity.muteAccess(active.callId)
+                            else CallMuteAccess.REVOKED
+                        } ?: CallMuteAccess.REVOKED
                     }
                 } finally {
                     muteWorkInFlight.set(false)
@@ -1327,12 +1394,12 @@ internal class ShellCallAudio(
                         localRecoveryScope.get()?.let { restoreAuthorization(it, confirmed, manager) }
                             ?.takeIf { session === current }
                 },
-                dispatchCurrent = {
-                    runCatching { socketOpen(pair[0].fileDescriptor) }.getOrDefault(false) &&
-                        !stopping && session?.endpoint === endpoint && endpoint.isLive() &&
-                        callIdentity.muteDispatchCurrent(callId)
+                dispatchAccess = {
+                    if (runCatching { socketOpen(pair[0].fileDescriptor) }.getOrDefault(false) &&
+                        !stopping && session?.endpoint === endpoint && endpoint.isLive()
+                    ) callIdentity.muteAccess(callId) else CallMuteAccess.REVOKED
                 },
-                commitDispatch = { journal?.commitArm(journalOwner) == true },
+                commitDispatch = { journal?.commitArm(journalOwner, it) == true },
                 cancelUndispatched = { journal?.abortArm(journalOwner) },
                 handsetDevice = { currentHandsetDevice(manager) },
                 describeNonHandset = {

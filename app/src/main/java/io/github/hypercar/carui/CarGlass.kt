@@ -65,7 +65,10 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
     val dark = CarUiSettings.themeMode.isDark(receiver.effectiveUiNight, isSystemInDarkTheme())
     val context = LocalContext.current
     val desktop = remember { CarUiCaster.activeDesktop }
-    LaunchedEffect(desktop) { PersonalWallpaper.prune(context.applicationContext) }
+    LaunchedEffect(desktop) {
+        PersonalWallpaper.prune(context.applicationContext)
+        ThemeLibrary.prune(context.applicationContext)
+    }
     val displayPack = remember(desktop.pack) { desktop.pack?.forRendering() }
     val layer = displayPack?.wallpaper?.layer(dark)
     val selection = CarUiSettings.wallpaper

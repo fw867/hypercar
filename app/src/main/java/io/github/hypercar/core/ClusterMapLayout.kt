@@ -71,19 +71,27 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
         return top.roundToInt().coerceIn(0, spare)
     }
 
-    private fun panelWidth(width: Int, spare: Int, fullscreenGuidance: Boolean): Float =
-        if (fullscreenGuidance && safe.width < view.width) minOf(spare.toFloat(), width / 4f) else 0f
+    // Measured in follow mode on the phone's full UCar layout. At 280 dpi the
+    // marker sits ~221px (cruise) or ~345px (guidance) right of the source
+    // center on both the card and the fullscreen surface. These are effective
+    // insets, not the width of a particular view or the spare crop columns.
+    fun phoneUCarInset(width: Int, height: Int, dpi: Int?, routeActive: Boolean): Float {
+        if (dpi == null || dpi <= 0 || width <= height || safe.width >= view.width) return 0f
+        val dp = if (routeActive) 394f else 252f
+        return minOf(width * .5f, dp * dpi / 160f)
+    }
+
+    private fun panelWidth(width: Int, spare: Int, fullscreenGuidance: Boolean, ucarInset: Float): Float =
+        if (ucarInset > 0f) ucarInset
+        else if (fullscreenGuidance && safe.width < view.width) minOf(spare.toFloat(), width / 4f) else 0f
 
     fun capture(width: Int, height: Int, fullscreenGuidance: Boolean,
-                routeActive: Boolean = fullscreenGuidance): InstrumentMapCapture? =
+                routeActive: Boolean = fullscreenGuidance, ucarInset: Float = 0f): InstrumentMapCapture? =
         InstrumentMapCapture.plan(width, height, view.width, view.height, fillBackground = true,
             topForHeight = { cropTop(height, it, routeActive) }) { cropWidth ->
             val spare = width - cropWidth
-            // In wide UCar guidance the left panel takes roughly a quarter of the source
-            // (map midpoint near x=1710 on 2736x800). Never exclude it on a card or in cruise.
-            // Clamp the final crop to available space instead of turning the
-            // entire offset on/off when that space crosses one panel width.
-            val panel = panelWidth(width, spare, fullscreenGuidance)
+            // Clamp the capture rectangle, never the measured anchor.
+            val panel = panelWidth(width, spare, fullscreenGuidance, ucarInset)
             if (panel == 0f && centerX == .5f) spare / 2
             else ((width + panel) / 2f - cropWidth * centerX).roundToInt().coerceIn(0, spare)
         }
@@ -101,20 +109,24 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
      * have no spare columns, leaving the marker outside an 8px strip. Apply the minimum
      * extra uniform scale at composition, pinned vertically to the same source point. */
     fun placement(plan: InstrumentMapCapture, sourceWidth: Int, sourceHeight: Int,
-                  fullscreenGuidance: Boolean, routeActive: Boolean): Placement {
+                  fullscreenGuidance: Boolean, routeActive: Boolean, ucarInset: Float = 0f): Placement {
         val base = maxOf(view.width.toFloat() / plan.width, view.height.toFloat() / plan.height)
-        val panel = panelWidth(sourceWidth, sourceWidth - plan.width, fullscreenGuidance)
+        val panel = panelWidth(sourceWidth, sourceWidth - plan.width, fullscreenGuidance, ucarInset)
         val markerX = (sourceWidth + panel) / 2f - plan.left
         val target = centerX * view.width
         val delta = target - (view.width / 2f + (markerX - plan.width / 2f) * base)
         // Do not chase subpixel rounding, or magnify the map to reach a remote axis.
         if (abs(delta) <= 1f) return Placement(base, 0f, 0f, 1f)
         val required = if (delta > 0) target / markerX else (view.width - target) / (plan.width - markerX)
-        val zoom = (required / base).coerceIn(1f, 1.04f)
+        // Fit the distance from the marker to the right edge when panning
+        // alone is insufficient. Bound magnification on remote/narrow axes.
+        val maxZoom = if (ucarInset > 0f && delta < 0f && plan.left + plan.width == sourceWidth) 2.3f else 1.04f
+        val zoom = (required / base).coerceIn(1f, maxZoom)
         val scale = base * zoom
         val limit = ((plan.width * scale - view.width) / 2f).coerceAtLeast(0f)
         val x = target - view.width / 2f - (markerX - plan.width / 2f) * scale
-        val markerY = sourceHeight * (if (routeActive) .75f else .5f) - plan.top
+        val markerY = sourceHeight * (if (ucarInset > 0f) { if (routeActive) .72f else .70f }
+            else if (routeActive) .75f else .5f) - plan.top
         val y = (plan.height / 2f - markerY.coerceIn(0f, plan.height.toFloat())) * (scale - base)
         return Placement(scale, x.coerceIn(-limit, limit), y, zoom)
     }

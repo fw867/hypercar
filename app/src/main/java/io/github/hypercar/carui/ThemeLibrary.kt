@@ -17,6 +17,8 @@ internal enum class ThemeSource { BUNDLED, STORE, IMPORTED, UNKNOWN }
 internal data class InstalledTheme(val pack: DesktopPack, val json: String,
     val assets: Map<String, ByteArray> = emptyMap(), val source: ThemeSource = ThemeSource.IMPORTED) {
     val size = json.toByteArray().size + pack.pictures.sumOf { it.bytes }
+    // A bundled id may have a downloaded update or a legacy source record.
+    val removable get() = source != ThemeSource.BUNDLED && pack.id !in bundledIds
 
     // Keep provenance local. Older versions can still read and replace the raw JSON,
     // so a source record applies only to the exact bytes saved alongside it.
@@ -60,6 +62,7 @@ internal data class ThemeOffer(
 ) {
     val download = listing?.takeUnless { previewInstalled && installed != null }
     val shareable = installed?.takeIf { download == null }
+    val removable = shareable?.takeIf { it.removable }
     val pack = download?.pack ?: requireNotNull(installed).pack
     val source = if (download != null) ThemeSource.STORE else requireNotNull(installed).source
     val size get() = download?.size ?: requireNotNull(installed).size
@@ -72,6 +75,9 @@ internal data class ThemeOffer(
 internal data class ThemeShelf(
     val installed: Map<String, InstalledTheme> = emptyMap(),
     val online: List<ThemeListing> = emptyList(),
+    // StateFlow/Compose may skip the intermediate empty shelf on a fast
+    // reinstall. Refresh actions even if every byte of the new copy matches.
+    private val removalRevision: Long = 0,
 ) {
     // An active snapshot can outlive both a store update and the APK it came from.
     fun sourceOf(pack: DesktopPack) =
@@ -119,6 +125,12 @@ internal data class ThemeShelf(
         return copy(installed = installed + (id to theme))
     }
 
+    fun withoutLocal(theme: InstalledTheme): ThemeShelf {
+        // Only the exact installation the user confirmed, even after a same-version reinstall.
+        require(theme.removable && installed[theme.pack.id] === theme)
+        return copy(installed = installed - theme.pack.id, removalRevision = removalRevision + 1)
+    }
+
     // A later APK may bundle a release the user already installed. Restore the recorded
     // channel only for that exact file. A stale record must never relabel another version.
     fun restoreSaved(theme: InstalledTheme): ThemeShelf {
@@ -163,6 +175,12 @@ internal object ThemeLibrary {
     private const val BASE = "https://raw.githubusercontent.com/fw867/hypercar/main/themes/"
     private const val PREFS = "desktop_theme_downloads"
     private const val SOURCE_PREFIX = "source:" // ':' is never valid in a theme ID.
+    private const val PENDING_IMAGES = "source::removed-images"
+    private const val LAST_REMOVAL = "source::last-removal"
+
+    internal fun committedRemoval(context: Context): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(LAST_REMOVAL, null)
+
     private val lock = Mutex()
     private val refreshLock = Mutex()
     private val content = MutableStateFlow(ThemeShelf())
@@ -186,6 +204,7 @@ internal object ThemeLibrary {
         }
         lock.withLock {
             content.value = content.value.mergeLocal(local)
+            pruneLocked(context)
         }
     }
 
@@ -217,9 +236,16 @@ internal object ThemeLibrary {
         }
     }
 
+    private fun pictureInUse(hash: String): Boolean {
+        fun DesktopPack.usesPicture() = pictures.any { it.sha256 == hash }
+        return content.value.installed.values.any { it.pack.usesPicture() } || synchronized(CarUiSettings) {
+            CarUiSettings.desktopPack?.usesPicture() == true || CarUiCaster.activeDesktop.pack?.usesPicture() == true
+        }
+    }
+
     private fun persist(context: Context, installed: InstalledTheme, next: ThemeShelf) {
         if (content.value === next) {
-            if (installed.assets.isNotEmpty()) ThemeArchive.install(context, installed)
+            if (installed.assets.isNotEmpty()) ThemeArchive.install(context, installed, ::pictureInUse)
             return
         }
         val id = installed.pack.id
@@ -228,7 +254,7 @@ internal object ThemeLibrary {
         val sourceKey = SOURCE_PREFIX + id
         val previous = prefs.getString(id, null)
         val previousSource = prefs.getString(sourceKey, null)
-        ThemeArchive.install(context, installed) {
+        ThemeArchive.install(context, installed, ::pictureInUse) {
             if (!prefs.edit().putString(id, installed.json).putString(sourceKey, installed.sourceRecord()).commit()) {
                 prefs.edit().putString(id, previous).putString(sourceKey, previousSource).apply()
                 error("Could not save theme")
@@ -247,16 +273,68 @@ internal object ThemeLibrary {
         }
     }
 
+    suspend fun remove(context: Context, theme: InstalledTheme) = withContext(Dispatchers.IO) {
+        initialize(context.applicationContext).await()
+        lock.withLock {
+            val next = content.value.withoutLocal(theme)
+            val id = theme.pack.id
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val sourceKey = SOURCE_PREFIX + id
+            require(prefs.getString(id, null) == theme.json)
+            val source = prefs.getString(sourceKey, null)
+            val previous = prefs.getStringSet(PENDING_IMAGES, null)
+            val previousRemoval = prefs.getString(LAST_REMOVAL, null)
+            val images = previous.orEmpty() + theme.pack.pictures.map { it.sha256 }
+            ensureActive()
+            val token = CarUiSettings.prepareThemeRemoval(id)
+            if (!prefs.edit().remove(id).remove(sourceKey).putString(LAST_REMOVAL, token)
+                    .putStringSet(PENDING_IMAGES, images.takeIf { it.isNotEmpty() }).commit()) {
+                // A failed commit may still have changed the in-memory preference map.
+                prefs.edit().putString(id, theme.json).putString(sourceKey, source).putString(LAST_REMOVAL, previousRemoval)
+                    .putStringSet(PENDING_IMAGES, previous).apply()
+                error("Could not remove theme")
+            }
+            // Finish publication even if the gallery closed during the disk write.
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                synchronized(CarUiSettings) {
+                    content.value = next
+                    CarUiSettings.finishThemeRemoval(token)
+                }
+            }
+            pruneLocked(context)
+        }
+    }
+
+    private fun pruneLocked(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val pending = prefs.getStringSet(PENDING_IMAGES, null) ?: return
+        val shelf = content.value
+        val (selected, active) = synchronized(CarUiSettings) {
+            CarUiSettings.desktopPack to CarUiCaster.activeDesktop.pack
+        }
+        val deferred = ThemeArchive.prune(context, pending, shelf, selected, active)
+        if (deferred.isEmpty() || deferred != pending) {
+            prefs.edit().putStringSet(PENDING_IMAGES, deferred.takeIf { it.isNotEmpty() }).apply()
+        }
+    }
+
+    suspend fun prune(context: Context) = withContext(Dispatchers.IO) {
+        // Startup performs the first sweep once all installed themes have been read.
+        if (content.value.installed.isEmpty()) return@withContext
+        lock.withLock { pruneLocked(context) }
+    }
+
     // Install and apply are separate. Late network completion cannot replace a newer user selection.
     suspend fun download(context: Context, listing: ThemeListing) = withContext(Dispatchers.IO) {
         initialize(context.applicationContext).await()
         val id = listing.pack.id
-        require(content.value.update(id) == listing)
+        val before = content.value
+        require(before.update(id) == listing)
         val path = if (id in bundledIds) "builtin/desktops" else "community"
         val bytes = fetch(context, "$path/$id.json", listing.size)
         val installed = InstalledTheme.downloaded(listing, bytes)
         lock.withLock {
-            require(content.value.update(id) == listing)
+            require(content.value.update(id) == listing && content.value.installed[id] === before.installed[id])
             ensureActive()
             persist(context, installed, content.value.withLocal(installed))
         }

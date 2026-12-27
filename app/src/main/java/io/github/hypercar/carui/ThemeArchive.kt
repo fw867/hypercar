@@ -187,12 +187,29 @@ internal object ThemeArchive {
     }
 
     private fun folder(context: Context) = File(context.noBackupFilesDir, "theme-assets")
+    private val imageName = Regex("[0-9a-f]{64}")
+
+    // Content-addressed pictures may also belong to another theme, or to the
+    // previous version still rendering on the connected car.
+    fun prune(dir: File, pending: Set<String>, shelf: ThemeShelf, selected: DesktopPack?, active: DesktopPack?): Set<String> {
+        val owned = shelf.installed.values.flatMap { it.pack.pictures }.mapTo(hashSetOf()) { it.sha256 }
+        val live = listOfNotNull(selected, active).flatMap { it.pictures }.mapTo(hashSetOf()) { it.sha256 }
+        return pending.filterTo(mutableSetOf()) { hash ->
+            if (!imageName.matches(hash) || hash in owned) return@filterTo false
+            val file = File(dir, hash)
+            hash in live || (file.isFile && !file.delete())
+        }
+    }
+
+    fun prune(context: Context, pending: Set<String>, shelf: ThemeShelf, selected: DesktopPack?, active: DesktopPack?) =
+        prune(folder(context), pending, shelf, selected, active)
+
     fun read(context: Context, ref: ThemePicture): ByteArray =
         File(folder(context), ref.sha256).inputStream().use { it.readThemeBytes(MAX_IMAGE) }
             .also { checkPicture(ref, it) }
 
     // Immutable content names keep the previous connection's snapshot valid across updates.
-    fun install(dir: File, theme: InstalledTheme, commit: () -> Unit) {
+    fun install(dir: File, theme: InstalledTheme, keepOnFailure: (String) -> Boolean = { false }, commit: () -> Unit) {
         if (theme.pack.pictures.isEmpty()) return commit()
         dir.mkdirs()
         var used = dir.listFiles().orEmpty().sumOf { it.length() }
@@ -218,11 +235,13 @@ internal object ThemeArchive {
             }
             commit()
         } catch (e: Exception) {
-            added.forEach { it.delete() }
+            // A missing file may have just been repaired for a different theme
+            // or the still-connected car. Only roll back unreferenced files.
+            added.forEach { if (!keepOnFailure(it.name)) it.delete() }
             throw e
         }
     }
 
-    fun install(context: Context, theme: InstalledTheme, commit: () -> Unit = {}) =
-        install(folder(context), theme, commit)
+    fun install(context: Context, theme: InstalledTheme, keepOnFailure: (String) -> Boolean, commit: () -> Unit = {}) =
+        install(folder(context), theme, keepOnFailure, commit)
 }

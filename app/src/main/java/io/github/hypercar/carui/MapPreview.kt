@@ -509,7 +509,7 @@ object MapPreview {
             if (carMode && baiduOwner != null) bindBaiduMap(baiduOwner, nextPresentation, w, h, visible)
         } else {
             instrumentMap.bind(displayId, w, h, nextPresentation, carMode, provider,
-                appLayout = presentation ?: nextPresentation, cardVisible = visible)
+                appLayout = presentation ?: nextPresentation, displayDpi = mapDisplay.dpi, cardVisible = visible)
         }
     }
 

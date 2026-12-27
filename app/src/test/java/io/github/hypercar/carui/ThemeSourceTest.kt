@@ -11,6 +11,46 @@ class ThemeSourceTest {
     private val imported = ThemeTransfer.fromFile(bytes)
     private val listing = ThemeListing(imported.pack, bytes.size, ThemeFormat.hash(bytes))
 
+    @Test fun onlyAnInstalledCopyCanBeRemovedAndTheCatalogRemainsDownloadable() {
+        for (theme in listOf(imported, InstalledTheme.downloaded(listing, bytes),
+            InstalledTheme.restore(imported.pack.id, imported.json, null))) {
+            val local = ThemeShelf(online = listOf(listing)).withLocal(theme)
+            assertSame(theme, local.offers().single().removable)
+            val removed = local.withoutLocal(theme)
+            assertTrue(removed.installed.isEmpty())
+            assertNull(removed.offers().single().removable)
+            assertSame(listing, removed.update(theme.pack.id))
+            assertThrows(IllegalArgumentException::class.java) { removed.withoutLocal(theme) }
+            val reinstalled = removed.withLocal(theme.copy())
+            assertNotEquals("reinstall must refresh collected actions even with identical files", local, reinstalled)
+            assertThrows(IllegalArgumentException::class.java) { reinstalled.withoutLocal(theme) }
+            assertTrue(reinstalled.withoutLocal(reinstalled.offers().single().removable!!).installed.isEmpty())
+            assertTrue(local.copy(online = emptyList()).withoutLocal(theme).offers().isEmpty())
+        }
+    }
+
+    @Test fun bundledThemesCannotBeDeletedEvenWithAnUpdateOrOldSourceRecord() {
+        for (file in root.resolve("builtin/desktops").listFiles()!!.filter { it.extension == "json" }) {
+            val builtIn = InstalledTheme.bundled(file.readBytes())
+            val newer = JSONObject(builtIn.json).put("version", builtIn.pack.version + 1).toString()
+            for (theme in listOf(builtIn, ThemeTransfer.fromFile(file.readBytes()),
+                InstalledTheme.restore(builtIn.pack.id, newer, null))) {
+                val local = ThemeShelf().withLocal(theme)
+                assertNull(local.offers().single().removable)
+                assertThrows(IllegalArgumentException::class.java) { local.withoutLocal(theme) }
+            }
+        }
+    }
+
+    @Test fun updatePreviewIsNotAnInstalledCopyAndStaleConfirmationCannotDeleteTheUpgrade() {
+        val newer = ThemeTransfer.fromFile(JSONObject(imported.json).put("version", 2).toString().toByteArray())
+        val local = ThemeShelf(online = listOf(listing.copy(pack = newer.pack))).withLocal(imported)
+        val offer = local.offers().single()
+        assertNull(offer.removable)
+        assertSame(imported, offer.copy(previewInstalled = true).removable)
+        assertThrows(IllegalArgumentException::class.java) { local.withLocal(newer).withoutLocal(imported) }
+    }
+
     @Test fun apkCatchingUpPreservesOnlyTheExactRecordedCopy() {
         val raw = root.resolve("builtin/desktops/liquid.json").readBytes()
         val builtIn = InstalledTheme.bundled(raw)

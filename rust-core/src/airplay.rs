@@ -283,7 +283,7 @@ async fn negotiate_connection(
     let mut info = early_info.unwrap_or_else(|| Value::dict(vec![]));
     // Keep this connection's early display declaration as a fallback after session SETUP.
     let early_connection = channel.trace_id();
-    let early_display = if p.id9_screen_bootstrap { select_id9_display(&info) } else { select_display(&info) };
+    let early_display = receiver_main_display(&info, p);
     if early_info_available {
         crate::display_layout::log_displays(&info, early_display, "early", emit_log);
     }
@@ -657,7 +657,7 @@ async fn negotiate_connection(
     // 按会话 SETUP 后的 /info 选择显示 UUID、坐标空间和屏幕保活格式。
     let ccnc = p.ccnc_session(desktop, shared_secret.is_some());
     let keep_alive_stats = main_screen_keep_alive_stats(ccnc, p.keep_alive_stats, &info);
-    let display = if p.id9_screen_bootstrap { select_id9_display(&info) } else { select_display(&info) };
+    let display = receiver_main_display(&info, p);
     crate::display_layout::log_displays(&info, display, if session_info.fresh { "session" } else { "fallback" }, emit_log);
     let display_uuid = display.and_then(display_uuid);
     if display.is_none() {
@@ -2449,6 +2449,87 @@ mod shutdown_tests {
         }
     }
     #[tokio::test]
+    async fn mgu_missing_roles_require_a_fresh_accepted_session_and_keep_main_fps() {
+        let main = "13997179-6b5c-4b0c-b182-4de0b4b3ff43";
+        let ic = "dd44b566-fa53-4893-b573-b6344b262958";
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Reply { Valid, Empty, Duplicate, ConflictingUid, UidOnly, Outside, Desktop }
+        use Reply::*;
+        for (profile, model, reverse, accepts, case, infer) in [
+            ("bmw_id85", "MGU-55", false, true, Valid, true),
+            ("bmw_id85", "mgu-55", true, true, Valid, true),
+            ("bmw_id85", "MGU", true, false, Valid, false),
+            ("bmw_id85", "MGU", true, true, Empty, false),
+            ("bmw_id85", "MGU", true, true, Duplicate, false),
+            ("bmw_id85", "MGU", true, true, ConflictingUid, false),
+            ("bmw_id85", "MGU", true, true, UidOnly, false),
+            ("bmw_id85", "MGU", true, true, Outside, false),
+            ("bmw_id85", "MGU", true, true, Desktop, false),
+            ("bmw_id85", "IDC23", true, true, Valid, false),
+            ("bmw_id9", "MGU", true, true, Valid, false),
+            ("generic", "MGU", true, true, Valid, false),
+        ] {
+            let mut p = buffered_profile_params_for_test();
+            p.id9_screen_bootstrap = profile == "bmw_id9";
+            p.head_unit_profile = profile.into();
+            let options = SessionOptions::for_receiver(&p);
+            let snapshot = |case, reversed: bool| {
+                let main_id = if case == Duplicate { Value::str(&ic.to_uppercase()) } else { Value::str(main) };
+                let ic_key = if case == UidOnly { "uid" } else { "uuid" };
+                let safe = Value::dict(vec![("originXPixels", Value::int(536)), ("originYPixels", Value::int(110)),
+                    ("widthPixels", Value::int(560)), ("heightPixels", Value::int(if case == Outside { 611 } else { 500 }))]);
+                let view = Value::dict(vec![("widthPixels", Value::int(1632)), ("heightPixels", Value::int(720)), ("safeArea", safe)]);
+                let mut displays = vec![
+                    Value::dict(vec![("uuid", main_id), ("widthPixels", Value::int(1920)),
+                        ("heightPixels", Value::int(720)), ("maxFPS", Value::int(60))]),
+                    Value::dict(vec![(ic_key, Value::str(ic)), ("widthPixels", Value::int(1632)),
+                        ("heightPixels", Value::int(720)), ("maxFPS", Value::int(30)),
+                        ("initialViewArea", Value::int(0)), ("viewAreas", Value::array(vec![view]))]),
+                ];
+                if let Value::Dict(fields) = &mut displays[1] {
+                    if case == ConflictingUid { fields.push((Value::str("uid"), Value::str(main))); }
+                }
+                if reversed { displays.reverse(); }
+                let mut fields = vec![("model", Value::str(model)), ("displays", Value::array(displays))];
+                if case == Desktop { fields.push(("name", Value::str("WinPlay"))); }
+                Value::dict(fields)
+            };
+            // The receiver can reorder its display list between the two GETs.
+            let early = snapshot(Valid, !reverse);
+            let reply = if case == Empty { Value::dict(vec![]) } else { snapshot(case, reverse) };
+            let raw = if case == Empty { &early } else { &reply }.clone();
+            let (channel, mut peer) = pair().await;
+            let server = tokio::spawn(async move {
+                let features = if accepts { vec![Value::str("altScreen")] } else { vec![] };
+                for response in [Value::dict(vec![("enabledFeatures", Value::array(features))]), reply] {
+                    let req = read_request(&mut peer).await;
+                    let body = bplist::encode(&response);
+                    peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
+                        req.cseq().unwrap(), body.len()).as_bytes()).await.unwrap();
+                    peer.write_all(&body).await.unwrap();
+                }
+            });
+            let offer = if options.bmw_mgu { crate::cluster_screen::Offer::BmwInstrument }
+                else { crate::cluster_screen::Offer::AwaitingDisplays };
+            let (_, negotiated, _, _) = setup_and_read_info(&channel, "phone", "name", 1234, true, early.clone(),
+                false, p.id9_screen_bootstrap, false, profile != "generic", false, false, None, None, Some(offer), options).await.unwrap();
+            server.await.unwrap();
+            assert_eq!(channel.cluster_display.get().map(Vec::len), infer.then_some(1), "{profile} {model} {case:?}");
+            if !infer { assert_eq!(raw, negotiated.value); }
+            if case == Duplicate {
+                assert!(receiver_main_display(&negotiated.value, &p).is_none());
+            } else if profile == "bmw_id85" && model != "IDC23" && case != Desktop {
+                for info in [&early, &negotiated.value] {
+                    let d = receiver_main_display(info, &p).unwrap();
+                    assert_eq!(display_uuid(d).as_deref(), Some(main));
+                    assert_eq!(read_display_size(d), (1920, 720));
+                    assert_eq!(display_max_fps(d), Some(60));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn bmw_instrument_map_urls_are_advertised_in_session_info() {
         for (peer_accepts, ui_context, bmw_instrument, offer_cluster) in [
             (true, true, true, true), (true, false, true, true), (false, true, true, true),
@@ -3865,15 +3946,46 @@ fn session_display_max_fps(info: &Value, display: Option<&Value>, fresh: bool, e
     early_uuid?.eq_ignore_ascii_case(&uuid).then_some(fps)
 }
 
-/// Preserve BOX-OFF's type-zero preference while keeping instruments out of the main stream.
+pub(crate) fn mgu_model_compatible(info: &Value) -> bool {
+    // A session reply can omit model. Check the same desktop overrides as
+    // effective_desktop even when the profile was chosen manually.
+    if !use_box_bootstrap(true, info) { return false; }
+    let Some(fields) = info.as_dict() else { return false; };
+    let mut models = fields.iter().filter(|(key, _)| key.as_str() == Some("model"));
+    let Some((_, model)) = models.next() else { return true; };
+    models.next().is_none() && model.as_str().is_some_and(|s| {
+        let name = s.trim();
+        name.eq_ignore_ascii_case("MGU") || name.split_once('-')
+            .is_some_and(|(base, suffix)| base.eq_ignore_ascii_case("MGU") && !suffix.is_empty())
+    })
+}
+
+fn receiver_main_display<'a>(info: &'a Value, p: &AirplayParams) -> Option<&'a Value> {
+    if p.id9_screen_bootstrap { return select_id9_display(info); }
+    if SessionOptions::is_mgu(p) && mgu_model_compatible(info) {
+        return select_main(info, true);
+    }
+    select_display(info)
+}
+
 fn select_display(info: &Value) -> Option<&Value> {
+    select_main(info, false)
+}
+
+/// Preserve BOX-OFF's type-zero preference while keeping instruments out of the main stream.
+fn select_main(info: &Value, mgu: bool) -> Option<&Value> {
     let displays = info.get("displays")?.as_array()?;
     // Preserve the receiver's order for ties and the legacy size-less
     // fallback if all candidates in the preferred group lack dimensions.
     displays.iter().filter_map(|d| {
         let kind = display_kind(d);
         if kind == Some(111) || (kind.is_none() && d.get("type").is_some()) { return None; }
-        declared_display_uuid(d).ok()?;
+        let id = declared_display_uuid(d).ok()?;
+        // Even before pairing or when altScreen was declined, an untyped
+        // MGU instrument must never supply the main size, UUID or frame rate.
+        if mgu && kind.is_none() && crate::cluster_screen::mgu_reserved_panel(d, id.as_deref()) {
+            return None;
+        }
         let (w, h) = read_display_size(d);
         Some(((kind != Some(0), w < 2 || h < 2), d))
     }).min_by_key(|(rank, _)| *rank).map(|(_, d)| d)
@@ -6243,12 +6355,16 @@ struct SessionOptions {
 }
 
 impl SessionOptions {
+    fn is_mgu(p: &AirplayParams) -> bool {
+        p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff && !p.desktop_receiver
+    }
+
     fn for_receiver(p: &AirplayParams) -> Self {
         Self {
             ccnc: p.ccnc_startup(),
             request_receiver_stats: p.request_receiver_stats,
             id9_instrument: p.head_unit_profile == "bmw_id9" && p.id9_screen_bootstrap && !p.desktop_receiver,
-            bmw_mgu: p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff && !p.desktop_receiver,
+            bmw_mgu: Self::is_mgu(p),
             local_focus: !p.is_wireless_box() && p.carwith_display.is_none() && !p.mbux_screen_bootstrap && !p.desktop_receiver,
             wireless_box: p.is_wireless_box(),
         }
@@ -6360,9 +6476,16 @@ async fn setup_and_read_info(
         ])));
     }
     let (info, info_source) = match fetch_info(channel, info_fields, InfoPhase::Session { bmw: bmw_session_info }).await {
-        Ok(value) if value.as_dict().map(|d| !d.is_empty()).unwrap_or(false) => {
+        Ok(mut value) if value.as_dict().map(|d| !d.is_empty()).unwrap_or(false) => {
             if let Some(trace) = channel.id9_trace.get() { emit_log(&format!("{trace} INFO_RESULT source=session_info")); }
             emit_log("AIRPLAY: 会话内 /info 成功，采用本轮车机显示能力");
+            if bmw_mgu && !id9 && advertise_instrument_map {
+                match crate::cluster_screen::normalize_mgu_pair(&mut value) {
+                    Ok(Some(index)) => emit_log(&format!("CLUSTER: RTSP#{} /info MGU missing_type accepted ic_index={index} role=111 source=ic_uuid", channel.trace_id())),
+                    Err(reason) => emit_log(&format!("CLUSTER: RTSP#{} /info MGU missing_type rejected={reason}", channel.trace_id())),
+                    Ok(None) => {}
+                }
+            }
             if let Some(contexts) = crate::receiver_ui::info_context_summary(&value, bmw_session_info) {
                 emit_log(&format!("RECEIVER-UI: RTSP#{} /info ui_context_advertised={advertise_map_context} {contexts}", channel.trace_id()));
             }

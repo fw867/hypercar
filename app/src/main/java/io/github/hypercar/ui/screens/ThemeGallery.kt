@@ -71,6 +71,8 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
     var showImport by rememberSaveable { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
     var sharing by rememberSaveable(stateSaver = shareSaver) { mutableStateOf<InstalledTheme?>(null) }
+    var removal by remember { mutableStateOf<InstalledTheme?>(null) }
+    var deleting by remember { mutableStateOf(false) }
     var reset by remember { mutableStateOf(false) }
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -112,6 +114,22 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
             if (opened === requested && pending === requested) failed = true
         } finally {
             if (pending === requested) pending = null
+        }
+    }
+    LaunchedEffect(deleting) {
+        if (!deleting) return@LaunchedEffect
+        val theme = requireNotNull(removal)
+        try {
+            ThemeLibrary.remove(context, theme)
+            if (opened?.installed === theme) opened = null
+            Toast.makeText(context, R.string.theme_deleted, Toast.LENGTH_SHORT).show()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            Toast.makeText(context, R.string.theme_delete_failed, Toast.LENGTH_SHORT).show()
+        } finally {
+            deleting = false
+            removal = null
         }
     }
 
@@ -177,6 +195,13 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
                                 else Icon(Icons.Rounded.Refresh, stringResource(R.string.theme_online), tint = TextPrimary)
                             }
                         } else if (!importing && detail.shareable != null) {
+                            detail.removable?.let { local ->
+                                IconButton(onClick = { if (opened === detail) removal = local },
+                                    enabled = pending == null && !deleting) {
+                                    Icon(Icons.Rounded.Delete, stringResource(R.string.theme_delete),
+                                        tint = MaterialTheme.colorScheme.error)
+                                }
+                            }
                             IconButton(onClick = { if (opened === detail) sharing = detail.shareable }) {
                                 Icon(Icons.Rounded.Share, stringResource(R.string.theme_share), tint = TextPrimary)
                             }
@@ -195,10 +220,7 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
                             failed = false
                             pending = detail
                         } else detail.installed?.let {
-                            if (ThemeLibrary.shelf.value.installed[it.pack.id] == it) {
-                                CarUiSettings.applyTheme(it)
-                                close()
-                            } else back()
+                            if (CarUiSettings.applyTheme(it)) close() else back()
                         }
                     }
                 } else {
@@ -246,6 +268,22 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
                 }
             }
         }
+    }
+    removal?.let { theme ->
+        AlertDialog(onDismissRequest = { if (!deleting) removal = null },
+            title = { Text(stringResource(R.string.theme_delete_confirm, theme.pack.name)) },
+            text = { Text(stringResource(if (current?.id == theme.pack.id) R.string.theme_delete_selected
+                else R.string.theme_delete_hint)) },
+            confirmButton = {
+                TextButton(enabled = !deleting, onClick = { deleting = true }) {
+                    Text(stringResource(R.string.theme_delete), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !deleting, onClick = { removal = null }) {
+                    Text(stringResource(R.string.theme_cancel_action))
+                }
+            })
     }
 }
 

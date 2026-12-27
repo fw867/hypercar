@@ -174,7 +174,7 @@ class ImmersivePaneTest {
 
     @Test fun instrumentKeepsTheCardTextureAndFullUcarCropThroughLockAndReconnect() {
         val source = InstrumentMapSource()
-        source.bind(8, 2552, 800, MapPresentation.CARD, true, appLayout = MapPresentation.FULLSCREEN) { true }
+        source.bind(8, 2552, 800, MapPresentation.CARD, true, appLayout = MapPresentation.FULLSCREEN, displayDpi = 280) { true }
         val old = checkNotNull(source.current)
         source.setPausedForLock(true)
         assertNull(source.current)
@@ -186,8 +186,14 @@ class ImmersivePaneTest {
         val current = checkNotNull(source.current)
         assertEquals(MapPresentation.CARD, current.presentation)
         assertTrue(current.hasGuidancePanel)
-        source.bind(8, 1792, 701, MapPresentation.CARD, true) { true }
+        assertEquals(280, current.phoneUCarDpi)
+        source.bind(8, 1792, 701, MapPresentation.CARD, true, displayDpi = 280) { true }
         assertFalse(checkNotNull(source.current).hasGuidancePanel)
+        assertNull(checkNotNull(source.current).phoneUCarDpi)
+        source.bind(8, 1920, 720, MapPresentation.FULLSCREEN, true, MapProvider.AMAP_AUTO, displayDpi = 240) { true }
+        assertNull(checkNotNull(source.current).phoneUCarDpi)
+        source.bind(8, 1920, 720, MapPresentation.FULLSCREEN, true, displayDpi = 192) { true }
+        assertEquals(192, checkNotNull(source.current).phoneUCarDpi)
     }
 
     @Test fun phoneMapGetsUcarControlsOnEveryDesktopWithoutChangingTheResetCommand() {

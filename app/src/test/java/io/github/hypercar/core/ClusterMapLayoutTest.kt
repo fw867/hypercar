@@ -46,6 +46,61 @@ class ClusterMapLayoutTest {
         assertEquals(820f, cruise.projectX(1368f), 1f)
     }
 
+    @Test fun measuredUcarMarkerCentersOnBothSurfacesInCruiseAndGuidance() {
+        // WinPlay: measured on the source, independently of the crop calculation.
+        fun check(width: Int, height: Int, active: Boolean, markerX: Float, markerY: Float) {
+            val inset = layout.phoneUCarInset(width, height, 280, active)
+            val plan = checkNotNull(layout.capture(width, height, active, active, inset))
+            val fit = layout.placement(plan, width, height, active, active, inset)
+            val left = plan.left + plan.width / 2f - (view.width / 2f + fit.offsetX) / fit.scale
+            val top = plan.top + plan.height / 2f - (view.height / 2f + fit.offsetY) / fit.scale
+            assertEquals(820f, (markerX - left) * fit.scale, 2f)
+            assertEquals(view.height * markerY / height, (markerY - top) * fit.scale, 3f)
+            assertTrue(left >= -.001f && left + view.width / fit.scale <= width + .001f)
+            assertTrue(top >= -.001f && top + view.height / fit.scale <= height + .001f)
+            assertEquals(fit.scale, fit.canvasScale(view, plan.width, plan.height), .0001f)
+            if (width == 2732) assertEquals(1f, fit.zoom, 0f)
+        }
+        check(1792, 701, false, 1117f, 491f)
+        check(2732, 800, false, 1587f, 560f)
+        check(2732, 800, true, 1712f, 576f)
+        check(1792, 701, true, 1241f, 504f)
+        check(1792, 695, true, 1241f, 500f)
+        check(1792, 695, false, 1117f, 487f)
+    }
+
+    @Test fun onlyMeasuredLandscapeUCarUsesExtendedZoomAndNeverExposesAnEdge() {
+        val plan = checkNotNull(layout.capture(1792, 695, true))
+        assertEquals(1.04f, layout.placement(plan, 1792, 695, true, true).zoom, 0f)
+        assertEquals(0f, layout.phoneUCarInset(1792, 695, null, true), 0f)
+        assertEquals(0f, layout.phoneUCarInset(720, 1280, 280, true), 0f)
+        assertEquals(0f, ClusterMapLayout(view, view).phoneUCarInset(1792, 695, 280, true), 0f)
+        val distant = ClusterMapLayout(view, safe.copy(x = 0, width = 8))
+        val inset = distant.phoneUCarInset(1400, 695, 280, true)
+        val crop = checkNotNull(distant.capture(1400, 695, true, true, inset))
+        val fit = distant.placement(crop, 1400, 695, true, true, inset)
+        assertEquals(2.3f, fit.zoom, .001f)
+        assertTrue(view.width + 2f * kotlin.math.abs(fit.offsetX) <= crop.width * fit.scale + .001f)
+    }
+
+    @Test fun splitPhoneUCarResizeCentersAtDifferentDensitiesWithoutZoomJumps() {
+        for (dpi in listOf(120, 192, 240, 280)) for (active in listOf(false, true)) {
+            var previous = 0f
+            for (width in 1200..2800) {
+                val inset = layout.phoneUCarInset(width, 695, dpi, active)
+                val plan = checkNotNull(layout.capture(width, 695, active, active, inset))
+                val fit = layout.placement(plan, width, 695, active, active, inset)
+                val marker = width / 2f + minOf(width / 4f, (if (active) 197f else 126f) * dpi / 160f)
+                val x = view.width / 2f + (marker - plan.left - plan.width / 2f) * fit.scale + fit.offsetX
+                assertEquals("width=$width dpi=$dpi", 820f, x, 1f)
+                if (previous > 0f) assertTrue("width=$width zoom=${fit.zoom}", kotlin.math.abs(fit.zoom - previous) < .004f)
+                assertTrue(view.width + 2f * kotlin.math.abs(fit.offsetX) <= plan.width * fit.scale + .001f)
+                previous = fit.zoom
+            }
+            assertEquals(1f, previous, 0f)
+        }
+    }
+
     @Test fun fallbackRoundingDoesNotChangeTheGuidanceCenterAtThePanelThreshold() {
         val plan = checkNotNull(layout.capture(2048, 720, fullscreenGuidance = true))
         assertEquals(512, plan.left)

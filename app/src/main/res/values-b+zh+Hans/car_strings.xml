@@ -272,6 +272,12 @@
     <string name="theme_no_results">没有找到匹配的主题</string>
     <string name="theme_no_category">这个分类暂时没有主题</string>
     <string name="theme_detail">主题详情</string>
+    <string name="theme_delete">删除主题</string>
+    <string name="theme_delete_confirm">删除「%1$s」？</string>
+    <string name="theme_delete_hint">将从本机移除该主题，不影响当前投屏和已导出的文件。</string>
+    <string name="theme_delete_selected">这是已选主题。删除后，下次连接将使用默认主题。当前投屏和个人壁纸不受影响。</string>
+    <string name="theme_deleted">已删除本地主题</string>
+    <string name="theme_delete_failed">删除失败，请重新打开主题详情后重试。</string>
     <string name="theme_preview_day">白天预览</string>
     <string name="theme_preview_night">暗夜预览</string>
     <string name="theme_save_selection">选用主题</string>

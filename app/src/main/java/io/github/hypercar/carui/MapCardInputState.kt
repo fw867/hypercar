@@ -196,13 +196,15 @@ internal class BaiduMapAccess(val current: () -> Boolean) {
 internal class InstrumentMapSource {
     class Binding(val displayId: Int, val width: Int, val height: Int, val presentation: MapPresentation,
                   val provider: MapProvider = MapProvider.AMAP, val baidu: BaiduMapAccess? = null,
-                  private val appLayout: MapPresentation = presentation) {
+                  private val appLayout: MapPresentation = presentation, private val displayDpi: Int? = null) {
         val generation = nextGeneration.incrementAndGet()
         val authorized get() = provider != MapProvider.BAIDU || baidu?.current?.invoke() == true
         val gpuAllowed get() = authorized && (provider != MapProvider.BAIDU || baidu?.confirmed == true)
         // Only the AMap layout has a measured left-hand maneuver panel.
         val hasGuidancePanel get() = provider.supportsAmapOutputs && appLayout == MapPresentation.FULLSCREEN
-        fun renewed() = Binding(displayId, width, height, presentation, provider, baidu, appLayout)
+        // A desktop card may run the full phone UCar UI on a smaller surface.
+        val phoneUCarDpi get() = displayDpi?.takeIf { provider == MapProvider.AMAP && hasGuidancePanel && it > 0 }
+        fun renewed() = Binding(displayId, width, height, presentation, provider, baidu, appLayout, displayDpi)
     }
 
     private val lock = StampedLock()
@@ -222,11 +224,12 @@ internal class InstrumentMapSource {
 
     fun bind(displayId: Int, width: Int, height: Int, presentation: MapPresentation,
              nativeLayout: Boolean, provider: MapProvider? = MapProvider.AMAP,
-             baidu: BaiduMapAccess? = null, appLayout: MapPresentation = presentation, cardVisible: () -> Boolean) = update {
+             baidu: BaiduMapAccess? = null, appLayout: MapPresentation = presentation, displayDpi: Int? = null,
+             cardVisible: () -> Boolean) = update {
         val binding = if (displayId > 0 && width > 0 && height > 0 &&
             provider != null && provider.instrumentSource(nativeLayout) &&
             (presentation == MapPresentation.FULLSCREEN || cardVisible())
-        ) Binding(displayId, width, height, presentation, provider, baidu, appLayout).takeIf { it.authorized } else null
+        ) Binding(displayId, width, height, presentation, provider, baidu, appLayout, displayDpi).takeIf { it.authorized } else null
         fullscreenOutput = binding?.takeIf { presentation == MapPresentation.FULLSCREEN }
         binding
     }

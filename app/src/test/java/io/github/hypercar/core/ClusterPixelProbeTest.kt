@@ -106,4 +106,45 @@ class ClusterPixelProbeTest {
         assertNull(probe.begin(28_000, layout))
         assertTrue(sample(31_000).contains("black_run=1 black_hint=none"))
     }
+
+    private fun gpuRow(at: Long, raw: Int, output: Int): String {
+        val frame = checkNotNull(probe.begin(at, layout, gpu = true))
+        fun row(peak: Int) = ByteBuffer.allocate(frame.width * 4).also { it.put(0, peak.toByte()) }
+        frame.finishSource(row(raw), 800)
+        frame.finishRead(row(output), 600)
+        return checkNotNull(probe.record(frame))
+    }
+
+    @Test fun gpuAvoidsFirstAndRequestedIdrsAndSeparatesTheTwoStages() {
+        assertNull(probe.begin(0, layout, gpu = true))
+        assertNull(probe.begin(249, layout, gpu = true))
+        assertNull(probe.begin(500, layout, gpu = true, sync = true))
+        val live = gpuRow(600, 185, 135)
+        assertTrue(live.contains("source_row=[meanY=0,peak=185"))
+        assertTrue(live.contains("composed=[meanY=0,peak=135"))
+        assertTrue(live.contains("read_us=1400"))
+        assertNull(probe.begin(5_599, layout, gpu = true))
+        repeat(3) { assertTrue(gpuRow(5_600L + it * 5_000, 1, 0).endsWith("black_hint=none")) }
+        repeat(2) { assertTrue(gpuRow(20_600L + it * 5_000, 90, 0).endsWith("black_hint=none")) }
+        assertTrue(gpuRow(30_600, 90, 0).endsWith("black_hint=composed_rows"))
+        repeat(2) { assertTrue(gpuRow(35_600L + it * 5_000, 0, 0).endsWith("black_hint=none")) }
+        assertTrue(gpuRow(45_600, 0, 0).endsWith("black_hint=both_rows"))
+    }
+
+    @Test fun gpuRetiredFrameAndSlowReadsDoNotLeakIntoTheNextView() {
+        assertNull(probe.begin(0, layout, gpu = true))
+        val retired = checkNotNull(probe.begin(250, layout, gpu = true))
+        retired.finishSource(ByteBuffer.allocate(retired.width * 4), 7_500)
+        retired.finishRead(ByteBuffer.allocate(retired.width * 4), 500)
+        probe.reset()
+        assertNull(probe.begin(1_000, layout, gpu = true))
+        assertNull(probe.begin(30_249, layout, gpu = true))
+        val next = checkNotNull(probe.begin(30_250, layout, gpu = true))
+        retired.finishSource(null, 30_000)
+        assertNull(probe.record(retired))
+        next.finishSource(null, 100)
+        assertTrue(checkNotNull(probe.record(next)).contains("source_row=[unknown] composed=[unknown]"))
+        assertNull(probe.begin(60_249, layout, gpu = true))
+        assertTrue(gpuRow(60_250, 0, 0).contains("black_run=1 black_hint=none"))
+    }
 }

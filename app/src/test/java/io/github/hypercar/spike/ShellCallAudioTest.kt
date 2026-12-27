@@ -27,7 +27,8 @@ class ShellCallAudioTest {
             callRouteFailure("create uplink", 16000, IllegalStateException("private detail")))
     }
 
-    private val approveMute = { true }
+    private val approveMute = { CallMuteAccess.READY }
+    private fun access(current: Boolean) = if (current) CallMuteAccess.READY else CallMuteAccess.REVOKED
 
     private val firstCall = CallOutputRecoveryScope(4, 6_000, 31)
     private val nextCall = CallOutputRecoveryScope(5, 8_000, 32)
@@ -293,7 +294,7 @@ class ShellCallAudioTest {
             }
         }
         val output = LocalCallMute({ 0L }, { true }, { false }, { writes.add(it) },
-            persist = { journal.arm(owner, nextCall) }, commitDispatch = { journal.commitArm(owner) },
+            persist = { journal.arm(owner, nextCall) }, commitDispatch = { journal.commitArm(owner, it) },
             cancelUndispatched = { journal.abortArm(owner) })
         val workers = Executors.newFixedThreadPool(2)
         try {
@@ -333,7 +334,7 @@ class ShellCallAudioTest {
         val output = LocalCallMute({ 0L }, { handset }, { false }, { writes.add(it) },
             persist = { state -> if (state == CallOutputJournal.State.MUTE_UNCONFIRMED)
                 journal.arm(owner, firstCall) else journal.persistFor(owner, state, firstCall) },
-            commitDispatch = { journal.commitArm(owner) }, cancelUndispatched = { journal.abortArm(owner) })
+            commitDispatch = { journal.commitArm(owner, it) }, cancelUndispatched = { journal.abortArm(owner) })
         output.confirm(650, approveMute)
         assertTrue(writes.isEmpty())
         assertEquals(CallOutputJournal.State.CLEAR, disk.open().current().state)
@@ -534,7 +535,7 @@ class ShellCallAudioTest {
         var prematureRecord = false
         output.confirm(650) {
             if (writes.isEmpty() && states.isNotEmpty()) prematureRecord = true
-            true
+            CallMuteAccess.READY
         }
         assertFalse(prematureRecord)
         assertEquals(listOf(true), writes)
@@ -545,7 +546,7 @@ class ShellCallAudioTest {
         val states = mutableListOf<CallOutputJournal.State>()
         val writes = mutableListOf<Boolean>()
         val output = LocalCallMute({ 0L }, { true }, { false }, { writes.add(it) },
-            persist = { states.add(it); current = false; true }, dispatchCurrent = { current })
+            persist = { states.add(it); current = false; true }, dispatchAccess = { access(current) })
         output.confirm(650, approveMute)
         assertTrue(writes.isEmpty())
         assertEquals(listOf(CallOutputJournal.State.MUTE_UNCONFIRMED, CallOutputJournal.State.CLEAR), states)
@@ -635,7 +636,7 @@ class ShellCallAudioTest {
         val output = LocalCallMute({ 0 }, { true }, { muted }, { muted = it })
         val endpoint = ShellCallEndpoint(identity, lease) { output.restore() }
         val confirm = {
-            output.confirm(650) { endpoint.runWhileAuthorized { true } == true }
+            output.confirm(650) { access(endpoint.runWhileAuthorized { true } == true) }
         }
         confirm()
         assertTrue(muted)
@@ -665,7 +666,7 @@ class ShellCallAudioTest {
         val workers = Executors.newFixedThreadPool(2)
         try {
             val confirmation = workers.submit {
-                output.confirm(650) { endpoint.runWhileAuthorized { true } == true }
+                output.confirm(650) { access(endpoint.runWhileAuthorized { true } == true) }
             }
             assertTrue(reading.await(5, TimeUnit.SECONDS))
             val retire = workers.submit { endpoint.retire { closed.countDown() } }
@@ -702,7 +703,7 @@ class ShellCallAudioTest {
         }, persist = { journal.set(it != CallOutputJournal.State.CLEAR); true })
         val workers = Executors.newFixedThreadPool(2)
         try {
-            val mute = workers.submit { output.confirm(650) { endpoint.runWhileAuthorized { true } == true } }
+            val mute = workers.submit { output.confirm(650) { access(endpoint.runWhileAuthorized { true } == true) } }
             assertTrue(applied.await(5, TimeUnit.SECONDS))
             val retire = workers.submit { endpoint.retire { closed.countDown() } }
             assertTrue(closed.await(1, TimeUnit.SECONDS))
@@ -808,7 +809,7 @@ class ShellCallAudioTest {
         val output = LocalCallMute({ 0L }, { true }, { muted }, {
             assertEquals(CallOutputJournal.State.MUTE_UNCONFIRMED, before.current().state)
             muted = it
-        }, commitDispatch = { before.commitArm(owner) }, persist = {
+        }, commitDispatch = { before.commitArm(owner, it) }, persist = {
             if (it == CallOutputJournal.State.MUTE_UNCONFIRMED) before.arm(owner, firstCall)
             else before.persistFor(owner, it, firstCall)
         })
@@ -893,7 +894,7 @@ class ShellCallAudioTest {
             }, authorizeRestore = { sameCall::get })
             val worker = Executors.newSingleThreadExecutor()
             try {
-                val confirm = worker.submit { output.confirm(650, sameCall::get) }
+                val confirm = worker.submit { output.confirm(650) { access(sameCall.get()) } }
                 assertTrue(started.await(1, TimeUnit.SECONDS))
                 if (!inFlight) confirm.get(1, TimeUnit.SECONDS)
                 sameCall.set(false)
@@ -1015,6 +1016,175 @@ class ShellCallAudioTest {
         assertFalse(muted)
     }
 
+    @Test fun expiredOrOutOfRangeCompatibilityReceiptsAreDiagnosedWithoutMaskingValidAudio() {
+        val writes = mutableListOf<Boolean>()
+        val logs = mutableListOf<String>()
+        val output = LocalCallMute({ 1_000L }, { true }, { writes.lastOrNull() == true }, { writes += it },
+            trace = logs::add)
+        repeat(3) { output.receiveReceipt(Long.MIN_VALUE or 1_000L) }
+        output.receiveReceipt(Long.MIN_VALUE or 1_351L)
+        output.confirmPending(approveMute)
+        assertTrue(writes.isEmpty())
+        assertEquals(listOf("local_output skip_receipt_expired_on_arrival",
+            "local_output skip_receipt_out_of_range"), logs)
+        output.receiveReceipt(Long.MIN_VALUE or 1_350L)
+        output.confirmPending(approveMute)
+        assertEquals(listOf(true), writes)
+    }
+
+    @Test fun pendingReceiptSurvivesTelecomRefreshAndRetryOnlyForTheSameCall() {
+        for (sameCall in listOf(true, false)) {
+            var now = 0L
+            var duringRead = {}
+            var snapshot: TelecomCallSnapshot = TelecomCallSnapshot.Observed("TC@4")
+            val identity = ShellCallIdentity({ now }, { duringRead(); snapshot })
+            val generation = identity.beginTracking()
+            identity.trackSubscriptions(generation, setOf(1))
+            identity.onPreciseCallState(generation, 1, PreciseCallRoles(0, 1, 0))
+            identity.trackingReady(generation)
+            val lease = checkNotNull(identity.current())
+            val writes = mutableListOf<Boolean>()
+            val logs = mutableListOf<String>()
+            val checkLease = { identity.muteAccess(lease) }
+            val output = LocalCallMute({ now }, { true }, { writes.lastOrNull() == true }, { writes += it },
+                trace = logs::add, dispatchAccess = checkLease)
+            now = 200
+            output.receiveReceipt(Long.MIN_VALUE or 550L)
+            duringRead = {
+                assertEquals(CallMuteAccess.REFRESHING, checkLease())
+                output.confirmPending(checkLease)
+                assertTrue(writes.isEmpty())
+            }
+            snapshot = TelecomCallSnapshot.Unavailable()
+            assertEquals(lease, identity.current())
+            now = 250
+            output.confirmPending(checkLease)
+            now = 280
+            snapshot = TelecomCallSnapshot.Observed(if (sameCall) "TC@4" else "TC@5")
+            identity.current()
+            assertEquals(access(sameCall), checkLease())
+            output.confirmPending(checkLease)
+            output.confirmPending(approveMute)
+            assertEquals(if (sameCall) listOf(true) else emptyList(), writes)
+            assertEquals(1, logs.count { "receipt_deferred" in it })
+            assertEquals(1, logs.count { "local_output receipt compat=true" in it })
+            now = 550
+            output.expire()
+            assertEquals(sameCall, output.needsRestore())
+        }
+    }
+
+    @Test fun initialRefreshPinsTheHandsetRouteUntilANewReceiptArrives() {
+        var route = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        val writes = mutableListOf<Boolean>()
+        val output = LocalCallMute({ 0L }, { true }, { false }, { writes += it }, handsetDevice = { route })
+        output.receiveReceipt(Long.MIN_VALUE or 349L)
+        output.confirmPending { CallMuteAccess.REFRESHING }
+        route = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        output.confirmPending(approveMute)
+        assertTrue(writes.isEmpty())
+        output.receiveReceipt(Long.MIN_VALUE or 350L)
+        output.confirmPending(approveMute)
+        assertEquals(listOf(true), writes)
+    }
+
+    @Test fun lateReceiptLosingAuthorizationAtJournalCommitCannotMuteTheNextCall() {
+        for (expired in listOf(false, true)) {
+            var now = 0L
+            var active = true
+            val writes = mutableListOf<Boolean>()
+            val journal = JournalDisk().open()
+            val owner = Any()
+            val output = LocalCallMute({ now }, { true }, { false }, { writes += it },
+                persist = { journal.arm(owner, firstCall) },
+                dispatchAccess = { access(active) },
+                commitDispatch = { check ->
+                    if (expired) now = 350L else active = false
+                    journal.commitArm(owner, check)
+                },
+                cancelUndispatched = { assertTrue(journal.abortArm(owner)) })
+            output.receiveReceipt(Long.MIN_VALUE or 350L)
+            output.confirmPending { CallMuteAccess.REFRESHING }
+            output.confirmPending(approveMute)
+            output.confirmPending(approveMute)
+            assertTrue(writes.isEmpty())
+            assertFalse(output.needsRestore())
+            assertEquals(CallOutputJournal.State.CLEAR, journal.current().state)
+        }
+    }
+
+    @Test fun refreshDuringJournalWriteRollsBackAndChecksRouteAndOriginalDeadlineBeforeRetry() {
+        for (scenario in listOf("ready", "route", "expired", "retired")) {
+            var now = 0L
+            var route = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            var access = CallMuteAccess.REFRESHING
+            val writes = mutableListOf<Boolean>()
+            val disk = JournalDisk()
+            val journal = disk.open()
+            val owner = Any()
+            val output = LocalCallMute({ now }, { true }, { writes.lastOrNull() == true }, { writes += it },
+                handsetDevice = { route },
+                persist = { state ->
+                    if (state == CallOutputJournal.State.MUTE_UNCONFIRMED) journal.arm(owner, firstCall)
+                    else journal.persistFor(owner, state, firstCall)
+                },
+                dispatchAccess = { access }, commitDispatch = { journal.commitArm(owner, it) },
+                cancelUndispatched = { assertTrue(journal.abortArm(owner)) })
+            output.receiveReceipt(Long.MIN_VALUE or 350L)
+            output.confirmPending(approveMute)
+            assertTrue(writes.isEmpty())
+            assertEquals(CallOutputJournal.State.CLEAR, journal.current().state)
+            now = if (scenario == "expired") 350L else 200L
+            if (scenario == "route") route = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            if (scenario == "retired") output.requestRestore(retire = true)
+            access = CallMuteAccess.READY
+            output.confirmPending(approveMute)
+            route = AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            output.confirmPending(approveMute)
+            assertEquals(if (scenario == "ready") listOf(true) else emptyList(), writes)
+        }
+    }
+
+    @Test fun refreshDuringVolumeReadCannotReplaceFresherReceiptOrExtendItsDeadline() {
+        var now = 0L
+        val writes = mutableListOf<Boolean>()
+        val output = LocalCallMute({ now }, { true }, { writes.lastOrNull() == true }, { writes += it })
+        output.receiveReceipt(Long.MIN_VALUE or 350L)
+        output.confirmPending(approveMute)
+        now = 160
+        output.receiveReceipt(Long.MIN_VALUE or 510L)
+        var checks = 0
+        output.confirmPending {
+            if (++checks == 1) CallMuteAccess.READY else {
+                now = 310
+                output.receiveReceipt(Long.MIN_VALUE or 660L)
+                CallMuteAccess.REFRESHING
+            }
+        }
+        now = 350
+        output.expire()
+        output.confirmPending(approveMute)
+        now = 659
+        output.expire()
+        assertFalse(output.needsRestore())
+        assertEquals(listOf(true), writes)
+        now = 660
+        output.expire()
+        assertTrue(output.restore())
+        assertEquals(listOf(true, false), writes)
+    }
+
+    @Test fun refreshAfterMuteDispatchRestoresWithoutReplayingTheWrite() {
+        val writes = mutableListOf<Boolean>()
+        val output = LocalCallMute({ 0L }, { true }, { writes.lastOrNull() == true }, { writes += it })
+        output.receiveReceipt(Long.MIN_VALUE or 350L)
+        output.confirmPending { if (writes.isEmpty()) CallMuteAccess.READY else CallMuteAccess.REFRESHING }
+        assertTrue(output.needsRestore())
+        assertTrue(output.restore())
+        output.confirmPending(approveMute)
+        assertEquals(listOf(true, false), writes)
+    }
+
     @Test fun compatibilityReceiptBeforeOrAtExpirySurvivesAWorkerTickWithoutVolumeFlapping() {
         for (arrival in listOf(300L, 349L, 350L)) {
             var now = 0L
@@ -1094,9 +1264,9 @@ class ShellCallAudioTest {
             muted
         }, { muted = it; writes += it })
         assertNull(supervisor.update(old))
-        old.confirm(350) { current }
+        old.confirm(350) { access(current) }
         now = 160
-        old.confirm(510) { current }
+        old.confirm(510) { access(current) }
         now = 350
         assertEquals(old, supervisor.update(old))
         assertTrue(old.restore())
@@ -1401,11 +1571,11 @@ class ShellCallAudioTest {
         assertEquals(change.original, level)
         level = change.minimum // Recover a previous offer's record.
         assertTrue(volume.reduced(change))
-        volume.restore(change, approveMute)
+        volume.restore(change) { true }
         assertFalse(volume.reduced(change))
         assertEquals(change.original, level)
         level = 4 // The user has changed the handset volume.
-        volume.restore(change, approveMute)
+        volume.restore(change) { true }
         assertEquals(4, level)
         assertEquals(1, reflectionAttempts)
     }
@@ -1425,7 +1595,7 @@ class ShellCallAudioTest {
             },
             setDeviceIndex = { device, index -> check(device == change.device); level = index },
         )
-        val recovery = journal.recover({ volume.reduced(change) }) { volume.restore(change, approveMute) }
+        val recovery = journal.recover({ volume.reduced(change) }) { volume.restore(change) { true } }
         recovery.write(0)
         assertEquals(change.original, level)
         failReads = true
@@ -1447,12 +1617,12 @@ class ShellCallAudioTest {
         )
         val output = LocalCallMute(
             elapsed = { 0L }, handsetRoute = { true }, isMuted = { false }, setMuted = {},
-            dispatchCurrent = { sameCall },
+            dispatchAccess = { access(sameCall) },
             readVolumeReduction = { CallVolumeReduction(it, level, 1) },
             reduceVolume = volume::reduce, isVolumeReduced = volume::reduced, restoreVolume = volume::restore,
         )
-        output.confirm(650) { sameCall }
-        output.confirmPending { sameCall }
+        output.confirm(650) { access(sameCall) }
+        output.confirmPending { access(sameCall) }
         assertFalse(sameCall)
         assertEquals(7, level)
     }
@@ -1471,7 +1641,7 @@ class ShellCallAudioTest {
                 setStreamIndex = {}, deviceIndex = { level },
                 setDeviceIndex = { target, value -> check(target == change.device); level = value },
             )
-            volume.reduce(change, approveMute)
+            volume.reduce(change) { true }
             assertEquals(expected, level)
         }
     }
@@ -1520,7 +1690,7 @@ class ShellCallAudioTest {
             isMuted = { false }, // Platform silently ignores ADJUST_MUTE on STREAM_VOICE_CALL.
             setMuted = { if (it) muteAttempts++ },
             trace = traces::add,
-            commitDispatch = { journal.commitArm(owner) },
+            commitDispatch = { journal.commitArm(owner, it) },
             cancelUndispatched = { journal.abortArm(owner) },
             handsetDevice = { device },
             readVolumeReduction = { dev ->
@@ -1606,7 +1776,7 @@ class ShellCallAudioTest {
             isMuted = { false },
             setMuted = { if (it) throw SecurityException("STREAM_VOICE_CALL mute disallowed") },
             trace = traces::add,
-            commitDispatch = { journal.commitArm(owner) },
+            commitDispatch = { journal.commitArm(owner, it) },
             cancelUndispatched = { journal.abortArm(owner) },
             handsetDevice = { AudioDeviceInfo.TYPE_BUILTIN_EARPIECE },
             readVolumeReduction = { dev -> CallVolumeReduction(dev, streamVolume, 1) },
