@@ -6,6 +6,68 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PhoneProjectionSizeTest {
+    @Test fun qishuiKeepsDensityAndSmallestWidthAcrossLandscapeResizes() {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        val card = PhoneProjectionSize(693, 653, 267)
+        for (cardFirst in listOf(true, false)) {
+            val panes = MusicPaneSizes(QISHUI_PACKAGE)
+            val first = if (cardFirst) card else full
+            assertEquals(first, panes.resolve(first, cardFirst))
+            // The first visit to the other pane supplies its actual view dimensions.
+            val paired = panes.resolve(if (cardFirst) full else card, !cardFirst)
+            repeat(12) {
+                val large = panes.resolve(full, false)
+                val small = panes.resolve(card, true)
+                assertEquals(paired, if (cardFirst) large else small)
+                assertEquals(large.dpi, small.dpi)
+                assertEquals(large.height, small.height)
+                assertEquals(full.width, large.width)
+                assertEquals(full.height, large.height)
+                assertTrue(kotlin.math.abs(small.width * card.height - small.height * card.width) <= card.height)
+                assertTrue(kotlin.math.abs(small.height * 160 / small.dpi - card.height * 160 / card.dpi) <= 1)
+            }
+        }
+    }
+
+    @Test fun qishuiUsesMeasuredPaneDimensionsOnlyWithinOneProjection() {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        val panes = MusicPaneSizes(QISHUI_PACKAGE)
+        panes.resolve(full, false)
+        val tiny = PhoneProjectionSize(240, 220, 120)
+        panes.resolve(PhoneProjectionSize(693, 653, 267), true)
+        assertEquals(tiny, panes.resolve(tiny, false))
+        val next = MusicPaneSizes(QISHUI_PACKAGE)
+        assertEquals(full, next.resolve(full, false))
+        val ultraWide = PhoneProjectionSize.musicCard(4096, 216, 1f)
+        assertEquals(ultraWide, next.resolve(ultraWide, true))
+        assertEquals(120, next.resolve(full, false).dpi)
+    }
+
+    @Test fun stableMusicBufferRespectsLimitsAspectAndTouchAndDoesNotChangeOtherOwners() {
+        val full = PhoneProjectionSize(2708, 800, 213)
+        for (card in listOf(PhoneProjectionSize(1108, 384, 170), PhoneProjectionSize(384, 1108, 170))) {
+            val panes = MusicPaneSizes(QISHUI_PACKAGE)
+            panes.resolve(full, false)
+            val small = panes.resolve(card, true)
+            val large = panes.resolve(full, false)
+            assertEquals(large.dpi, small.dpi)
+            assertEquals(large.height, minOf(small.width, small.height))
+            assertTrue(maxOf(small.width, small.height) <= 2048)
+            assertTrue(large.width <= full.width && large.height <= full.height)
+            assertTrue(large.height * 160 >= 360 * small.dpi)
+            assertTrue(kotlin.math.abs(large.width * full.height - large.height * full.width) <= full.height)
+            val fitted = small.fitRegion(card.width, card.height)
+            val region = ProjectionRegion(0, 0, small.width, small.height)
+            assertEquals(small.width - 1, region.sourceX(fitted.width - .01f, fitted.width))
+            assertEquals(small.height - 1, region.sourceY(fitted.height - .01f, fitted.height))
+            for (unaffected in listOf(MusicPaneSizes("com.tencent.qqmusic"), MusicPaneSizes("com.ss.android.ugc.aweme"))) {
+                assertEquals(full, unaffected.resolve(full, false))
+                assertEquals(card, unaffected.resolve(card, true))
+                assertEquals(full, unaffected.resolve(full, false))
+            }
+        }
+    }
+
     @Test fun identicalGeometryDoesNotConflateTwoWindowAttachments() {
         val size = PhoneProjectionSize(480, 640, 200)
         val crop = ProjectionRegion(10, 0, 470, 640)

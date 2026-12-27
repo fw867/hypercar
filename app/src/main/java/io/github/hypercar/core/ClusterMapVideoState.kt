@@ -14,6 +14,11 @@ internal class ClusterMapVideoState {
     ) {
         val ready: Boolean get() = packedStatus and 1L != 0L
 
+        // A CarWith turn may still refer to AMap after the visible window switches
+        // to Baidu. Keep stream and write guards, but discard both crop hints and text.
+        fun forCarWithWindow(baidu: Boolean): Observation =
+            if (baidu && (routeActive || cue != null)) copy(routeActive = false, cue = null) else this
+
         // The active bit keeps an existing allocation alive. Only the ready bit can
         // admit a sample, SETUP or write. Never expose a stale card during recovery.
         fun nativeFields(card: Long, permissionRevision: Long?, xiaomiDisplay: Boolean = false): LongArray {

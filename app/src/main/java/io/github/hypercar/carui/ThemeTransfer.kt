@@ -7,6 +7,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.EncodeHintType
+import com.google.zxing.LuminanceSource
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
@@ -21,25 +22,31 @@ import java.util.zip.Inflater
 
 // Android's JSONObject(String) accepts duplicate keys and trailing data. Use the
 // same bounded JSON grammar for files, QR payloads, stored selections and catalogs.
-internal fun readThemeJson(bytes: ByteArray): JSONObject {
+internal fun readThemeJson(bytes: ByteArray, catalog: Boolean = false): JSONObject {
     val source = bytes.decodeToString(throwOnInvalidSequence = true)
     return JsonReader(source.reader()).use { reader ->
         reader.strictness = Strictness.STRICT
-        fun value(depth: Int): Any {
-            require(depth <= 16)
+        // Reject dense arrays/objects before allocating a full JSON tree. The
+        // public index can contain many previews, unlike an individual theme.
+        val perTheme = 4096
+        var remaining = if (catalog) 65536 else perTheme
+        fun value(depth: Int, floor: Int = 0): Any {
+            require(depth <= 16 && --remaining >= floor)
             return when (reader.peek()) {
                 JsonToken.BEGIN_OBJECT -> JSONObject().apply {
                     reader.beginObject()
                     while (reader.hasNext()) {
                         val name = reader.nextName()
                         require(!has(name))
-                        put(name, value(depth + 1))
+                        // Each embedded preview must also fit the standalone file budget.
+                        val minLeft = if (catalog && name == "preview") maxOf(floor, remaining - perTheme) else floor
+                        put(name, value(depth + 1, minLeft))
                     }
                     reader.endObject()
                 }
                 JsonToken.BEGIN_ARRAY -> JSONArray().apply {
                     reader.beginArray()
-                    while (reader.hasNext()) put(value(depth + 1))
+                    while (reader.hasNext()) put(value(depth + 1, floor))
                     reader.endArray()
                 }
                 JsonToken.NUMBER -> reader.nextString().let { raw ->
@@ -67,7 +74,7 @@ internal object ThemeTransfer {
     // Also accept plain JSON from theme authors without a signing or registration step.
     fun fromFile(bytes: ByteArray): InstalledTheme {
         if (bytes.size >= 4 && bytes[0].toInt() == 80 && bytes[1].toInt() == 75) {
-            return ThemeArchive.unpack(bytes) { ref, data -> ThemeArchive.decode(data, 2048, ref).recycle() }
+            return ThemeArchive.unpack(bytes) { ref, data -> ThemeArchive.decode(data, ThemeImages.MAX_SIDE, ref).recycle() }
         }
         require(bytes.size in 1..MAX_LINK)
         val text = bytes.decodeToString(throwOnInvalidSequence = true)
@@ -124,8 +131,13 @@ internal object ThemeTransfer {
     }
 
     fun fromImage(pixels: IntArray, width: Int, height: Int): InstalledTheme {
-        require(width in 1..2048 && height in 1..2048 && width * height == pixels.size)
-        val bitmap = BinaryBitmap(HybridBinarizer(RGBLuminanceSource(width, height, pixels)))
+        require(width in 1..ThemeImages.MAX_SIDE && height in 1..ThemeImages.MAX_SIDE && width * height == pixels.size)
+        return fromImage(RGBLuminanceSource(width, height, pixels))
+    }
+
+    fun fromImage(source: LuminanceSource): InstalledTheme {
+        require(source.width in 1..ThemeImages.MAX_SIDE && source.height in 1..ThemeImages.MAX_SIDE)
+        val bitmap = BinaryBitmap(HybridBinarizer(source))
         val reader = QRCodeReader()
         val result = try {
             reader.decode(bitmap, mapOf(DecodeHintType.TRY_HARDER to true))

@@ -11,17 +11,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DesktopStyleTest {
+    @Test fun classicSplitPreviewKeepsOneQuarterForMusicEvenWithBottomDock() {
+        for (right in listOf(true, false)) for (bottom in listOf(true, false)) {
+            val edge = if (bottom) CarDockEdge.BOTTOM else if (right) CarDockEdge.RIGHT else CarDockEdge.LEFT
+            val preview = DesktopPreviewLayout(CarHomeArrangement(edge, right), split = true)
+            assertEquals(90f, preview.cardWidth)
+            assertEquals(7f, if (right) preview.mapLeft - preview.cardLeft - preview.cardWidth
+                else preview.cardLeft - preview.mapRight)
+        }
+    }
+
     @Test fun previewFollowsDrivingSideAndReservesTheDockAndMapCenter() {
         for (right in listOf(false, true)) for (bottom in listOf(false, true)) {
             val edge = if (bottom) CarDockEdge.BOTTOM else if (right) CarDockEdge.RIGHT else CarDockEdge.LEFT
-            for (immersive in listOf(false, true)) {
-                val p = DesktopPreviewLayout(CarHomeArrangement(edge, right), immersive)
+            for (split in listOf(false, true)) {
+                val p = DesktopPreviewLayout(CarHomeArrangement(edge, right), split)
                 val center = (p.mapLeft + p.mapRight) / 2
                 assertEquals(bottom, p.bottom)
                 assertEquals(!bottom && right, p.dockRight)
                 assertTrue(p.mapLeft < p.mapRight && p.mapLeft >= 0 && p.mapRight <= 360)
-                if (right) assertTrue(p.cardLeft + p.cardWidth < if (immersive) center else p.mapLeft)
-                else assertTrue(p.cardLeft > if (immersive) center else p.mapRight)
+                if (right) assertTrue(p.cardLeft + p.cardWidth < if (split) p.mapLeft else center)
+                else assertTrue(p.cardLeft > if (split) p.mapRight else center)
             }
         }
     }
@@ -47,7 +57,7 @@ class DesktopStyleTest {
     @Test fun styleSelectionDoesNotChangeDayNightLayoutOrMediaSettings() {
         val before = CarUiSettings.desktopStyle
         fun settings() = with(CarUiSettings) {
-            listOf(themeMode, immersiveDesktop, wallpaper, drivingMode, defaultMap, savedMap,
+            listOf(themeMode, wallpaper, drivingMode, defaultMap, savedMap,
                 defaultMusicPackage, musicCardMode, musicCardProjectionPackage, navigationMusicCard)
         }
         val original = settings()

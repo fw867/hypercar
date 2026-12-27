@@ -20,9 +20,7 @@ import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -276,33 +274,26 @@ private fun DefaultMusicPicker(installed: List<MusicApps.Entry>) {
 @Composable
 private fun AppearanceSettings() {
     SettingsGroup(carString(R.string.car_desktop_style)) {
+        val current = CarUiSettings.nextDesktop
         Text(carString(R.string.theme_reconnect), color = CarMuted, fontSize = 14.sp)
         FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val shelf by ThemeLibrary.shelf.collectAsState()
-            val current = CarUiSettings.nextDesktop
             shelf.installed.values.forEach { installed ->
                 val pack = installed.pack
-                val label = if (pack.id == pack.style.id) carString(pack.style.label) else pack.name
+                val label = when {
+                    pack.id == pack.style.id -> carString(pack.style.label)
+                    pack.id == "classic_split" && installed.source == ThemeSource.BUNDLED -> carString(R.string.theme_classic_split)
+                    else -> pack.name
+                }
                 AppearanceButton(label, Icons.Rounded.Palette,
                     current.matches(pack), Modifier.widthIn(min = 124.dp).weight(1f)) {
                     CarUiSettings.applyTheme(installed)
                 }
             }
         }
-    }
-    SettingsGroup(carString(R.string.car_desktop_layout)) {
-        val immersive = CarUiSettings.immersiveDesktop
-        Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            AppearanceButton(carString(R.string.car_classic_desktop), Icons.Rounded.Dashboard, !immersive,
-                Modifier.weight(1f)) { CarUiSettings.updateImmersiveDesktop(false) }
-            AppearanceButton(carString(R.string.car_immersive_desktop), Icons.Rounded.Map, immersive,
-                Modifier.weight(1f)) { CarUiSettings.updateImmersiveDesktop(true) }
-        }
-        Spacer(Modifier.height(8.dp))
-        val fixed = CarUiSettings.nextDesktop.fixed
-        Text(carString(if (fixed) R.string.theme_fixed else R.string.car_immersive_hint), color = CarMuted, fontSize = 12.sp)
-        if (immersive && !fixed) {
+        if (!current.fixed) {
+            Spacer(Modifier.height(8.dp))
             SettingSwitch(
                 title = carString(R.string.car_nav_music_card),
                 subtitle = carString(R.string.car_nav_music_card_hint),

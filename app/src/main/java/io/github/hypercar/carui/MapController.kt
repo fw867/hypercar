@@ -253,8 +253,6 @@ object MapController {
             }
         }
 
-    fun requestEnter() = requestEnter(touchPage.snapshot())
-
     internal fun requestEnter(expectedPage: CarTouchPage.Stamp) {
         val expectedHome = homeCaster ?: return
         if (mapPausedForLock || receiverBlocksMap() || touchPage.snapshot() != expectedPage) return

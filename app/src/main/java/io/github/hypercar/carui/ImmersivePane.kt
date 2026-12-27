@@ -61,7 +61,7 @@ internal fun ImmersivePane(
     LaunchedEffect(collapsed, paneFocused) {
         if (collapsed && paneFocused) handle.requestFocus()
     }
-    BoxWithConstraints(modifier.clipToBounds()) {
+    BoxWithConstraints(modifier.clipToBounds(), contentAlignment = AbsoluteAlignment.TopLeft) {
         val density = LocalDensity.current
         val bounds = if (pane != null) FloatingPaneBounds(pane.width, 0, right)
             else FloatingPaneBounds.fit(constraints.maxWidth, density.density, right)

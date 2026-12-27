@@ -243,6 +243,7 @@ struct M2ProPreview {
 pub struct ScreenSender {
     instrument_map: bool,
     instrument_connection: Option<u64>,
+    instrument_tcp_elapsed: Duration,
     last_instrument_idr: Option<tokio::time::Instant>,
     instrument_idr_gap_ms: Option<u128>,
     instrument_probe: Option<(u64, i64)>,
@@ -335,6 +336,7 @@ impl ScreenSender {
             frame_counter: 0,
             instrument_map: false,
             instrument_connection: None, last_instrument_idr: None, instrument_idr_gap_ms: None,
+            instrument_tcp_elapsed: Duration::ZERO,
             instrument_probe: None,
             width: even_width as f32,
             height: even_height as f32,
@@ -808,6 +810,7 @@ impl ScreenSender {
             };
             return self.write_m2pro_record(bytes, false, check, picture).await;
         }
+        let instrument_start = matches!(scope, Some(VideoWrite::Instrument { .. })).then(std::time::Instant::now);
         let retained = self.keyframe_trace.as_ref().filter(|_| self.resource_grant.is_none());
         let offset = if let Some(trace) = retained {
             let source = if let Some(VideoWrite::External { check }) = scope { Some(check) } else { None };
@@ -837,6 +840,7 @@ impl ScreenSender {
                 self.w.write_all(&bytes[offset..]).await?;
             }
         }
+        if let Some(start) = instrument_start { self.instrument_tcp_elapsed += start.elapsed(); }
         Ok(true)
     }
 
@@ -919,8 +923,13 @@ impl ScreenSender {
 
     pub(crate) async fn send_instrument_map_while(&mut self, annexb: &[u8], pts_us: u64,
         check: CheckedWrite<'_>, first_write_budget: Duration) -> std::io::Result<bool> {
+        self.instrument_tcp_elapsed = Duration::ZERO;
         self.send_video_access_unit(annexb, pts_us, FrameOrigin::Live, None, Some(VideoWrite::Instrument { check, first_write_budget })).await
     }
+
+    // Both VideoConfig and picture records of this access unit, from writable
+    // wait through the complete record. Excludes JNI verification and encryption.
+    pub(crate) fn instrument_tcp_elapsed(&self) -> Duration { self.instrument_tcp_elapsed }
 
     #[cfg(test)]
     pub(crate) async fn send_external_video_while(&mut self, annexb: &[u8], pts_us: u64, origin: FrameOrigin,

@@ -1737,8 +1737,10 @@ async fn handle_media_client(
     let voice_trace = media_lane.and_then(|_| encryption.as_ref()?.lock().voice_trace.clone());
     let mut voice_media = channel_diagnostics::VoiceMedia::default();
     // Keep the pause on this socket, including while a new engine attaches to the source.
-    // Only M2PRO headset replay consumes this flag. Other audio paths still receive the PCM.
+    // M2PRO headset replay and music catch-up exclude paused packets. Mixed
+    // audio still reaches the main pump because it can carry spoken replies.
     let mut media_paused = false;
+    let mut first_read_at = std::time::Instant::now();
     if let Some(lane) = audio_lane {
         channel_stats.begin_media(diagnostic_phase.source_attempt, lane, rate, channels,
             crate::timing::elapsed_realtime_millis());
@@ -1788,6 +1790,7 @@ async fn handle_media_client(
         // All complete frames from this read share a receive timestamp. Keep the
         // original PCM enqueue timestamp separate for playback and expiry.
         let read_at = std::time::Instant::now();
+        if buf.is_empty() { first_read_at = read_at; }
         let voice_read = voice_trace.as_ref().map(|trace| (trace.latest(), crate::timing::elapsed_realtime_millis()));
         match read {
             Ok(0) => {
@@ -1827,6 +1830,9 @@ async fn handle_media_client(
             buf.clear();
         }
         while let Some((service_type, ts_ms, payload, consumed)) = read_media_frame(&buf) {
+            // Only the first frame can have started in a previous socket read.
+            // A following frame, even a partial one, starts in the current read.
+            let started_at = std::mem::replace(&mut first_read_at, read_at);
             let packet_revision = video_packets.next_packet();
             #[cfg(test)]
             let mut payload = payload;
@@ -2075,7 +2081,7 @@ async fn handle_media_client(
                                     if events.send(CarLifeEvent::AudioData {
                                         received_at: std::time::Instant::now(),
                                         media_lane: media_lane.map(|lane| crate::engine::MediaArrival {
-                                            lane, at: read_at, paused: media_paused,
+                                            lane, started_at, at: read_at, paused: media_paused, music: service_type == MEDIA_DATA,
                                         }),
                                         tts,
                                         rate,
@@ -2466,6 +2472,37 @@ mod media_tts_downlink_tests {
     }
 
     #[tokio::test]
+    async fn fragmented_music_across_a_track_cut_keeps_its_first_socket_read() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let old = build_media_frame(MEDIA_DATA, 1, &[1; 32]);
+        let new = build_media_frame(MEDIA_DATA, 2, &[2; 32]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        peer.write_all(&old[..15]).await.unwrap();
+        client.readable().await.unwrap();
+        let worker = handle_media_client(client, tx, MediaKind::Media, "MEDIA",
+            Some(session::microphone_test_session()), Arc::default(), None, None);
+        tokio::pin!(worker);
+        // Poll the real reader until it has consumed the prefix and waits
+        // for more bytes. Keep the cut strictly between socket reads.
+        tokio::select! {
+            biased;
+            _ = &mut worker => panic!("partial PCM should not end the channel"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        let cut = std::time::Instant::now();
+        peer.write_all(&[&old[15..], new.as_slice()].concat()).await.unwrap();
+        peer.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), worker).await.unwrap();
+        let arrivals: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|ev| match ev {
+            CarLifeEvent::AudioData { media_lane: Some(packet), .. } => Some((packet.started_at < cut, packet.at >= cut)),
+            _ => None,
+        }).collect();
+        assert_eq!(arrivals, [(true, true), (false, true)]);
+    }
+
+    #[tokio::test]
     async fn m2pro_headset_suppresses_late_media_in_same_read_until_resume_or_init() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
@@ -2544,7 +2581,10 @@ mod media_tts_downlink_tests {
                 }
             }
             let event=tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap();
-            assert!(matches!(event,Some(CarLifeEvent::AudioData{tts:t,rate:r,channels:c,data,media_lane,..}) if (t,r,c)==(tts,rate,channels) && data==pcm && media_lane.map(|arrival| arrival.lane)==lane),"PCM must stay byte-exact and on its own stream");
+            assert!(matches!(event,Some(CarLifeEvent::AudioData{tts:t,rate:r,channels:c,data,media_lane,..})
+                if (t,r,c)==(tts,rate,channels) && data==pcm &&
+                media_lane.map(|a| (a.lane, a.music, a.paused))==lane.map(|id| (id, data_service == MEDIA_DATA, false))),
+                "PCM must stay byte-exact and only live MEDIA data may count towards music recovery");
         }
         let event=tokio::time::timeout(Duration::from_secs(1),rx.recv()).await.unwrap();
         assert!(matches!(event,Some(CarLifeEvent::AudioStop{tts:t,..}) if t==tts),"STOP cannot affect another stream: {event:?}");

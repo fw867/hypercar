@@ -124,9 +124,18 @@ pub(crate) struct MainAudioLevels {
     deferred_aux: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct AacRestartStages {
+    pub release_us: u64,
+    pub create_us: u64,
+    pub first_encode_us: u64,
+}
+
 // Transferred once per codec call, including when several AUs complete together.
 #[derive(Default)]
 pub(crate) struct AacRecovery {
+    pub stages: AacRestartStages,
+    pub catch_ups: u32,
     pub probes: u32,
     pub probe_span: Option<crate::audio_pacing::StageSpan>,
     pub drained: u32,
@@ -243,6 +252,7 @@ impl AacLevelWindow {
         self.errors += u64::from(observation.error);
         self.restarts += u64::from(observation.restart);
         let r = observation.recovery;
+        self.recovery.catch_ups += r.catch_ups;
         if let Some(span) = r.probe_span {
             self.max_probe_us = self.max_probe_us.max(span.duration_ns() / 1000);
         }
@@ -257,8 +267,15 @@ impl AacLevelWindow {
         self.recovery.reset_frames += r.reset_frames;
         // A successful pre-reset read publishes its own output, without encoding new PCM.
         if r.drained == 0 {
-            let peak = if observation.restart { &mut self.max_restart_call_us } else { &mut self.max_call_us };
-            *peak = (*peak).max(elapsed_ns / 1000);
+            let elapsed_us = elapsed_ns / 1000;
+            if !observation.restart {
+                self.max_call_us = self.max_call_us.max(elapsed_us);
+            } else if elapsed_us >= self.max_restart_call_us {
+                // All stages belong to the same slowest recovery, even if a
+                // different call took longer in one of the individual stages.
+                self.max_restart_call_us = elapsed_us;
+                self.recovery.stages = r.stages;
+            }
         }
     }
 
@@ -270,14 +287,17 @@ impl AacLevelWindow {
         format!(concat!("generation={} {} completedCodecCalls={} producedAu={} producedBytes={} codecErrors={} queueRecoveryRestarts={} maxNormalCallUs={} maxRecoveryCallUs={} ",
             "rtpGapEvents={} rtpGapFrames={} rtpGapMaxFrames={} expiredRecoveryFrames={} expiredLiveFrames={} ",
             "preResetProbes={} preResetDrainedAu={} preResetErrors={} preResetMaxUs={} staleMaxDepthAu={} staleMaxOverdueUs={} ",
-            "expiredInputFrames={} resetDiscardedFrames={} expiredTrimFrames={} recoveryFullFrames={}"), generation,
+            "expiredInputFrames={} resetDiscardedFrames={} expiredTrimFrames={} recoveryFullFrames={} ",
+            "catchUpAttempts={} peakRecoveryReleaseUs={} peakRecoveryCreateUs={} peakRecoveryFirstEncodeUs={}"), generation,
             window.input.take_report("codecInput"), window.calls, window.units, window.bytes, window.errors, window.restarts,
             window.max_call_us, window.max_restart_call_us, window.gap_events, window.gap_frames, window.max_gap_frames,
             window.expired_recovery_frames, window.expired_live_frames,
             window.recovery.probes, window.recovery.drained, window.recovery.drain_errors, window.max_probe_us,
             window.recovery.max_depth, window.recovery.max_overdue_us,
             window.recovery.expired_input_frames, window.recovery.reset_frames,
-            window.recovery.trimmed_frames, window.recovery.saturated_frames)
+            window.recovery.trimmed_frames, window.recovery.saturated_frames,
+            window.recovery.catch_ups, window.recovery.stages.release_us, window.recovery.stages.create_us,
+            window.recovery.stages.first_encode_us)
     }
 }
 
@@ -382,6 +402,24 @@ mod tests {
         // Compressed zero bytes must never be interpreted as silent PCM.
         assert!(report.contains("completedCodecCalls=1 producedAu=2 producedBytes=5 codecErrors=0"), "{report}");
         assert_eq!(pcm, [1, -1]);
+    }
+
+    #[test]
+    fn aac_restart_stages_follow_the_longest_single_reset_and_retire_with_the_window() {
+        let mut levels = AacLevelWindow::default();
+        for (elapsed, release, create, first) in [(600, 500, 80, 20), (800, 80, 710, 10), (500, 20, 30, 450)] {
+            let mut reset = CodecObservation::new(&[0, 0], true, &Ok(Vec::new()));
+            reset.recovery.stages = AacRestartStages { release_us: release, create_us: create, first_encode_us: first };
+            levels.observe(1, reset, elapsed * 1000);
+        }
+        let mut normal = CodecObservation::new(&[1, 1], false, &Ok(Vec::new()));
+        normal.recovery.catch_ups = 1;
+        levels.observe(1, normal, 1_000_000);
+        let line = levels.take_report(1);
+        assert!(line.contains("queueRecoveryRestarts=3 maxNormalCallUs=1000 maxRecoveryCallUs=800"), "{line}");
+        assert!(line.contains("catchUpAttempts=1 peakRecoveryReleaseUs=80 peakRecoveryCreateUs=710 peakRecoveryFirstEncodeUs=10"), "{line}");
+        let empty = levels.take_report(1);
+        assert!(empty.contains("catchUpAttempts=0 peakRecoveryReleaseUs=0 peakRecoveryCreateUs=0 peakRecoveryFirstEncodeUs=0"), "{empty}");
     }
 
     #[test]

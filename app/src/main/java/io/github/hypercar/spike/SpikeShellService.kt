@@ -507,7 +507,10 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                             val ime = ShellDisplayWindow.configureIme(vd.display, flagsGranted)
                             val grantedFlags = flagsGranted?.let { "0x${it.toString(16)}" } ?: "unknown"
                             val failures = failedCandidates.joinToString(" | ").ifEmpty { "none" }
-                            val msg = "OK id=${vd.display.displayId} flags=0x${candidate.toString(16)} package=$pkg ime=$ime " +
+                            val migration = if (name == SpikeShell.MEDIA_CARD_DISPLAY_NAME &&
+                                android.os.Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true) &&
+                                ShellDisplayWindow.movesContentToPrimary(vd.display.displayId)) "moveToPrimary=true " else ""
+                            val msg = "OK id=${vd.display.displayId} ${migration}flags=0x${candidate.toString(16)} package=$pkg ime=$ime " +
                                 "grantedDisplayFlags=$grantedFlags rejected=[$failures]"
                             Log.i(TAG, "createDisplay $msg")
                             SpikeReport.add("SHELL", "createDisplay $msg")
@@ -871,7 +874,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun captureCarWithMap(owner: IBinder, identity: Array<String>?, areaWidth: Int,
-                                    areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
+                                    areaHeight: Int, fillBackground: Boolean, cropLeft: Int, cropTop: Int,
                                     pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
@@ -882,7 +885,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             val token = android.os.Binder.clearCallingIdentity()
             try {
                 ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, areaWidth, areaHeight,
-                    fillBackground, cropLeft, memory,
+                    fillBackground, cropLeft, cropTop, memory,
                     source = source, provider = source.mapProvider) {
                     owner.isBinderAlive && ShellCarWithMap.matches(ctx, source)
                 }
@@ -893,7 +896,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun captureInstrumentMap(owner: IBinder, displayId: Int, width: Int, height: Int,
-                                      areaWidth: Int, areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
+                                      areaWidth: Int, areaHeight: Int, fillBackground: Boolean, cropLeft: Int, cropTop: Int,
                                       pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
@@ -909,8 +912,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                 }
                 val name = vd.display.name
                 val provider = io.github.hypercar.carui.instrumentMapProvider(name) ?: return null
-                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight, fillBackground, cropLeft, memory,
-                    provider = provider) {
+                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight,
+                    fillBackground, cropLeft, cropTop, memory, provider = provider) {
                     synchronized(lock) {
                         val size = displaySizes[displayId]
                         val actual = android.graphics.Point()

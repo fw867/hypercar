@@ -6,6 +6,31 @@ import android.util.DisplayMetrics
 import android.view.Display
 import kotlin.math.roundToInt
 
+/** One projection owner, called only by its TextureView callbacks on the main thread. */
+internal class MusicPaneSizes(packageName: String) {
+    private val stabilize = packageName == QISHUI_PACKAGE
+    private var card: PhoneProjectionSize? = null
+    private var expanded: PhoneProjectionSize? = null
+
+    fun resolve(requested: PhoneProjectionSize, inCard: Boolean): PhoneProjectionSize {
+        if (!stabilize) return requested
+        if (inCard) card = requested else expanded = requested
+        val small = card ?: return requested
+        val full = expanded ?: return requested
+        // Qishui handles width/height changes but recreates MainActivity for density and
+        // smallest-width changes. Keep the same short edge and dpi on both surfaces. Use
+        // the card's logical scale and fit the actual aspect of each pane independently.
+        val short = minOf(small.width, small.height)
+        val edge = minOf(minOf(full.width, full.height),
+            2048 * short / maxOf(small.width, small.height), 640 * short / small.dpi)
+        val dpi = (small.dpi.toDouble() * edge / short).roundToInt().coerceAtMost(edge * 160 / 360)
+        if (dpi < 120) return requested
+        val scale = edge.toDouble() / minOf(requested.width, requested.height)
+        return PhoneProjectionSize((requested.width * scale).roundToInt(),
+            (requested.height * scale).roundToInt(), dpi)
+    }
+}
+
 internal data class PhoneProjectionSize(val width: Int, val height: Int, val dpi: Int) {
     fun fit(availableWidth: Int, availableHeight: Int): Pair<Int, Int> {
         val scale = minOf(availableWidth.toDouble() / width, availableHeight.toDouble() / height)
@@ -19,6 +44,12 @@ internal data class PhoneProjectionSize(val width: Int, val height: Int, val dpi
         val left = (availableWidth - width) / 2
         val top = (availableHeight - height) / 2
         return ProjectionRegion(left, top, left + width, top + height)
+    }
+
+    fun forPane(packageName: String, width: Int, height: Int, musicCardDensity: Float?): PhoneProjectionSize {
+        val requested = if (musicCardDensity == null) expanded(width, height)
+            else musicCard(width, height, musicCardDensity)
+        return requested.forApp(packageName, dpi, card = musicCardDensity != null)
     }
 
     fun expanded(width: Int, height: Int): PhoneProjectionSize {

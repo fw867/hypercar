@@ -2,6 +2,7 @@ package io.github.hypercar.carui
 
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -31,6 +32,34 @@ class MediaProjectionSelectionTest {
     }
 
     private val app = MusicApps.Entry("com.ss.android.ugc.aweme", "Douyin", null)
+
+    @Test fun moreAppsUsesFullCanvasThenReusesTheLaunchAtThemedCardDensity() {
+        val phone = PhoneProjectionSize(1208, 2624, 480)
+        for (pkg in listOf("com.luna.music", app.packageName, "example.custom")) {
+            val launch = MediaProjectionLaunch(MusicApps.Entry(pkg, pkg, null))
+            val fullscreen = MediaProjectionSelection(launch, inMusicCard = false)
+            val owner = mediaProjectionKey(launch, null)
+            val card = requireNotNull(fullscreen.moveToPane(true, UiLimits(), null))
+            val expanded = requireNotNull(card.moveToPane(false, UiLimits(), null))
+            for (selection in listOf(fullscreen, card, expanded)) {
+                assertSame(owner, mediaProjectionKey(selection.launch, null))
+                val density = 1.5f.takeIf { selection.inMusicCard }
+                val size = if (selection.inMusicCard) phone.forPane(pkg, 750, 681, density)
+                    else phone.forPane(pkg, 2708, 800, density)
+                assertEquals(if (selection.inMusicCard) PhoneProjectionSize.musicCard(750, 681, 1.5f)
+                    else phone.expanded(2708, 800), size)
+            }
+        }
+    }
+
+    @Test fun portraitFullscreenKeepsClassicSizingAndWeChatKeepsPhoneDensity() {
+        val phone = PhoneProjectionSize(1208, 2624, 480)
+        assertEquals(phone.expanded(800, 1250), phone.forPane(app.packageName, 800, 1250, null))
+        val weChat = ProjectionApps.WECHAT_PACKAGE
+        assertEquals(phone.expanded(2752, 800).forApp(weChat, phone.dpi, false),
+            phone.forPane(weChat, 2752, 800, null))
+        assertEquals(phone.dpi, phone.forPane(weChat, 640, 720, 1.5f).dpi)
+    }
 
     @Test fun switchingProjectedPlayersDoesNotPauseAnExistingSession() {
         val playing = android.media.session.PlaybackState.STATE_PLAYING

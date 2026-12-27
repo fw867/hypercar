@@ -4,6 +4,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ClusterMapSamplesTest {
+    @Test fun canvasFallbackIsAllowedOnlyBeforeTheGpuSubmitsToTheEncoder() {
+        val samples = ClusterMapSamples()
+        var fallback = 0
+        val canvas = { fallback++; byteArrayOf(7) }
+        assertArrayEquals(byteArrayOf(7), samples.gpuOrCanvas({ null }, canvas))
+        assertArrayEquals(byteArrayOf(7), samples.gpuOrCanvas({
+            samples.begin(1_000)
+            samples.clear() // EGL rejected the draw before submission.
+            null
+        }, canvas))
+        assertNull(samples.gpuOrCanvas({
+            samples.begin(20_000)
+            samples.await(0) // Encoding timed out after submission.
+        }, canvas))
+        assertNull(samples.gpuOrCanvas({
+            samples.begin(40_000)
+            samples.offer(byteArrayOf(1), 40_000)
+            assertNotNull(samples.await(0))
+            null // Navigation changed while waiting.
+        }, canvas))
+        assertEquals(2, fallback)
+        assertArrayEquals(byteArrayOf(7), samples.gpuOrCanvas({ null }, canvas))
+    }
+
     @Test fun lateAndDuplicateCallbacksCannotReplaceRecoveryImmediatelyAfterClear() {
         val samples = ClusterMapSamples()
         samples.begin(1_000_000)

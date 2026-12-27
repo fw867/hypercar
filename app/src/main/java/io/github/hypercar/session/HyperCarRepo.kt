@@ -3256,11 +3256,14 @@ object HyperCarRepo {
 
     @Volatile private var warnedDefaultAttempt = -1L // Updated on Main, once per attempt
 
-    @Volatile private var phoneUiVisible = false
+    private val phoneUiVisible = MutableStateFlow(false)
+    internal val phoneUiVisibility = phoneUiVisible.asStateFlow()
+
+    internal fun projectionPumpState(engine: Long, epoch: Long) = audioScheduling.pumpState(engine, epoch)
 
     internal fun onPhoneUiVisibility(visible: Boolean) {
-        if (phoneUiVisible == visible) return
-        phoneUiVisible = visible
+        if (phoneUiVisible.value == visible) return
+        phoneUiVisible.value = visible
         val losses = wifiLosses
         val network = boundNetwork ?: return
         if (!sessionLive.get() || sessionNetworkMonitor == null) return
@@ -3299,7 +3302,7 @@ object HyperCarRepo {
         val snapshot = trace.record(losses.attempt, network.networkHandle, event, at, engine, epoch) ?: return
         val wall = System.currentTimeMillis()
         val locks = HyperCarService.sessionLockState()
-        val visible = phoneUiVisible
+        val visible = phoneUiVisible.value
         // Power queries cross Binder. Keep them off the control socket and connectivity callbacks.
         scope.launch {
             fun current() = wifiLosses === losses && losses.networkTrace === trace &&

@@ -7,6 +7,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DesktopPackTest {
+    @Test fun classicSplitIsAnIndependentBundledChoiceWithStablePhotoExports() {
+        val data = root.resolve("builtin/desktops/classic_split.json").readBytes()
+        val theme = InstalledTheme.bundled(data)
+        val selection = DesktopSelection(theme.pack.style, theme.pack)
+        assertTrue(selection.fixed)
+        assertEquals(DesktopStyle.LIQUID, theme.pack.style)
+        assertFalse(theme.pack.supportsPortrait)
+        assertFalse(DesktopSelection().matches(theme.pack))
+        assertFalse(theme.pack.canCollapse(DesktopSlot.MUSIC))
+        assertFalse(theme.pack.canCollapse(DesktopSlot.APP))
+        val exported = ThemeArchive.withPictures(theme, listOf(byteArrayOf(1, 2, 3)))
+        assertNotEquals(theme.pack.id, exported.pack.id)
+        assertTrue(DesktopSelection(exported.pack.style, exported.pack).fixed)
+        for (catalog in listOf("catalog.json", "catalog-v2.json")) {
+            val listing = ThemeFormat.catalog(root.resolve(catalog).readBytes()).single { it.pack.id == theme.pack.id }
+            assertEquals(theme.pack, listing.verify(data))
+        }
+        val session = SessionTheme()
+        session.begin(1, DesktopSelection())
+        session.begin(1, selection)
+        assertFalse(session.active.fixed)
+        session.begin(2, selection)
+        assertTrue(session.active.fixed)
+        assertTrue(runCatching { ThemeShelf().acceptImport(InstalledTheme(theme.pack, theme.json)) }.isFailure)
+    }
+
     private val root = listOf(File("../themes"), File("themes")).first { it.resolve("catalog.json").exists() }
     private val bytes = root.resolve("builtin/desktops/aurora.json").readBytes()
     private val pack = ThemeFormat.parse(bytes)
@@ -35,16 +61,7 @@ class DesktopPackTest {
         assertTrue(pack.resolve(320, 180, 1f).isEmpty())
     }
 
-    @Test fun persistentClassicMapRejectsOldTextureButKeepsFullscreenTap() {
-        val classic = MapCardMode(embedded = false, themed = true)
-        assertTrue(classic.persistent)
-        assertTrue(classic.tapFullscreen)
-        assertFalse(MapCardMode(false, false).persistent)
-        for (themed in listOf(false, true)) {
-            val immersive = MapCardMode(true, themed)
-            assertTrue(immersive.persistent)
-            assertFalse(immersive.tapFullscreen)
-        }
+    @Test fun desktopMapRejectsThePreviousSessionsTexture() {
         val cards = MapCardTargets<Any>(InstrumentMapSource())
         val session = MapApps.launchSession
         val target = requireNotNull(cards.show(Any(), 800, 400, false, session))

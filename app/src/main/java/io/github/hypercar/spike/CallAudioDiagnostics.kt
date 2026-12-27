@@ -1,5 +1,11 @@
 package io.github.hypercar.spike
 
+// API 36+. Log only device types, never device names, addresses or exception messages.
+internal inline fun callUplinkRoutedTypes(sdk: Int, query: () -> List<Int>): String {
+    if (sdk < 36) return "unsupported"
+    return runCatching { query().distinct().sorted().toString() }.getOrDefault("unavailable")
+}
+
 // Only stable stage and exception types. Reflection errors can contain phone/account data.
 internal fun callRouteFailure(stage: String, rate: Int, error: Exception): String {
     val cause = error.cause ?: error

@@ -830,13 +830,32 @@ internal data class CallOutputRecoveryScope(val callNumber: Long, val expiresAt:
     }
 }
 
-// Issue #180 from Galaxy Z Fold7 (q7q) on Android 16.
-internal fun shouldPrefillCallUplinkBeforePlay(manufacturer: String, device: String, sdk: Int): Boolean =
-    manufacturer.equals("samsung", ignoreCase = true) && device == "q7q" && sdk == 36
+// #180 and #532: Samsung PSTN tracks may need the start threshold filled before play().
+internal fun shouldPrefillCallUplinkBeforePlay(manufacturer: String): Boolean =
+    manufacturer.equals("samsung", ignoreCase = true)
 
-internal fun callUplinkPrimeFrames(rate: Int, startThresholdFrames: Int, bufferFrames: Int): Int {
+internal fun callUplinkPrimeFrames(rate: Int, startThresholdFrames: Int?, bufferFrames: Int?): Int {
+    val period = rate / 50
     val startupBudgetFrames = rate * 300 / 1_000
-    return maxOf(rate / 50, startThresholdFrames).coerceAtMost(minOf(bufferFrames, startupBudgetFrames))
+    val capacity = bufferFrames?.takeIf { it > 0 } ?: period
+    return maxOf(period, startThresholdFrames ?: 0).coerceAtMost(minOf(capacity, startupBudgetFrames))
+}
+
+// A non-blocking prefill can accept only part of the silence. Never replay it or wait for space.
+internal inline fun writeUplinkPrimeTail(total: Int, prefilled: Int, write: (Int, Int) -> Int?): Int? =
+    if (prefilled == total) 0 else write(prefilled, total - prefilled)
+
+internal fun confirmedCallUplink(routedType: Int?) = routedType == AudioDeviceInfo.TYPE_TELEPHONY
+
+// Query once on rejection/loss, outside the polling loop and normal PCM path. compileSdk is 35.
+private fun AudioTrack.routeFailureDetails(): String {
+    val types = callUplinkRoutedTypes(Build.VERSION.SDK_INT) {
+        val routes = AudioTrack::class.java.getMethod("getRoutedDevices").invoke(this) as List<*>
+        // Closing the endpoint can race the diagnostic. A released track has no useful snapshot.
+        check(state == AudioTrack.STATE_INITIALIZED)
+        routes.map { (it as AudioDeviceInfo).type }
+    }
+    return " routed_types=$types"
 }
 
 // The first message is length-prefixed and must remain a single short capture.
@@ -1429,22 +1448,23 @@ internal class ShellCallAudio(
             }) {
             return recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
         }
-        val prefillBeforePlay = shouldPrefillCallUplinkBeforePlay(Build.MANUFACTURER, Build.DEVICE, Build.VERSION.SDK_INT)
-        val startThresholdFrames = if (prefillBeforePlay) active.track.startThresholdInFrames else null
-        val bufferFrames = if (prefillBeforePlay) active.track.bufferSizeInFrames else null
-        val prefillSilence = if (startThresholdFrames != null && bufferFrames != null) {
-            ByteArray(callUplinkPrimeFrames(rate, startThresholdFrames, bufferFrames) * 2)
-        } else null
+        val prefillBeforePlay = shouldPrefillCallUplinkBeforePlay(Build.MANUFACTURER)
+        val startThresholdFrames = if (prefillBeforePlay) runCatching { active.track.startThresholdInFrames }.getOrNull() else null
+        val bufferFrames = if (prefillBeforePlay) runCatching { active.track.bufferSizeInFrames }.getOrNull() else null
+        val silence = ByteArray(callUplinkPrimeFrames(rate, startThresholdFrames, bufferFrames) * 2)
         var primedBeforePlay = 0
         // Opening the recorder can consume the proof's lifetime. Confirm again before playing into the call.
         if (!callIdentity.confirmsStart(active.callId, authorize = { deadline ->
-                if (prefillSilence != null) {
+                if (prefillBeforePlay) {
                     // A streaming track may delay starting until the buffer reaches its start threshold.
                     primedBeforePlay = active.endpoint.runAudioWhileAuthorized(startBefore = deadline) {
-                        active.track.write(prefillSilence, 0, prefillSilence.size, AudioTrack.WRITE_NON_BLOCKING)
+                        active.track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
                     } ?: return@confirmsStart false
                     if (primedBeforePlay < 0) {
                         active.endReason.compareAndSet(null, "uplink_prime_failed_$primedBeforePlay")
+                        trace("route prefill_failed token=${active.token} offer=${active.offer} requested_rate=$rate " +
+                            "write_result=$primedBeforePlay expected_bytes=${silence.size} " +
+                            "start_threshold_frames=$startThresholdFrames buffer_frames=$bufferFrames")
                         error("telephony uplink prime failed: $primedBeforePlay")
                     }
                 }
@@ -1454,29 +1474,34 @@ internal class ShellCallAudio(
                     check(active.track.playState == AudioTrack.PLAYSTATE_PLAYING)
                 } != null
             }, preflight = ::ownsEndpoint)) return recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
-        val silence = prefillSilence ?: ByteArray(rate / 50 * 2)
         if (!ownsEndpoint()) return
-        val primed = if (prefillSilence != null) primedBeforePlay else {
-            // The established path primes the track after playback has been started.
+        val afterPlay = writeUplinkPrimeTail(silence.size, primedBeforePlay) { offset, remaining ->
             active.endpoint.runAudioWhileAuthorized {
-                active.track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
-            } ?: return recordDeniedLease(active)
-        }
+                active.track.write(silence, offset, remaining, AudioTrack.WRITE_NON_BLOCKING)
+            }
+        } ?: return recordDeniedLease(active)
+        val primed = primedBeforePlay + afterPlay.coerceAtLeast(0)
         val routeStarted = SystemClock.elapsedRealtime()
         val routeDeadline = routeStarted + 300
-        while (active.track.routedDevice?.type != AudioDeviceInfo.TYPE_TELEPHONY &&
+        while (!confirmedCallUplink(active.track.routedDevice?.type) &&
             SystemClock.elapsedRealtime() < routeDeadline && active.endpoint.isLive()
         ) {
             SystemClock.sleep(10)
         }
         val routedType = active.track.routedDevice?.type
-        val prefillTrace = if (prefillSilence != null) {
-            " start_threshold_frames=$startThresholdFrames buffer_frames=$bufferFrames"
+        val waitMs = SystemClock.elapsedRealtime() - routeStarted
+        val confirmed = confirmedCallUplink(routedType)
+        val prefillTrace = if (prefillBeforePlay) {
+            val playbackHead = runCatching { active.track.playbackHeadPosition.toUInt() }.getOrNull()
+            " start_threshold_frames=$startThresholdFrames buffer_frames=$bufferFrames playback_head_frames=$playbackHead"
         } else ""
+        // Retire before the optional system query so diagnostics cannot hold the call bridge open.
+        if (!confirmed) revoke(active, "uplink_route_rejected_type_$routedType")
+        val routeDetails = if (confirmed) "" else active.track.routeFailureDetails()
         trace("route start token=${active.token} offer=${active.offer} requested_rate=$rate routed_type=$routedType " +
-            "primed_bytes=$primed expected_bytes=${silence.size} wait_ms=${SystemClock.elapsedRealtime() - routeStarted}$prefillTrace")
-        if (routedType != AudioDeviceInfo.TYPE_TELEPHONY) {
-            active.endReason.compareAndSet(null, "uplink_route_rejected_type_$routedType")
+            "primed_bytes=$primed expected_bytes=${silence.size} wait_ms=$waitMs prefill_before_play=$prefillBeforePlay " +
+            "prefill_bytes=$primedBeforePlay after_play_result=$afterPlay primed_frames=${primed / 2}$prefillTrace$routeDetails")
+        if (!confirmed) {
             traceInputRoutes(manager, active.token, active.offer)
             Log.w("HyperCar", "CALL-AUDIO: shell uplink route rejected actualType=$routedType rate=$rate")
             error("telephony uplink route unavailable")
@@ -1549,9 +1574,10 @@ internal class ShellCallAudio(
             var offset = 0
             while (offset < count && !manager.isMicrophoneMute) {
                 val routedType = active.track.routedDevice?.type
-                if (routedType != AudioDeviceInfo.TYPE_TELEPHONY) {
-                    active.endReason.compareAndSet(null, "uplink_route_lost_type_$routedType")
-                    trace("route lost token=${active.token} offer=${active.offer} requested_rate=$rate routed_type=$routedType")
+                if (!confirmedCallUplink(routedType)) {
+                    revoke(active, "uplink_route_lost_type_$routedType")
+                    trace("route lost token=${active.token} offer=${active.offer} requested_rate=$rate routed_type=$routedType" +
+                        active.track.routeFailureDetails())
                     traceInputRoutes(manager, active.token, active.offer)
                     return
                 }

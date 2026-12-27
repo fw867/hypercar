@@ -57,7 +57,7 @@ internal class MapImeDiagnostics(private val mapDisplay: Int) {
         val DUMP = """
             dumpsys -t 2 window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=|mImeInputTarget=|mInputMethodTarget='
             echo '#IMMS'
-            dumpsys -t 2 input_method | grep -E '^[[:space:]]*(mCurClient|mCurId|mCurImeId|mCurMethodId|mSelectedImeId|mShowRequested|mInputShown|mCurTokenDisplayId|mDisplayIdToShowIme)='
+            dumpsys -t 2 input_method | grep -E '^[[:space:]]*(mCurClient|mCurId|mCurImeId|mCurMethodId|mSelectedImeId|mShowRequested|mInputShown|mCurTokenDisplayId|mDisplayIdToShowIme|mCurDisplayId|mSelectedDisplayId)='
             echo '#WINDOWS'
             dumpsys -t 2 window windows | grep -E 'Window #[0-9]+ Window\{|mDisplayId=|ty=(INPUT_METHOD|2011)|isVisible='
         """.trimIndent()
@@ -69,12 +69,47 @@ internal data class MapImeSnapshot(val summary: String, val visible: Boolean) {
         private val component = Regex("""[A-Za-z][\w]*(?:\.[\w]+)+/[\w.$]+""")
         private val displayHeader = Regex("""Display: mDisplayId=(\d+)""")
         private val clientDisplay = Regex("""\b(?:mSelfReportedDisplayId|selfReportedDisplayId|displayId)=(\d+)""")
-        private val imeDisplayField = Regex("""(?m)^[ \t]*(mCurTokenDisplayId|mDisplayIdToShowIme)=(-?\d+)\b""")
+        private val imeDisplayField = Regex("""(?m)^[ \t]*(mCurTokenDisplayId|mDisplayIdToShowIme|mCurDisplayId|mSelectedDisplayId)=(-?\d+)\b""")
         private val shown = Regex("""\bmInputShown=(true|false)\b""")
         private val windowHeader = Regex("""(?m)^[ \t]*Window #\d+ Window\{""")
         private val imeType = Regex("""\bty=(INPUT_METHOD|2011)\b""")
         private val windowDisplay = Regex("""\bmDisplayId=(\d+)\b""")
         private val visibility = Regex("""\bisVisible=(true|false)\b""")
+
+        // Run only after a tap on a locked Xiaomi phone. Never ask a frozen
+        // keyboard to dump its own state, and never log window titles or text.
+        val frozenProbe = """
+            ime=$(settings get secure default_input_method) || exit 1
+            pkg=${'$'}{ime%%/*}
+            case "${'$'}pkg" in *[!a-zA-Z0-9_.]*|""|.*) exit 1;; esac
+            [ "$(cmd activity isfrozen "${'$'}pkg")" = true ] || exit 0
+            dumpsys -t 1 window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=|mImeInputTarget=|mIsImeShowing='
+            [ "$(settings get secure default_input_method)" = "${'$'}ime" ] && [ "$(cmd activity isfrozen "${'$'}pkg")" = true ]
+        """.trimIndent()
+
+        fun frozenOnMap(mapDisplay: Int, provider: MapProvider, dump: String): Boolean {
+            if (mapDisplay <= 0 || provider != MapProvider.AMAP && provider != MapProvider.BAIDU) return false
+            var active = false
+            var focus: String? = null
+            var target: String? = null
+            var showing = false
+            for (line in dump.lineSequence()) {
+                val header = displayHeader.find(line)
+                if (header != null) {
+                    if (active) break
+                    active = header.groupValues[1].toIntOrNull() == mapDisplay
+                } else if (active) {
+                    val value = line.substringAfter('=')
+                    when (line.trimStart().substringBefore('=')) {
+                        "mCurrentFocus" -> focus = value
+                        "mImeInputTarget" -> target = value
+                        "mIsImeShowing" -> showing = value == "true"
+                    }
+                }
+            }
+            return showing && focus != null && focus == target && focus.startsWith("Window{") &&
+                component.find(focus)?.value?.substringBefore('/') == provider.packageName
+        }
 
         fun parse(mapDisplay: Int, dump: String): MapImeSnapshot {
             val displays = dump.substringBefore("#IMMS")
@@ -122,8 +157,8 @@ internal data class MapImeSnapshot(val summary: String, val visible: Boolean) {
             val imeDisplays = imeDisplayField.findAll(imms).associate { match ->
                 match.groupValues[1] to match.groupValues[2]
             }
-            val tokenDisplay = imeDisplays["mCurTokenDisplayId"] ?: "unknown"
-            val requestedDisplay = imeDisplays["mDisplayIdToShowIme"] ?: "unknown"
+            val tokenDisplay = imeDisplays["mCurTokenDisplayId"] ?: imeDisplays["mCurDisplayId"] ?: "unknown"
+            val requestedDisplay = imeDisplays["mDisplayIdToShowIme"] ?: imeDisplays["mSelectedDisplayId"] ?: "unknown"
             val inputShown = shown.find(imms)?.groupValues?.get(1) ?: "unknown"
             val clientFocus = displayFocus[inputDisplay.toIntOrNull()] ?: "unknown"
             val mapFocus = displayFocus[mapDisplay] ?: "unknown"

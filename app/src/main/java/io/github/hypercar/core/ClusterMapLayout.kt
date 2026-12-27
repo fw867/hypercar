@@ -2,11 +2,14 @@ package io.github.hypercar.core
 
 import io.github.hypercar.carui.DisplayRect
 import io.github.hypercar.spike.InstrumentMapCapture
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** The background fills the view, but its focal point belongs on the instrument's visible axis. */
 internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
-    private val baseSize = minOf(safe.height * .36f, safe.width * .22f)
+    // A narrow safe strip (e.g. 8x368) still defines the map axis, but cannot fit controls.
+    val showGuidanceOverlay = safe.width >= 64 && safe.height >= 48
+    private val baseSize = if (showGuidanceOverlay) minOf(safe.height * .36f, safe.width * .22f) else 0f
     val compassRadius = baseSize * .42f
     private val normalHeight = minOf(baseSize, maxOf(48f, baseSize * .76f))
     // Leave room for distance, turn, road and arrival time in a narrow inset.
@@ -38,15 +41,81 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
     }
 
     private val centerX = (safe.x - view.x + safe.width / 2f) / view.width
+    private val roadTop = ((if (topBanner) bannerBottom else safe.y.toFloat()) - view.y) / view.height
+    private val roadBottom = ((if (topBanner) safe.bottom.toFloat() else bannerTop) - view.y) / view.height
 
-    fun capture(width: Int, height: Int, fullscreenGuidance: Boolean): InstrumentMapCapture? =
-        InstrumentMapCapture.plan(width, height, view.width, view.height, fillBackground = true) { cropWidth ->
+    private fun cropTop(height: Int, cropHeight: Int, routeActive: Boolean): Int {
+        val spare = height - cropHeight
+        if (spare == 0 || (safe == view && !routeActive)) return spare / 2
+
+        // Cruise has no banner. Derive padding from the safe height so hiding a
+        // top banner on a narrow strip doesn't move the lower marker.
+        val upper = if (routeActive) roadTop else (safe.y - view.y).toFloat() / view.height
+        val lower = if (routeActive) roadBottom else (safe.bottom - view.y).toFloat() / view.height
+        val margin = cropHeight * .1f * safe.height / view.height
+        val minTop = height * .77f - cropHeight * lower + margin
+        val maxTop = height * .5f - cropHeight * upper - margin
+        // Preserve both anchors while they fit. When they overlap, release the
+        // secondary constraint continuously, even on a one-pixel resize.
+        val top = if (routeActive) {
+            // On very short strips keep the marker itself (.75) in the band.
+            val marker = height * .75f - cropHeight * (upper + (lower - upper) * .75f)
+            val floor = minOf(minTop, marker)
+            (spare / 2f).coerceIn(floor, maxOf(floor, maxTop))
+        } else {
+            val center = height * .5f - cropHeight * (upper + lower) / 2f
+            val overlap = (minTop - maxTop).coerceAtLeast(0f)
+            val ceiling = maxOf(center, maxTop - overlap)
+            (spare / 2f).coerceIn(minOf(minTop, ceiling), ceiling)
+        }
+        return top.roundToInt().coerceIn(0, spare)
+    }
+
+    private fun panelWidth(width: Int, spare: Int, fullscreenGuidance: Boolean): Float =
+        if (fullscreenGuidance && safe.width < view.width) minOf(spare.toFloat(), width / 4f) else 0f
+
+    fun capture(width: Int, height: Int, fullscreenGuidance: Boolean,
+                routeActive: Boolean = fullscreenGuidance): InstrumentMapCapture? =
+        InstrumentMapCapture.plan(width, height, view.width, view.height, fillBackground = true,
+            topForHeight = { cropTop(height, it, routeActive) }) { cropWidth ->
             val spare = width - cropWidth
             // In wide UCar guidance the left panel takes roughly a quarter of the source
             // (map midpoint near x=1710 on 2736x800). Never exclude it on a card or in cruise.
-            val panel = if (fullscreenGuidance && safe.width < view.width && spare >= width / 4f)
-                width / 4f else 0f
+            // Clamp the final crop to available space instead of turning the
+            // entire offset on/off when that space crosses one panel width.
+            val panel = panelWidth(width, spare, fullscreenGuidance)
             if (panel == 0f && centerX == .5f) spare / 2
             else ((width + panel) / 2f - cropWidth * centerX).roundToInt().coerceIn(0, spare)
         }
+
+    class Placement(val scale: Float, val offsetX: Float, val offsetY: Float, val zoom: Float) {
+        // Legacy snapshots round the two crop edges independently. Include the
+        // translation when fitting their actual pixels, so no edge is exposed.
+        fun canvasScale(view: DisplayRect, width: Int, height: Int): Float = maxOf(
+            maxOf(view.width * zoom, view.width + 2f * abs(offsetX)) / width,
+            maxOf(view.height * zoom, view.height + 2f * abs(offsetY)) / height,
+        )
+    }
+
+    /** The capture RPC only accepts integer, aspect-filled crops. A portrait source can
+     * have no spare columns, leaving the marker outside an 8px strip. Apply the minimum
+     * extra uniform scale at composition, pinned vertically to the same source point. */
+    fun placement(plan: InstrumentMapCapture, sourceWidth: Int, sourceHeight: Int,
+                  fullscreenGuidance: Boolean, routeActive: Boolean): Placement {
+        val base = maxOf(view.width.toFloat() / plan.width, view.height.toFloat() / plan.height)
+        val panel = panelWidth(sourceWidth, sourceWidth - plan.width, fullscreenGuidance)
+        val markerX = (sourceWidth + panel) / 2f - plan.left
+        val target = centerX * view.width
+        val delta = target - (view.width / 2f + (markerX - plan.width / 2f) * base)
+        // Do not chase subpixel rounding, or magnify the map to reach a remote axis.
+        if (abs(delta) <= 1f) return Placement(base, 0f, 0f, 1f)
+        val required = if (delta > 0) target / markerX else (view.width - target) / (plan.width - markerX)
+        val zoom = (required / base).coerceIn(1f, 1.04f)
+        val scale = base * zoom
+        val limit = ((plan.width * scale - view.width) / 2f).coerceAtLeast(0f)
+        val x = target - view.width / 2f - (markerX - plan.width / 2f) * scale
+        val markerY = sourceHeight * (if (routeActive) .75f else .5f) - plan.top
+        val y = (plan.height / 2f - markerY.coerceIn(0f, plan.height.toFloat())) * (scale - base)
+        return Placement(scale, x.coerceIn(-limit, limit), y, zoom)
+    }
 }

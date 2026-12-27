@@ -12,8 +12,8 @@ enum class MapPresentation(val mode: Int) {
 
     // The desktop still uses the card GPU bridge and input coordinates. Only
     // the phone AMap activity needs full UCar controls instead of MAP_PREVIEW.
-    internal fun nativeLayout(provider: MapProvider, immersive: Boolean): MapPresentation =
-        if (immersive && provider == MapProvider.AMAP) FULLSCREEN else this
+    internal fun nativeLayout(provider: MapProvider): MapPresentation =
+        if (provider == MapProvider.AMAP) FULLSCREEN else this
 }
 
 internal enum class AmapEntry { CAR_SPLASH, CAR_MAP, PHONE_LAUNCHER, PHONE_SPLASH }

@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "themes"
-BUILTIN = {"liquid", "crystal", "minimal", "aurora", "gt", "gt_vertical", "lagoon"}
+BUILTIN = {"liquid", "crystal", "minimal", "aurora", "gt", "gt_vertical", "lagoon", "classic_split"}
 BASE = {"api", "id", "name", "author", "version", "description", "style"}
 REQUIRED = {"dock", "map", "music", "app"}
 
@@ -21,6 +21,15 @@ def unique(pairs):
     obj = dict(pairs)
     check(len(obj) == len(pairs), "duplicate property")
     return obj
+
+
+def value_count(value):
+    # Same budget as readThemeJson, including the root but excluding property names.
+    if isinstance(value, dict):
+        return 1 + sum(map(value_count, value.values()))
+    if isinstance(value, list):
+        return 1 + sum(map(value_count, value))
+    return 1
 
 
 def bounds(box):
@@ -117,6 +126,7 @@ def material(m):
 
 
 def validate(item):
+    check(value_count(item) <= 4096, "theme value count")
     extra = {"materials", "wallpaper"} if item["api"] == 2 else set()
     check(BASE <= item.keys() <= BASE | extra | {"horizontalDock", "insetCover", "widgets", "dayAccent", "nightAccent", "illustrations"}, "fields")
     check(item["style"] in {"liquid", "crystal", "minimal"}, "style")
@@ -137,7 +147,7 @@ def validate(item):
     for field, limit in (("name", 32), ("author", 48), ("description", 180)):
         value = item[field]
         check(isinstance(value, str) and value.strip() and len(value.encode("utf-16-le")) <= limit * 2
-              and not re.search(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e]", value), field)
+              and not re.search(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]", value), field)
     for flag in ("horizontalDock", "insetCover"):
         check(type(item.get(flag, False)) is bool, flag)
     widgets = item.get("widgets", {})
@@ -212,7 +222,9 @@ def build(api=1):
                 continue
             entries.append(dict(preview=item, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
     check(BUILTIN <= seen and len(entries) <= 128, "catalog")
-    result = (json.dumps(dict(api=1, themes=entries), ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    catalog = dict(api=1, themes=entries)
+    check(value_count(catalog) <= 65536, "catalog value count")
+    result = (json.dumps(catalog, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
     check(len(result) <= 512 * 1024, "index size")
     return result
 
@@ -232,6 +244,7 @@ def pack(source, day, night=None):
         files[name] = data
         wall[mode] = dict(image=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
     item.update(api=2, wallpaper=wall)
+    check(value_count(item) <= 4096, "theme value count")
     raw = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode()
     check(len(raw) <= 32768, "theme.json")
     out = source.with_suffix(".hctheme")

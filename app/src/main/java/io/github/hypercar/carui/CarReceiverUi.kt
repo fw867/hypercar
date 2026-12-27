@@ -93,6 +93,12 @@ internal data class ReceiverUiState(
 ) {
     val effectiveUiNight get() = uiNight ?: legacyNight
     val effectiveMapNight get() = mapNight ?: legacyNight
+
+    // A restricted menu yields its space immediately on every layout. The
+    // separate blockMapApp check still gates touch until restrictions lift.
+    fun showsDesktopMap(menuOpen: Boolean, expandedPane: Boolean): Boolean =
+        !expandedPane && (!menuOpen || limits.nonMusicLists) &&
+            (destination == null || destination == CarUiDestination.MAPS)
 }
 
 internal open class ReceiverUiStore {

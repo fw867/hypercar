@@ -383,9 +383,12 @@
     <string name="phone_complete_first">"请先完成：%1$s"</string>
     <string name="phone_screen_ownership_setting">"画面资源联动（实验）"</string>
     <string name="phone_screen_ownership_hint">"取得主屏后建立视频通道，车机收回主屏时释放视频并保留音频，下次连接生效"</string>
-    <string name="phone_audio_format">"音频格式"</string>
-    <string name="phone_prefer_aac">"AAC优先"</string>
-    <string name="phone_audio_format_hint">"自动保留已验证的 PCM；ID9 按能力选择。AAC 优先需车机声明支持，下次连接生效。"</string>
+    <string name="phone_audio_format">"音频格式（下次连接生效）"</string>
+    <string name="phone_prefer_pcm">"PCM 优先"</string>
+    <string name="phone_prefer_aac">"AAC 优先"</string>
+    <string name="phone_audio_format_auto_hint">"根据车机档案和支持的音频格式自动选择。"</string>
+    <string name="phone_audio_format_pcm_hint">"优先使用 PCM。若车机上报的音乐格式中有实时 AAC 而没有 PCM，则自动改用 AAC。"</string>
+    <string name="phone_audio_format_aac_hint">"优先使用车机支持的 AAC。CarWith 会先匹配音源采样率。"</string>
     <string name="phone_separate_navigation_audio_channel">"导航独立声道"</string>
     <string name="phone_navigation_audio_hint">"默认关闭，导航与音乐混音，播报时压低音乐。如开启后出现音乐无声，请关闭此开关。下次连接生效。"</string>
     <string name="phone_just_now">"刚刚"</string>

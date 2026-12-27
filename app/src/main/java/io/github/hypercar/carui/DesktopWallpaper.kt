@@ -2,7 +2,6 @@ package io.github.hypercar.carui
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Size
@@ -26,7 +25,7 @@ internal object PersonalWallpaper {
     private val valid = Regex("wall-[0-9]+\\.jpg")
     fun load(context: Context, name: String): Bitmap? {
         if (!valid.matches(name)) return null
-        return BitmapFactory.decodeFile(File(directory(context), name).path)
+        return ThemeArchive.decodePhoto(File(directory(context), name))
     }
 
     internal fun clean(dir: File, selected: String?, active: String?) {
@@ -41,7 +40,7 @@ internal object PersonalWallpaper {
         changes.withLock { pruneLocked(context) }
     }
 
-    suspend fun select(context: Context, uri: Uri?) = withContext(Dispatchers.IO) {
+    suspend fun select(context: Context, uri: Uri?) = withContext(ThemeImages.transfers) {
         changes.withLock {
             val name = uri?.let { create(context, it) }
             try {
@@ -54,8 +53,8 @@ internal object PersonalWallpaper {
 
     private fun create(context: Context, uri: Uri): String {
         require(uri.scheme == "content")
-        val data = requireNotNull(context.contentResolver.openInputStream(uri)).use { it.readThemeBytes(16 * 1024 * 1024) }
-        val bitmap = ThemeArchive.decode(data, 2048)
+        val data = requireNotNull(context.contentResolver.openInputStream(uri)).use { it.readThemeBytes(ThemeImages.PHOTO_BYTES) }
+        val bitmap = ThemeArchive.decode(data, ThemeImages.MAX_SIDE)
         try {
             val dir = directory(context)
             dir.mkdirs()
@@ -73,6 +72,7 @@ internal object PersonalWallpaper {
 
 internal fun WallpaperLayer.bitmap(context: Context, pending: Map<String, ByteArray>, dark: Boolean,
     width: Int, height: Int, limit: Int): Bitmap {
+    require(limit in 1..ThemeImages.MAX_SIDE)
     if (picture != null) return ThemeArchive.decode(pending[picture.name] ?: ThemeArchive.read(context, picture), limit, picture)
     val factor = minOf(1f, limit.toFloat() / maxOf(width, height).coerceAtLeast(1))
     val w = (width * factor).toInt().coerceAtLeast(1)
@@ -87,13 +87,13 @@ internal fun WallpaperLayer.bitmap(context: Context, pending: Map<String, ByteAr
 }
 
 @Composable
-internal fun previewWallpaper(layer: WallpaperLayer?, pending: Map<String, ByteArray>): Bitmap? {
+internal fun previewWallpaper(layer: WallpaperLayer?, pending: Map<String, ByteArray>, limit: Int = 480): Bitmap? {
     val context = LocalContext.current.applicationContext
     if (layer?.picture == null) return null
-    return key(layer, pending) {
-        produceState<Bitmap?>(null, layer, pending) {
-            value = withContext(Dispatchers.IO) {
-                runCatching { layer.bitmap(context, pending, false, 1, 1, 480) }.getOrNull()
+    return key(layer, pending, limit) {
+        produceState<Bitmap?>(null, layer, pending, limit) {
+            value = withContext(ThemeImages.previews) {
+                runCatching { layer.bitmap(context, pending, false, 1, 1, limit) }.getOrNull()
             }
         }.value
     }

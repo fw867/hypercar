@@ -11,8 +11,8 @@ internal class MapGuidanceLayout private constructor(
 
     companion object {
         // Both Auto and the full UCar layout already draw maneuvers and ETA.
-        fun showOverlay(provider: MapProvider?, pausedForLock: Boolean, embedded: Boolean = false) =
-            (provider == MapProvider.AMAP && !embedded) || (pausedForLock && provider?.supportsAmapOutputs == true)
+        fun showOverlay(provider: MapProvider?, pausedForLock: Boolean) =
+            pausedForLock && provider?.supportsAmapOutputs == true
 
         fun forCard(width: Float, height: Float): MapGuidanceLayout {
             val compact = width < 520f || height < 300f

@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,25 +35,18 @@ class ThemeQrProvider : FileProvider()
 private fun Context.readImport(uri: Uri, image: Boolean): InstalledTheme {
     require(uri.scheme == "content")
     val bytes = requireNotNull(contentResolver.openInputStream(uri)).use {
-        it.readThemeBytes(if (image) 8 * 1024 * 1024 else ThemeArchive.MAX_FILE)
+        it.readThemeBytes(if (image) ThemeImages.QR_BYTES else ThemeArchive.MAX_FILE)
     }
     if (!image) return ThemeTransfer.fromFile(bytes)
-    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-    require(options.outWidth in 1..8192 && options.outHeight in 1..8192)
-    options.inJustDecodeBounds = false
-    options.inSampleSize = 1
-    while (maxOf(options.outWidth, options.outHeight) > 2048 * options.inSampleSize) options.inSampleSize *= 2
-    val bitmap = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options))
-    val w = bitmap.width
-    val h = bitmap.height
-    val pixels = try {
-        require(w in 1..2048 && h in 1..2048)
-        IntArray(w * h).also { bitmap.getPixels(it, 0, w, 0, 0, w, h) }
+    val bitmap = ThemeArchive.decode(bytes, ThemeImages.MAX_SIDE)
+    val source = try {
+        ThemeImages.qrSource(bitmap.width, bitmap.height) { y, row ->
+            bitmap.getPixels(row, 0, row.size, 0, y, row.size, 1)
+        }
     } finally {
         bitmap.recycle()
     }
-    return ThemeTransfer.fromImage(pixels, w, h)
+    return ThemeTransfer.fromImage(source)
 }
 
 @Composable
@@ -70,7 +62,7 @@ internal fun ImportThemeDialog(close: () -> Unit, preview: (InstalledTheme) -> U
         failed = false
         scope.launch {
             try {
-                preview(withContext(Dispatchers.IO) { read() })
+                preview(withContext(ThemeImages.transfers) { read() })
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -159,7 +151,7 @@ private fun Context.qrUri(data: ShareData): Uri {
 }
 
 @Composable
-internal fun ShareThemeDialog(theme: InstalledTheme, close: () -> Unit) {
+internal fun ShareThemeDialog(theme: InstalledTheme, source: ThemeSource, close: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var result by remember(theme) { mutableStateOf<ShareData?>(null) }
@@ -186,7 +178,7 @@ internal fun ShareThemeDialog(theme: InstalledTheme, close: () -> Unit) {
         scope.launch {
             try {
                 attempt {
-                    withContext(Dispatchers.IO) {
+                    withContext(ThemeImages.transfers) {
                         require(uri.scheme == "content")
                         val bytes = encode()
                         requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
@@ -208,18 +200,19 @@ internal fun ShareThemeDialog(theme: InstalledTheme, close: () -> Unit) {
     val json = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         save(uri) { theme.json.toByteArray() }
     }
-    var pictures by rememberSaveable { mutableStateOf(arrayListOf<Uri>()) }
+    var pictures by rememberSaveable { mutableStateOf<List<Uri>>(emptyList()) }
     val copy = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val selected = pictures
-        pictures = arrayListOf()
+        pictures = emptyList()
         save(uri) {
             val snapshot = ThemeArchive.withPictures(theme, selected.map { photo ->
                 require(photo.scheme == "content")
-                val bytes = requireNotNull(context.contentResolver.openInputStream(photo)).use { it.readThemeBytes(16 * 1024 * 1024) }
-                val bitmap = ThemeArchive.decode(bytes, 2048)
+                val bytes = requireNotNull(context.contentResolver.openInputStream(photo)).use { it.readThemeBytes(ThemeImages.PHOTO_BYTES) }
+                val bitmap = ThemeArchive.decode(bytes, ThemeImages.MAX_SIDE)
                 try {
                     val out = java.io.ByteArrayOutputStream()
                     check(bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out))
+                    require(out.size() in 1..ThemeArchive.MAX_IMAGE)
                     out.toByteArray()
                 } finally { bitmap.recycle() }
             })
@@ -228,12 +221,12 @@ internal fun ShareThemeDialog(theme: InstalledTheme, close: () -> Unit) {
     }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.size in 1..2) {
-            pictures = ArrayList(uris)
+            pictures = uris.toList()
             copy.launch(theme.pack.id + "-wallpaper.hctheme")
         } else if (uris.isNotEmpty()) message(R.string.theme_picture_limit)
     }
     val title = stringResource(R.string.theme_share)
-    AlertDialog(onDismissRequest = close, title = { Text(theme.pack.storeTitle() + " · v" + theme.pack.version) },
+    AlertDialog(onDismissRequest = close, title = { Text(theme.pack.storeTitle(source) + " · v" + theme.pack.version) },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {

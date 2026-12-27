@@ -174,6 +174,21 @@ class MapAppsTest {
         assertEquals(auto, session.resolve(auto, listOf(auto)))
     }
 
+    @Test fun currentMapTracksAnInSessionFallbackWithoutRescanningPackagesOrChangingPreferences() {
+        val installed = listOf(MapProvider.AMAP_AUTO, MapProvider.AMAP)
+        val preferred = MapProvider.AMAP_AUTO
+        val session = androidx.compose.runtime.mutableStateOf(MapLaunchSession())
+        val selected = androidx.compose.runtime.derivedStateOf { session.value.resolve(preferred, installed) }
+        assertEquals(preferred, selected.value)
+        assertTrue(session.value.fallbackToPhone(installed))
+        assertEquals(MapProvider.AMAP, selected.value)
+        session.value.onBound(preferred, MapProvider.AMAP)
+        session.value = session.value.forReconnect(MapProvider.AMAP)
+        assertEquals(MapProvider.AMAP, selected.value)
+        session.value = session.value.forReconnect(null)
+        assertEquals(preferred, selected.value)
+    }
+
     @Test fun uncertainAutoStartCannotSwitchToPhoneButAConfirmedFailureStillCan() {
         val session = MapLaunchSession()
         val both = listOf(MapProvider.AMAP_AUTO, MapProvider.AMAP)

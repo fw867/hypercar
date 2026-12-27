@@ -186,7 +186,7 @@ pub struct Input {
 pub(crate) struct RealtimePlayback {
     generation: u64,
     flush_generation: u64,
-    media_boundary_at: Option<Instant>,
+    media_boundary: Option<(Instant, u64)>,
     stopped: bool,
     at: Option<std::time::Instant>,
 }
@@ -537,19 +537,27 @@ impl Input {
         self.realtime_playback.send_if_modified(|state| {
             if state.at.is_some_and(|previous| at < previous) { return false; }
             state.at = Some(at);
-            state.media_boundary_at = Some(at);
             state.flush_generation = state.flush_generation.wrapping_add(1);
+            state.media_boundary = Some((at, state.flush_generation));
             generation = Some(state.flush_generation);
             true
         });
         generation
     }
     pub(crate) fn latest_media_boundary(&self) -> Option<Instant> {
-        self.realtime_playback.borrow().media_boundary_at
+        self.realtime_playback.borrow().media_boundary.map(|(at, _)| at)
+    }
+    /// RESUME can overtake the queued pause notification. The local cut is
+    /// still valid, but a remote FLUSH requires its original playback generation.
+    pub(crate) fn pending_carlink_cut(&self, applied: Option<Instant>) -> Option<(Instant, Option<u64>)> {
+        let state = self.realtime_playback.borrow();
+        let (at, generation) = state.media_boundary?;
+        if applied.is_some_and(|last| at <= last) { return None; }
+        Some((at, (generation == state.flush_generation).then_some(generation)))
     }
     pub(crate) fn media_boundary_guard(&self, applied: Option<Instant>) -> Option<watch::Ref<'_, RealtimePlayback>> {
         let state = self.realtime_playback.borrow();
-        (state.media_boundary_at == applied).then_some(state)
+        (state.media_boundary.map(|(at, _)| at) == applied).then_some(state)
     }
     pub(crate) fn boundary_guard(&self, generation: u64) -> Option<watch::Ref<'_, RealtimePlayback>> {
         let state = self.realtime_playback.borrow();

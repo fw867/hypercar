@@ -11,6 +11,17 @@ class ClusterMapVideoStateTest {
     private val idle = ClusterNavigationRoute.Status(0, false, null)
     private val turn = NavigationCue("右转", maneuver = 2, distanceMeters = 230)
 
+    @Test fun carWithBaiduClearsThePreviousAmapPanelAndTurnWithoutChangingWriteGuards() {
+        val state = ClusterMapVideoState()
+        val active = state.observe(ClusterNavigationRoute.Status(1, true, turn), true, true, false)
+        assertTrue(active.routeActive)
+        assertNotNull(active.cue)
+        val baidu = active.forCarWithWindow(baidu = true)
+        assertEquals(active.copy(routeActive = false, cue = null), baidu)
+        assertSame(active, active.forCarWithWindow(baidu = false))
+        assertSame(baidu, baidu.forCarWithWindow(baidu = true))
+    }
+
     @Test fun autoAndPhoneUseIndependentRouteHistoryButKeepTheSameStreamRound() {
         val state = ClusterMapVideoState()
         val phone = state.routesFor(8)

@@ -27,15 +27,22 @@ internal fun HomeSplitRow(
     mapOnRight: Boolean,
     map: @Composable (Modifier, Boolean) -> Unit,
     music: @Composable (Modifier) -> Unit,
+    visible: Boolean,
+    desktop: SplitDesktop,
+    session: Long,
+    onRatio: (Float?) -> Unit,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = AbsoluteAlignment.TopLeft) {
         val density = LocalDensity.current
-        val gap = with(density) { 20.dp.roundToPx() }
+        val gap = with(density) { SplitDesktop.GAP_DP.dp.roundToPx() }
         val available = (constraints.maxWidth - gap).coerceAtLeast(0)
         if (available < 2) return@BoxWithConstraints
         val split = remember(available, safeWidth, density) { HomeSplit(available, safeWidth, density.density) }
-        val saved = split.musicWidth(CarUiSettings.homeMusicRatio)
-        var dragWidth by remember(split, mapOnRight, saved) { mutableStateOf<Int?>(null) }
+        // Use the parent's committed geometry. A separate preference read during
+        // subcomposition could otherwise resize the map before the touch stamp changes.
+        val mapOnly = desktop.map == desktop.frame
+        val saved = if (mapOnly) split.musicWidth(null) else available - desktop.map.width
+        var dragWidth by remember(session, split, mapOnRight, saved, visible, mapOnly) { mutableStateOf<Int?>(null) }
         val layout = split.layout(saved, dragWidth, mapOnRight, gap, with(density) { 48.dp.roundToPx() })
 
         // Keep both TextureViews at their committed sizes until release. Centre crop the
@@ -51,9 +58,11 @@ internal fun HomeSplitRow(
         }
         // A resized TextureView would attach a second EGL producer to the old
         // SurfaceTexture. Only replace the map pane after committing the width.
-        key(layout.map.committed, constraints.maxHeight) {
-            pane(layout.map) { map(it, dragWidth == null) }
+        val mapPane = if (mapOnly) HomeSplit.Pane(0, constraints.maxWidth, constraints.maxWidth) else layout.map
+        key(mapPane.committed, constraints.maxHeight) {
+            pane(mapPane) { map(it, visible && dragWidth == null) }
         }
+        if (!visible || mapOnly) return@BoxWithConstraints
         pane(layout.music, music)
 
         // An enlarged target only around the grip leaves the rest of both edges interactive.
@@ -62,17 +71,17 @@ internal fun HomeSplitRow(
             .absoluteOffset { IntOffset(layout.gripX, 0) }
             .size(with(density) { layout.gripWidth.toDp() }, 112.dp)
             .semantics { contentDescription = description }
-            .pointerInput(split, mapOnRight, saved) {
-                detectTapGestures(onDoubleTap = { CarUiSettings.updateHomeMusicRatio(null) })
+            .pointerInput(session, split, mapOnRight, saved) {
+                detectTapGestures(onDoubleTap = { onRatio(null) })
             }
-            .pointerInput(split, mapOnRight, saved) {
+            .pointerInput(session, split, mapOnRight, saved) {
                 var dx = 0f
                 detectHorizontalDragGestures(
                     onDragStart = { dx = 0f },
                     onDragCancel = { dragWidth = null },
                     onDragEnd = {
                         dragWidth?.takeIf { it != saved }?.let {
-                            CarUiSettings.updateHomeMusicRatio(it.toFloat() / available)
+                            onRatio(it.toFloat() / available)
                         }
                         dragWidth = null
                     },

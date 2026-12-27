@@ -1,6 +1,7 @@
 package io.github.hypercar.carui
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -21,17 +22,67 @@ enum class MusicCardMode {
     }
 }
 
+/** The old divider and the new theme use the same fraction of available pane width. */
+internal object DesktopPreferences {
+    private const val LEGACY_IMMERSIVE = "immersive_desktop"
+    private const val STYLE = "desktop_style"
+    private const val ACTIVE = "active_theme_v1"
+    private const val RATIO = "home_music_ratio"
+
+    fun ratio(p: SharedPreferences) = runCatching { p.getFloat(RATIO, Float.NaN) }.getOrNull()
+        ?.takeIf { it > 0f && it < 1f }
+
+    fun saveRatio(p: SharedPreferences, ratio: Float?) {
+        val edit = p.edit()
+        if (ratio == null) edit.remove(RATIO) else {
+            // A first drag on Browser/Yadea is not evidence of a pre-theme install.
+            if (!p.contains(STYLE) && !p.contains(ACTIVE) && !p.contains(LEGACY_IMMERSIVE)) {
+                edit.putString(STYLE, DesktopStyle.LIQUID.id)
+            }
+            edit.putFloat(RATIO, ratio)
+        }
+        edit.apply()
+    }
+
+    fun load(p: SharedPreferences, readSplit: () -> ByteArray): DesktopSelection {
+        val photo = p.getString("desktop_photo", null)
+        val hasSwitch = p.contains(LEGACY_IMMERSIVE)
+        // A theme with no widgets may still carry its own wallpaper and colours.
+        // Even a theme from an unsupported format must keep its original bytes.
+        val selected = p.contains(ACTIVE) || p.contains(STYLE)
+        if (!selected) {
+            // Builds predating the layout switch could only save a divider width.
+            val classic = if (hasSwitch) !p.getBoolean(LEGACY_IMMERSIVE, true) else ratio(p) != null
+            if (classic) {
+                val theme = InstalledTheme.bundled(readSplit())
+                require(theme.pack.id == "classic_split" && theme.pack.classicSplit)
+                save(p, theme.pack.style, theme.json)
+                return DesktopSelection(theme.pack.style, theme.pack, photo)
+            }
+            // Remember an explicit immersive choice even if an older divider is
+            // still present. The next start must not infer classic from it.
+            if (hasSwitch) save(p, DesktopStyle.LIQUID, null)
+            return DesktopSelection(photo = photo)
+        }
+        if (hasSwitch) p.edit().remove(LEGACY_IMMERSIVE).apply()
+        val pack = runCatching { p.getString(ACTIVE, null)?.let { ThemeFormat.parse(it.toByteArray()) } }.getOrNull()
+        return DesktopSelection(pack?.style ?: DesktopStyle.fromId(p.getString(STYLE, null)), pack, photo)
+    }
+
+    fun save(p: SharedPreferences, style: DesktopStyle, json: String?) {
+        // Explicit selection or reset also supersedes any deferred upgrade.
+        p.edit().remove(LEGACY_IMMERSIVE).putString(STYLE, style.id).putString(ACTIVE, json).apply()
+    }
+}
+
 /**
  * 车机 UI 自己的偏好（与手机 App 的 SettingsStore 分开，避免车机设置污染手机侧）。
  */
 object CarUiSettings {
     private const val PREFS = "car_ui_settings"
-    private const val IMMERSIVE_DESKTOP = "immersive_desktop"
-    private const val DESKTOP_STYLE = "desktop_style"
-    private const val DEFAULT_IMMERSIVE_DESKTOP = true
     private const val VIDEO_AUDIO = "restricted_video_audio_v1"
 
-    private var prefs: android.content.SharedPreferences? = null
+    private var prefs: SharedPreferences? = null
 
     var defaultMap: MapProvider by mutableStateOf(MapProvider.AMAP)
         private set
@@ -62,8 +113,6 @@ object CarUiSettings {
         private set
     var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
         private set
-    var immersiveDesktop by mutableStateOf(DEFAULT_IMMERSIVE_DESKTOP)
-        private set
     var navigationMusicCard by mutableStateOf(true)
         private set
     var musicCardMode: MusicCardMode by mutableStateOf(MusicCardMode.INFO)
@@ -72,19 +121,23 @@ object CarUiSettings {
     var musicCardProjectionPackage: String by mutableStateOf("")
         private set
 
-    fun init(context: Context) {
+    @Synchronized fun init(context: Context) {
         if (prefs != null) return
         val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs = p
-        immersiveDesktop = p.getBoolean(IMMERSIVE_DESKTOP, DEFAULT_IMMERSIVE_DESKTOP)
-        val pack = runCatching { p.getString("active_theme_v1", null)?.let { ThemeFormat.parse(it.toByteArray()) } }.getOrNull()
-        nextDesktop = DesktopSelection(pack?.style ?: DesktopStyle.fromId(p.getString(DESKTOP_STYLE, null)), pack,
-            p.getString("desktop_photo", null))
+        homeMusicRatio = DesktopPreferences.ratio(p)
+        nextDesktop = runCatching {
+            DesktopPreferences.load(p) {
+                context.assets.open("desktops/classic_split.json").use { it.readThemeBytes(ThemeFormat.MAX_PACK) }
+            }
+        }.getOrElse {
+            android.util.Log.w("HyperCar", "Classic desktop migration deferred", it)
+            DesktopSelection(photo = p.getString("desktop_photo", null))
+        }
         ThemeLibrary.load(context.applicationContext)
         DesktopAlbum.load(context.applicationContext)
         ThemeWeather.init(context.applicationContext)
         navigationMusicCard = p.getBoolean("navigation_music_card", true)
-        homeMusicRatio = p.getFloat("home_music_ratio", Float.NaN).takeIf { it.isFinite() }
         defaultMap = MapApps.fromId(p.getString("default_map", MapProvider.AMAP.id))
         savedMap = defaultMap
         defaultMusicPackage = p.getString("default_music", "").orEmpty()
@@ -108,11 +161,9 @@ object CarUiSettings {
     internal var homeMusicRatio by mutableStateOf<Float?>(null)
         private set
 
-    internal fun updateHomeMusicRatio(ratio: Float?) {
+    @Synchronized internal fun updateHomeMusicRatio(ratio: Float?) {
+        prefs?.let { DesktopPreferences.saveRatio(it, ratio) }
         homeMusicRatio = ratio
-        prefs?.edit()?.apply {
-            if (ratio == null) remove("home_music_ratio") else putFloat("home_music_ratio", ratio)
-        }?.apply()
     }
 
     internal fun mapButtonPosition(): MapButtonPosition? {
@@ -196,15 +247,14 @@ object CarUiSettings {
         prefs?.edit()?.putString("recent_projection_package", packageName)?.apply()
     }
 
-    internal fun updateDesktopStyle(style: DesktopStyle) {
-        if (desktopStyle == style && desktopPack == null) return
+    @Synchronized internal fun updateDesktopStyle(style: DesktopStyle) {
+        prefs?.let { DesktopPreferences.save(it, style, null) }
         nextDesktop = DesktopSelection(style, photo = nextDesktop.photo)
-        prefs?.edit()?.putString(DESKTOP_STYLE, style.id)?.remove("active_theme_v1")?.apply()
     }
 
-    internal fun applyTheme(theme: InstalledTheme) {
+    @Synchronized internal fun applyTheme(theme: InstalledTheme) {
+        prefs?.let { DesktopPreferences.save(it, theme.pack.style, theme.json) }
         nextDesktop = DesktopSelection(theme.pack.style, theme.pack, nextDesktop.photo)
-        prefs?.edit()?.putString(DESKTOP_STYLE, desktopStyle.id)?.putString("active_theme_v1", theme.json)?.apply()
     }
 
     // Called under the wallpaper writer mutex on IO. Publish only after durable storage,
@@ -236,11 +286,6 @@ object CarUiSettings {
         if (drivingMode == mode) return
         drivingMode = mode
         prefs?.edit()?.putString("driving_mode", mode.name)?.apply()
-    }
-
-    fun updateImmersiveDesktop(enabled: Boolean) {
-        immersiveDesktop = enabled
-        prefs?.edit()?.putBoolean(IMMERSIVE_DESKTOP, enabled)?.apply()
     }
 
     fun updateMusicCardMode(mode: MusicCardMode) {

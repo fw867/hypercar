@@ -15,7 +15,32 @@ internal fun ProjectionRegion.hasPlayerSideBars(size: PhoneProjectionSize): Bool
     size.width > size.height && top == 0 && bottom <= size.height && left > 1 &&
         right < size.width - 1 && kotlin.math.abs((left + right) * size.height - size.width * height) <= 2 * size.height
 
+// Freeform tasks are resized to (0,0). InputDispatcher can still expose the old
+// pane or an offset animation frame twice, even after the logical bounds changed.
+private fun ProjectionRegion.fillsViewport(w: Int, h: Int) =
+    left <= 1 && top <= 1 && kotlin.math.abs(width.toLong() * h - height.toLong() * w) <= w + h
+
 internal class MediaCardWindowState {
+    private var cardSize: PhoneProjectionSize? = null
+    private var expandedSize: PhoneProjectionSize? = null
+    private var scaledInput = false
+
+    fun notePane(inCard: Boolean, size: PhoneProjectionSize) {
+        if (inCard) cardSize = size else expandedSize = size
+    }
+
+    fun oppositeSize(inCard: Boolean) = if (inCard) expandedSize else cardSize
+
+    // HyperOS can compose a 2708x800 task into 1896x560 pixels. During an
+    // Activity relaunch no input window exists; its logical size is not a safe default.
+    fun acceptInput(size: PhoneProjectionSize, region: ProjectionRegion?): Boolean {
+        if (region == null) return !scaledInput
+        if (region.fillsViewport(size.width, size.height)) {
+            scaledInput = region.width < size.width - 1 || region.height < size.height - 1
+        }
+        return true
+    }
+
     var needsFullscreenReset = false
     // Only a landscape music pane may inherit the existing freeform player.
     fun reusePlayerMode(player: Boolean, inCard: Boolean, size: PhoneProjectionSize) =
@@ -25,8 +50,8 @@ internal class MediaCardWindowState {
     var weChatTablet = false
     var projectedRegion: ProjectionRegion? = null
 
-    // Some portrait players get a centered compatibility window even though the
-    // task already matches the display. Change only this private display's mode.
+    // Both panes can get a centered compatibility window even when the task
+    // already matches its display. Change only this private display's mode.
     suspend fun fitPlayerCard(
         displayId: Int, packageName: String, size: PhoneProjectionSize, region: ProjectionRegion?,
         current: () -> Boolean,
@@ -57,17 +82,28 @@ internal class MediaCardWindowState {
         }
         val player = ownedTask() ?: return region
         onOwned()
+        // An interrupted expand can leave the cleanup flag set before Android
+        // actually changes modes. Respect the task's reported mode when available.
+        val alreadyFreeform = reuse && (player.mode == null || player.mode == "freeform")
         needsFullscreenReset = true
-        if ((reuse || MediaTaskWindow.freeform(displayId, exec)) && current()) {
+        if ((alreadyFreeform || MediaTaskWindow.freeform(displayId, exec)) && current()) {
             // HyperOS may restore the last freeform bounds from the expanded pane.
             // Revalidate the display and task after the mode change before resizing it.
-            val live = if (reuse) player else ownedTask()
+            val live = if (alreadyFreeform) player else ownedTask()
+            // During a splash -> main Activity transition the original task can
+            // become invisible. Leave a confirmed mode alone; never resize blind.
+            val watchingPane = cardSize != null || expandedSize != null
+            if (live == null && watchingPane) return null
             if (live != null && MediaTaskWindow.sameMusicTask(player, live) && current()) {
                 val bounds = "[0,0][${size.width},${size.height}]"
-                if (live.bounds == bounds ||
-                    exec("am task resize ${live.id} 0 0 ${size.width} ${size.height}").ok) {
-                    MediaTaskWindow.projectedAppRegion(displayId, packageName, size, current,
-                        waitForFill = true, exec = exec)?.let { return it }
+                val resized = live.bounds == bounds ||
+                    exec("am task resize ${live.id} 0 0 ${size.width} ${size.height}").let { it.ok || it.unconfirmed }
+                if (resized) {
+                    val measured = MediaTaskWindow.projectedAppRegion(displayId, packageName, size, current,
+                        waitForFill = true, previousSize = if (reuse) expandedSize else null, exec = exec)
+                    // Missing compositor pixels are not evidence of a failed resize.
+                    // Let the pane's normal measurement and watcher finish the handoff.
+                    if (measured != null || watchingPane) return measured
                 }
             }
         }
@@ -213,6 +249,7 @@ internal object MediaTaskWindow {
         }
         val initial = original ?: return null
         var lastRegion: Pair<String, ProjectionRegion>? = null
+        var identicalReads = 0
         var lastUnfilledToken: String? = null
         while (stillOpen()) {
             val windows = exec("dumpsys window ${shellQuote(packageName)}").takeIf { it.ok }?.out
@@ -242,7 +279,10 @@ internal object MediaTaskWindow {
             if (!stillOpen()) return null
             // InputDispatcher reports display pixels after the window animation and vendor scaling.
             val observed = if (token != null && region != null) token to region else null
-            if (observed != null && observed == lastRegion) return observed.second
+            identicalReads = if (observed == null) 0 else if (observed == lastRegion) identicalReads + 1 else 1
+            // Retain the compatibility fit for apps that consistently report a fixed aspect.
+            if (observed != null && identicalReads >= 2 &&
+                (observed.second.fillsViewport(width, height) || identicalReads >= 5)) return observed.second
             lastRegion = observed
             delay(220)
         }
@@ -306,21 +346,27 @@ internal object MediaTaskWindow {
 
     suspend fun projectedAppRegion(
         displayId: Int, packageName: String, size: PhoneProjectionSize, stillOpen: () -> Boolean,
-        waitForFill: Boolean = false,
+        waitForFill: Boolean = false, retiredRegion: ProjectionRegion? = null, resizingPlayer: Boolean = false,
+        previousSize: PhoneProjectionSize? = null,
         exec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000, stillOpen) },
     ): ProjectionRegion? {
         var previous: Pair<String, ProjectionRegion>? = null
-        val attempts = if (waitForFill) 7 else 3
+        val oldSize = previousSize?.takeUnless { it.width == size.width && it.height == size.height }
+        val attempts = if (waitForFill || retiredRegion != null || resizingPlayer) 7 else 3
         repeat(attempts) { attempt ->
             if (!stillOpen()) return null
-            val region = readProjectedAppRegion(displayId, packageName, size, stillOpen, exec)
+            val region = readProjectedAppRegion(displayId, packageName, size, stillOpen, exec) { window ->
+                oldSize == null || !matchesSize(window.frame, oldSize)
+            }
             if (!stillOpen()) return null
             // HyperOS can keep reporting the old portrait crop during its animation,
             // then composite a 732×628 task as 512×440. Keep the actual input pixels.
-            if (region != null && region == previous) {
+            if (region != null && region == previous && region.second != retiredRegion) {
                 val input = region.second
-                if (!waitForFill || kotlin.math.abs(input.width * size.height - input.height * size.width) <=
-                    size.width + size.height) return input
+                if (input.fillsViewport(size.width, size.height)) return input
+                if (!waitForFill && (!resizingPlayer || input.hasPlayerSideBars(size) || attempt == attempts - 1)) {
+                    return input
+                }
             }
             previous = region
             if (attempt + 1 < attempts) delay(100)
@@ -330,34 +376,126 @@ internal object MediaTaskWindow {
 
     suspend fun watchProjectedAppRegion(
         displayId: Int, packageName: String, size: PhoneProjectionSize, initial: ProjectionRegion?,
-        stillOpen: () -> Boolean, onChange: suspend (ProjectionRegion) -> ProjectionRegion,
+        stillOpen: () -> Boolean, onChange: suspend (ProjectionRegion) -> ProjectionRegion?,
+        previousSize: PhoneProjectionSize? = null,
+        onMissingInput: suspend () -> Unit = {},
+        onRetiredBounds: suspend (Int, String) -> Boolean = { _, _ -> false },
         exec: suspend (String) -> ExecResult = { ShizukuTools.exec(it, 2_000, stillOpen) },
     ) {
         var applied = initial
         var candidate: Pair<String, ProjectionRegion>? = null
+        var oldSize = previousSize?.takeUnless { it.width == size.width && it.height == size.height }
+        var stale: AppWindow? = null
+        var checkedRetired = false
+        var verifyLogical = previousSize != null && initial == null
+        var missingWindow: AppWindow? = null
+        val expectedFrame = "[0,0][${size.width},${size.height}]"
+        var quickChecks = if (verifyLogical) 5 else 0
+        var missingReads = 0
         while (stillOpen()) {
-            delay(if (candidate == null) 1_250 else 150)
+            delay(when {
+                candidate != null || stale != null -> 150L
+                quickChecks > 0 || missingReads > 0 -> 300L
+                else -> 1_250L
+            })
             if (!stillOpen()) return
-            val observed = readProjectedAppRegion(displayId, packageName, size, stillOpen, exec)
+            if (quickChecks > 0) quickChecks--
+            var retired: AppWindow? = null
+            var missing: AppWindow? = null
+            val prior = oldSize
+            val observed = readProjectedAppRegion(displayId, packageName, size, stillOpen, exec,
+                missingInput = { if (it.frame == expectedFrame) missing = it }) { window ->
+                // InputDispatcher may clip the previous freeform pane to a tiny but valid rect.
+                // Check the logical window before accepting its pixels as a new touch transform.
+                if (prior != null && matchesSize(window.frame, prior)) retired = window
+                retired == null
+            }
             if (!stillOpen()) return
+            // The initial fast polls only bound discovery latency. Missing input
+            // metadata is evidence for a 1:1 fallback only on a live full window.
+            if (missing == null || missing != missingWindow) missingReads = 0
+            missingWindow = missing
+            val old = retired
+            if (old != null) {
+                candidate = null
+                // Once a stale window was seen, an absent one is no longer enough
+                // to publish the initial logical size. Back off until it changes.
+                if (applied == null) verifyLogical = true
+                quickChecks = 0
+                if (checkedRetired || old.taskId == null) {
+                    stale = null
+                    continue
+                }
+                if (old == stale) {
+                    checkedRetired = true
+                    val repaired = onRetiredBounds(old.taskId, old.frame)
+                    // A different task or windowing mode may legitimately use this
+                    // aspect. Fall back to read-only fitting if no repair was sent.
+                    if (repaired) {
+                        applied = null
+                        verifyLogical = true
+                    } else if (coordinates(old.frame, size.width, size.height) != null) {
+                        oldSize = null
+                    }
+                    stale = null
+                    continue
+                }
+                stale = old
+                continue
+            }
+            stale = null
+            // Keep the logical-size fallback on ROMs that never expose input windows.
+            // Never fall back while confirming observed pixels or a late task resize.
+            if (verifyLogical && missing != null && ++missingReads == 5) {
+                verifyLogical = false
+                missingReads = 0
+                onMissingInput()
+            }
             candidate = if (observed == null || observed.second == applied) null else if (candidate == observed) {
                 applied = onChange(observed.second)
+                verifyLogical = applied == null
+                missingWindow = null
+                quickChecks = 0
                 null
             } else observed
         }
     }
 
+    private fun matchesSize(bounds: String, size: PhoneProjectionSize): Boolean {
+        val values = boundsPattern.matchEntire(bounds)?.groupValues ?: return false
+        val (left, top, right, bottom) = values.drop(1).map { it.toIntOrNull()?.toLong() ?: return false }
+        return right - left == size.width.toLong() && bottom - top == size.height.toLong()
+    }
+
+    suspend fun restorePaneBounds(
+        displayId: Int, packageName: String, size: PhoneProjectionSize, taskId: Int, bounds: String,
+        current: () -> Boolean, exec: suspend (String) -> ExecResult,
+    ): Boolean {
+        if (displayId <= 0 || !current() || matchesSize(bounds, size)) return false
+        val tasks = snapshot(exec) ?: return false
+        val task = exclusiveProjectedTask(tasks, displayId, packageName) ?: return false
+        if (task.id != taskId || task.mode != "freeform" || task.bounds != bounds ||
+            tasks.count { it.displayId == displayId } != 1 || !current()) return false
+        val result = exec("am task resize $taskId 0 0 ${size.width} ${size.height}")
+        return result.ok || result.unconfirmed
+    }
+
     private suspend fun readProjectedAppRegion(
         displayId: Int, packageName: String, size: PhoneProjectionSize, stillOpen: () -> Boolean,
         exec: suspend (String) -> ExecResult,
+        missingInput: (AppWindow) -> Unit = {},
+        acceptWindow: (AppWindow) -> Boolean = { true },
     ): Pair<String, ProjectionRegion>? {
         if (!stillOpen()) return null
         val windows = exec("dumpsys window ${shellQuote(packageName)}").takeIf { it.ok } ?: return null
         if (!stillOpen()) return null
         val window = visibleAppWindow(windows.out, displayId, packageName) ?: return null
+        if (!acceptWindow(window)) return null
         val filter = shellQuote("name=${window.token} $packageName/")
-        val input = exec("dumpsys input | grep -F $filter").takeIf { it.ok } ?: return null
+        val input = exec("dumpsys input | grep -F $filter")
         if (!stillOpen()) return null
+        if (input.out.isBlank() && (input.ok || input.code == 1 && input.err.isBlank())) missingInput(window)
+        if (!input.ok) return null
         val region = displayRegion(input.out, displayId, size.width, size.height) ?: return null
         return window.token to region
     }
@@ -373,7 +511,10 @@ internal object MediaTaskWindow {
         suspend fun awaitVisible(attempts: Int): Boolean {
             repeat(attempts) { attempt ->
                 if (!stillOpen()) return false
-                if (readStacks()?.let { visibleTask(it, displayId, packageName) } != null) return stillOpen()
+                val task = readStacks()?.let { visibleTask(it, displayId, packageName) }
+                if (task != null && (task.topPackageName == null || task.topPackageName == packageName)) {
+                    return stillOpen()
+                }
                 if (attempt + 1 < attempts) delay(150)
             }
             return false
@@ -508,6 +649,7 @@ internal object MediaTaskWindow {
         originalOrientation: Boolean?, closeProjectedTasks: Boolean,
         expectedDestinations: MutableMap<Int, Int?> = mutableMapOf(),
         reportWindow: (String) -> Unit = {}, moveTasksBeforeReset: Boolean = false,
+        systemReturn: Boolean = false,
         keepNewTasksOnDisplay: Boolean = false,
         guard: ReleaseGuard = ReleaseGuard(),
         exec: suspend (String) -> ExecResult,
@@ -523,8 +665,23 @@ internal object MediaTaskWindow {
                 keepNewTasksOnDisplay, guard, shell)
 
         if (moveTasksBeforeReset && !restoreTasks()) return false
-        if (restoreFullscreen) fullscreen(displayId, shell)
+        val reset = restoreFullscreen && fullscreen(displayId, shell)
         if (originalOrientation != null) setIgnoreOrientationRequest(displayId, originalOrientation, shell)
+        // Moving a scaled freeform root manually can preserve its compositor
+        // transform on HyperOS. Only let Android migrate a single borrowed phone
+        // player when the virtual display explicitly promises move-to-primary.
+        if (systemReturn && reset && !moveTasksBeforeReset && keepNewTasksOnDisplay && !closeProjectedTasks) {
+            val origin = previous?.let { exclusiveProjectedTask(it, 0, packageName, requireVisible = false) }
+            if (origin != null && origin.mode == "fullscreen") {
+                val tasks = snapshot(shell) ?: return false
+                val task = exclusiveProjectedTask(tasks, displayId, packageName, requireVisible = false)
+                if (task?.id == origin.id && task.rootId == origin.rootId && task.mode == "fullscreen" &&
+                    tasks.count { it.displayId == displayId } == 1) {
+                    reportWindow("return via display removal task=${task.id}")
+                    return true
+                }
+            }
+        }
         return lostTransport == null && (moveTasksBeforeReset || restoreTasks())
     }
 
@@ -598,22 +755,35 @@ internal object MediaTaskWindow {
         current: () -> Boolean, exec: suspend (String) -> ExecResult,
     ): Boolean {
         if (displayId <= 0 || width <= height || !current()) return false
-        suspend fun findTask() = exec("am stack list").takeIf { it.ok && current() }
-            ?.let { visibleTask(it.out, displayId, packageName) }
-        val original = findTask() ?: run {
-            delay(150)
-            if (!current()) return false
-            findTask() ?: return false
+        // Visibility and bounds can lag a successful mode change. Poll the same
+        // task only, never reissue a resize because its readback is late.
+        val bounds = "[0,0][$width,$height]"
+        suspend fun awaitTask(original: Task? = null, resized: Boolean = false): Task? {
+            repeat(4) { attempt ->
+                if (attempt > 0) delay(120)
+                if (!current()) return null
+                val stacks = exec("am stack list")
+                if (!current() || !stacks.ok) return null
+                val task = visibleTask(stacks.out, displayId, packageName) ?: return@repeat
+                if (task.topPackageName != null && task.topPackageName != packageName) return null
+                if (original != null && !original.sameWindow(task)) return null
+                if (!resized || task.bounds == bounds) return task
+            }
+            return null
         }
-        if (original.topPackageName != null && original.topPackageName != packageName) return false
-        if (!current() || !exec("wm set-display-windowing-mode -d $displayId 5").ok || !current()) return false
-        val task = findTask() ?: return false
-        if (!original.sameWindow(task) || !current()) return false
-        val resize = exec("am task resize ${task.id} 0 0 $width $height")
-        if ((!resize.ok && !resize.unconfirmed) || !current()) return false
+        val original = awaitTask() ?: return false
+        val task = if (original.mode == "freeform") original else {
+            if (!current() || !exec("wm set-display-windowing-mode -d $displayId 5").ok) return false
+            awaitTask(original) ?: return false
+        }
+        if (!current()) return false
+        if (task.bounds != bounds) {
+            val resize = exec("am task resize ${task.id} 0 0 $width $height")
+            if ((!resize.ok && !resize.unconfirmed) || !current()) return false
+        }
         val mode = exec("wm get-display-windowing-mode -d $displayId")
         return mode.ok && mode.out.contains("windowing mode=freeform") && current() &&
-            findTask()?.takeIf { original.sameWindow(it) }?.bounds == "[0,0][$width,$height]"
+            awaitTask(original, resized = true) != null
     }
 
     suspend fun prepareExpandedShortVideo(

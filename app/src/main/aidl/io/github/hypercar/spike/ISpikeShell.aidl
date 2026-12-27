@@ -74,7 +74,7 @@ interface ISpikeShell {
 
     /** Copy only the focused native AMap card's UID-owned layers into the caller's bounded RGBA buffer. */
     int[] captureInstrumentMap(IBinder owner, int displayId, int width, int height,
-                               int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, in SharedMemory pixels);
+                               int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, int cropTop, in SharedMemory pixels);
 
     ParcelFileDescriptor openCallAudio(IBinder owner, long token, long offer, String callId, int rate, ICallAudioRoute route);
     void closeCallAudio(long token, long offer);
@@ -96,7 +96,7 @@ interface ISpikeShell {
     String[] observeCarWithMap();
     /** [width, height] on success, null for a missed sample, [] for a retired CarLife+ window. */
     int[] captureCarWithMap(IBinder owner, in String[] identity,
-                           int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, in SharedMemory pixels);
+                           int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, int cropTop, in SharedMemory pixels);
     /** Media pipe includes a byte count and CLOCK_MONOTONIC sample timestamp per block. */
     ParcelFileDescriptor[] startTimedAudioCapture(IBinder owner, int navigationUid);
 

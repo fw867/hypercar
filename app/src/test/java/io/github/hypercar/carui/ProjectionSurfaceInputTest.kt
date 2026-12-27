@@ -12,6 +12,27 @@ class ProjectionSurfaceInputTest {
     private fun touch(viewport: Viewport, id: Int, action: Int, x: Int, y: Int, time: Long) =
         input.touch(viewport, id, requireNotNull(CarTouchFrame.fromNative(action, intArrayOf(0, x, y))), time)
 
+    @Test fun firstSwitchIsImmediateButRapidReversalsOnlyResizeTheLastLiveView() {
+        val panes = ProjectionPaneChanges()
+        val pending = mutableListOf<Pair<Long, Viewport>>()
+        fun show(at: Long, card: Boolean) {
+            val view = Viewport(pending.size, if (card) 1108 else 2708)
+            input.replace(null)
+            input.replace(view)
+            pending += (at + panes.settleMillis(card, at)) to view
+        }
+        show(0, false)
+        show(400, true)
+        assertEquals(listOf(0L, 400L), pending.map { it.first })
+        show(800, false)
+        show(1200, true)
+        show(1600, false)
+        assertTrue(pending[2].first > 1200L && pending[3].first > 1600L)
+        assertEquals(listOf(4), pending.filter { input.desired === it.second }.map { it.second.texture })
+        show(3000, true)
+        assertEquals(3000L, pending.last().first)
+    }
+
     @Test fun resizeCancelsOldDragBeforeReplacementAndRequiresFreshDown() {
         val old = Viewport(1, 600)
         val resized = old.copy(width = 900)
@@ -144,5 +165,147 @@ class ProjectionSurfaceInputTest {
         handoff.finish(keep = Any())
         handoff.finish()
         assertEquals(listOf(card, fullscreen), released)
+    }
+
+    @Test fun failedOrSupersededBinderUpdatesDoNotKeepRetiredTexturesOrReleaseTheProducer() {
+        val released = mutableListOf<Any>()
+        val handoff = ProjectionSurfaceHandoff<Any> { released.add(it) }
+        val first = Any()
+        handoff.finish(keep = first)
+        handoff.prepare(first)
+        assertTrue(handoff.retainOnDestroy(first))
+        repeat(50) { index ->
+            val failed = Any()
+            handoff.beginUpdate(failed)
+            handoff.prepareIfUpdating(failed)
+            if (index % 2 == 0) assertTrue(handoff.retainOnDestroy(failed))
+            handoff.endUpdate(failed)
+            assertFalse(handoff.retainOnDestroy(failed))
+            assertEquals(index % 2 == 0, failed in released)
+            assertTrue(handoff.isPending(first))
+        }
+        handoff.beginUpdate(first)
+        handoff.endUpdate(first)
+        assertFalse(first in released)
+        handoff.finish(keep = Any())
+        handoff.finish()
+        assertEquals(26, released.size)
+        assertEquals(first, released.last())
+    }
+
+    @Test fun hidingDuringFirstOpenRetainsOnlyUntilDetachAndDoesNotBlockReopening() {
+        for (published in listOf(false, true)) {
+            val released = mutableListOf<Any>()
+            val handoff = ProjectionSurfaceHandoff<Any> { released += it }
+            val launch = ProjectionLaunchGuard()
+            val first = Viewport(1, 600)
+            assertTrue(input.replace(first))
+            handoff.beginUpdate(first)
+            if (published) handoff.finish(keep = first)
+            assertFalse(handoff.holdForHide(first))
+            val hidden = input.hide()
+            assertTrue(handoff.retainOnDestroy(first))
+            if (!published) handoff.finish(keep = first)
+            assertFalse(handoff.canObserve(first, null))
+            launch.onResult(false, true, false, handoff.canObserve(first, null))
+            assertFalse(launch.blocked)
+            handoff.endUpdate(first)
+            assertTrue(released.isEmpty())
+            assertTrue(input.stillHidden(hidden))
+            handoff.finish()
+            handoff.finish()
+            assertEquals(listOf(first), released)
+            assertFalse(handoff.retainOnDestroy(first))
+        }
+    }
+
+    @Test fun disposalBeforeTheDelayedShowReleasesOnlyDestroyedTextures() {
+        val released = mutableListOf<Any>()
+        val handoff = ProjectionSurfaceHandoff<Any> { released += it }
+        val first = Any()
+        val next = Any()
+        assertFalse(handoff.holdForHide(first))
+        assertTrue(handoff.retainOnDestroy(first))
+        assertFalse(handoff.holdForHide(next))
+        handoff.finish()
+        assertFalse(handoff.retainOnDestroy(next))
+        assertEquals(listOf(first), released)
+    }
+
+    @Test fun remountAndSecondHideRetireOldCleanupEvenWhenBothViewsAreGone() {
+        val released = mutableListOf<Any>()
+        val handoff = ProjectionSurfaceHandoff<Any> { released += it }
+        val old = Viewport(1, 600)
+        val next = Viewport(2, 900)
+        input.replace(old)
+        handoff.finish(keep = old)
+        handoff.beginUpdate(old)
+        assertFalse(handoff.holdForHide(old))
+        val firstHide = input.hide()
+        assertTrue(handoff.retainOnDestroy(old))
+        input.replace(next)
+        assertTrue(handoff.canObserve(old, next))
+        assertFalse(input.stillHidden(firstHide))
+        handoff.endUpdate(old)
+        handoff.beginUpdate(next)
+        handoff.prepareIfUpdating(next)
+        assertTrue(handoff.holdForHide(next))
+        val secondHide = input.hide()
+        assertTrue(handoff.retainOnDestroy(next))
+        handoff.finish(keep = next)
+        handoff.endUpdate(next)
+        assertTrue(handoff.canObserve(next, null))
+        assertFalse(input.stillHidden(firstHide))
+        assertEquals(listOf(old), released)
+        assertTrue(input.stillHidden(secondHide))
+        handoff.finish()
+        assertEquals(listOf(old, next), released)
+    }
+
+    @Test fun acceptedHandoffBlocksDuplicateStartOnlyUntilDetachedButLostReplyStaysBlocked() {
+        val launch = ProjectionLaunchGuard()
+        launch.onResult(confirmed = false, accepted = true, unconfirmed = false, handingOff = true)
+        assertTrue(launch.blocked)
+        launch.onHidden()
+        assertFalse(launch.blocked)
+        launch.onResult(confirmed = true, accepted = false, unconfirmed = true, handingOff = true)
+        assertFalse(launch.blocked)
+        launch.onResult(confirmed = false, accepted = false, unconfirmed = true, handingOff = false)
+        launch.onHidden()
+        assertTrue(launch.blocked)
+        val cancelled = ProjectionLaunchGuard()
+        cancelled.onTimeout()
+        cancelled.onHidden()
+        assertTrue(cancelled.blocked)
+    }
+
+    @Test fun pendingLaunchIsObservedAcrossRetiredViewsWithoutReleasingTheActiveProducer() {
+        val retired = mutableListOf<Any>()
+        val handoff = ProjectionSurfaceHandoff<Any> { retired.add(it) }
+        val first = Any()
+        val middle = Any()
+        val last = Any()
+        handoff.beginUpdate(first)
+        handoff.prepareIfUpdating(first)
+        assertTrue(handoff.retainOnDestroy(first))
+        assertTrue(handoff.canObserve(first, null))
+        assertTrue(handoff.canObserve(first, middle))
+        handoff.endUpdate(first)
+        handoff.beginUpdate(middle)
+        handoff.endUpdate(first)
+        handoff.prepareIfUpdating(middle)
+        assertTrue(handoff.retainOnDestroy(middle))
+        handoff.finish(keep = middle)
+        assertEquals(listOf(first), retired)
+        assertFalse(handoff.canObserve(first, last))
+        handoff.endUpdate(middle)
+        handoff.beginUpdate(last)
+        handoff.prepareIfUpdating(first)
+        assertFalse(handoff.retainOnDestroy(first))
+        handoff.finish(keep = last)
+        assertEquals(listOf(first, middle), retired)
+        handoff.endUpdate(last)
+        handoff.prepareIfUpdating(last)
+        assertFalse(handoff.retainOnDestroy(last))
     }
 }

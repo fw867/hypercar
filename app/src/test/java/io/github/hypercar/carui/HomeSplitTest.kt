@@ -5,6 +5,105 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HomeSplitTest {
+    @Test fun receiverMapsPageFillsTheSameFrameAndReturningRestoresTheDivider() {
+        for (edge in CarDockEdge.entries) for (right in listOf(false, true)) {
+            val placement = CarHomeArrangement(edge, right)
+            fun layout(onlyMap: Boolean) =
+                SplitDesktop.layout(1441, 577, 1.24f, placement, .41f, mapOnly = onlyMap)!!
+            val home = layout(false)
+            val expanded = layout(true)
+            assertEquals(home.frame, expanded.frame)
+            assertEquals(home.frame, expanded.map)
+            assertTrue(home.map.width < home.frame.width)
+            assertEquals(home, layout(false))
+        }
+    }
+
+    @Test fun mapOpenAfterReturningFromAppUsesNewPageButNeverAnotherSessionOrScreenCycle() {
+        val maps = MapLaunchSession()
+        val receiver = ReceiverUiState(session = 17)
+        val page = CarTouchPage()
+        val queued = page.snapshot()
+        val request = SplitMapOpen(receiver.session, maps, queued.screenCycle)
+        page.invalidateHomeLayout()
+        assertNotEquals(queued, page.snapshot())
+        assertTrue(request.accepts(receiver, maps, page.snapshot()))
+        val rebound = receiver.copy(session = 18)
+        assertFalse(request.accepts(rebound, maps, page.snapshot()))
+        val afterReconnect = SplitMapOpen(rebound.session, maps, page.snapshot().screenCycle)
+        assertTrue(afterReconnect.accepts(rebound, maps, page.snapshot()))
+        assertFalse(request.accepts(receiver.copy(screenOwned = false), maps, page.snapshot()))
+        assertFalse(request.accepts(receiver.copy(destination = CarUiDestination.MUSIC), maps, page.snapshot()))
+        assertFalse(request.accepts(receiver.copy(route = UiRequest(5, CarUiDestination.PHONE)), maps, page.snapshot()))
+        assertFalse(request.accepts(receiver.copy(limits = UiLimits(true, setOf("japanMaps"))), maps, page.snapshot()))
+        assertFalse(request.accepts(receiver, MapLaunchSession(), page.snapshot()))
+        page.advanceScreenCycle()
+        assertFalse(request.accepts(receiver, maps, page.snapshot()))
+    }
+
+    @Test fun splitResizeDuringColdStartKeepsOnlyTheTaskNotTheOldInputOrOutput() {
+        val instrument = InstrumentMapSource()
+        val cards = MapCardTargets<Any>(instrument)
+        val session = MapApps.launchSession
+        val first = cards.show(Any(), 1150, 480, false, session)!!
+        assertTrue(cards.install(first))
+        val canPublish = cards.outputVisibility(MapPresentation.CARD)
+        cards.hide(first.texture)
+        val next = cards.show(Any(), 1010, 480, false, session)!!
+        assertFalse(canPublish())
+        assertNull(cards.frameTarget(first.texture))
+        assertTrue(cards.ownsSplitLaunch(first, session))
+        assertFalse(cards.ownsSplitLaunch(first, MapLaunchSession()))
+        assertTrue(cards.install(next))
+        assertFalse(cards.ownsSplitLaunch(first, session))
+        assertFalse(cards.retire(first.texture))
+        assertSame(next, cards.routed)
+    }
+
+    @Test fun narrowMapAfterResizeUsesInverseViewportForTouchAndOriginalInstrumentPixels() {
+        for (right in listOf(false, true)) for (ratio in listOf(.94f, .36f, null)) {
+            val placement = CarHomeArrangement(if (right) CarDockEdge.RIGHT else CarDockEdge.LEFT, right)
+            val pane = SplitDesktop.layout(1280, 480, 1f, placement, ratio)!!.map
+            val (w, h) = MapCanvas().resolve(pane.width, pane.height)
+            val fit = MapFit.inside(w, h, pane.width, pane.height)
+            if (ratio == .94f) assertTrue(fit.scale < .5f)
+            val binding = MapCardInputState.Binding(Any(), 44, w, h)
+            val (sx, sy) = binding.scaleFrom(w, h)
+            for (fraction in listOf(.01f, .5f, .99f)) {
+                val x = pane.x + pane.width * fraction
+                val y = pane.y + pane.height * fraction
+                assertEquals(w * fraction, (x - pane.x - fit.x) / fit.scale * sx, 1f)
+                assertEquals(h * fraction, (y - pane.y - fit.y) / fit.scale * sy, 1f)
+            }
+        }
+    }
+
+    @Test fun splitThemeMatchesClassicInsetsAndKeepsMapAndMusicOnOppositeSides() {
+        val left = CarHomeArrangement(CarDockEdge.LEFT, false)
+        val right = CarHomeArrangement(CarDockEdge.RIGHT, true)
+        val bottom = CarHomeArrangement(CarDockEdge.BOTTOM, false)
+        val ref = SplitDesktop.layout(1280, 480, 1f, left, null)!!
+        assertEquals(DisplayRect(112, 22, 1146, 421), ref.frame)
+        assertEquals(DisplayRect(112, 22, 806, 421), ref.map)
+        assertEquals(DisplayRect(362, 22, 806, 421), SplitDesktop.layout(1280, 480, 1f, right, null)!!.map)
+        assertEquals(DisplayRect(22, 22, 896, 341), SplitDesktop.layout(1280, 480, 1f, bottom, null)!!.map)
+        for ((w, h, density) in listOf(Triple(800, 480, 1f), Triple(1920, 720, 1.5f),
+            Triple(2932, 800, 800f / 480), Triple(1441, 577, 1.24f))) {
+            for (arrangement in listOf(left, right, bottom, bottom.copy(mapOnRight = true))) {
+                for (ratio in listOf(null, .3f, .95f)) {
+                    val layout = SplitDesktop.layout(w, h, density, arrangement, ratio)!!
+                    assertEquals(layout.map, layout.map.intersect(layout.frame))
+                    assertTrue(if (arrangement.mapOnRight) layout.map.right == layout.frame.right
+                        else layout.map.x == layout.frame.x)
+                    assertTrue(layout.frame.width - layout.map.width >= 180 * density)
+                    val (mw, mh) = MapCanvas().resolve(layout.map.width, layout.map.height)
+                    assertTrue(mw >= layout.map.width && mh >= layout.map.height)
+                }
+            }
+        }
+        assertNull(SplitDesktop.layout(120, 70, 1f, left, null))
+    }
+
     private val split = HomeSplit(1000, 1200, 1f)
 
     @Test fun lateTextureCleanupAndQueuedResizeCannotRetireResetOutput() {

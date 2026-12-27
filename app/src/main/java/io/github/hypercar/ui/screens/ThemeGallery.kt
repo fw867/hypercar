@@ -41,12 +41,16 @@ import android.widget.Toast
 // Keep the exact file being exported if Android reclaims the activity in DocumentsUI.
 private val shareSaver = Saver<InstalledTheme?, String>(
     save = { it?.json },
-    restore = { runCatching { InstalledTheme(ThemeFormat.parse(it.toByteArray()), it) }.getOrNull() },
+    restore = { json -> runCatching {
+        val pack = ThemeFormat.parse(json.toByteArray())
+        InstalledTheme(pack, json, source = ThemeSource.UNKNOWN)
+    }.getOrNull() },
 )
 
 @Composable
 private fun DesktopPack.summary() = when (id) {
     style.id -> stringResource(style.description)
+    "classic_split" -> stringResource(R.string.theme_classic_split_info)
     "aurora" -> stringResource(R.string.theme_aurora_info)
     "lagoon" -> stringResource(R.string.theme_lagoon_info)
     "gt" -> stringResource(R.string.theme_gt_info)
@@ -128,7 +132,9 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
         importing = true
         opened = ThemeOffer(it, null)
     }
-    sharing?.let { ShareThemeDialog(it) { sharing = null } }
+    // The library may still be loading after process recreation. Update just
+    // the title when it arrives, preserving the export and QR snapshot.
+    sharing?.let { ShareThemeDialog(it, shelf.sourceOf(it)) { sharing = null } }
     if (reset) AlertDialog(onDismissRequest = { reset = false },
         title = { Text(stringResource(R.string.theme_reset_confirm)) },
         confirmButton = { TextButton(onClick = {
@@ -197,7 +203,7 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
                     }
                 } else {
                     val term = query.trim()
-                    val matches = if (term.isEmpty()) offers else offers.filter { it.matches(term, it.pack.storeTitle()) }
+                    val matches = if (term.isEmpty()) offers else offers.filter { it.matches(term, it.pack.storeTitle(it.source)) }
                     val tall = matches.count { it.pack.supportsPortrait }
                     val shown = matches.filter { it.pack.supportsPortrait == portrait }
                     AdaptiveChoiceGroup(
@@ -228,7 +234,7 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
                     }
                     if (!searching) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(stringResource(R.string.theme_selected_name, current?.let { it.storeTitle() + " · v" + it.version }
+                            Text(stringResource(R.string.theme_selected_name, current?.let { it.storeTitle(shelf.sourceOf(it)) + " · v" + it.version }
                                 ?: stringResource(style.label)),
                                 Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = TextSecondary,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -244,6 +250,18 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
 }
 
 @Composable
+private fun ThemeSourceLabel(source: ThemeSource, modifier: Modifier = Modifier) {
+    val label = when (source) {
+        ThemeSource.BUNDLED -> R.string.theme_source_bundled
+        ThemeSource.STORE -> R.string.theme_source_store
+        ThemeSource.IMPORTED -> R.string.theme_source_imported
+        ThemeSource.UNKNOWN -> R.string.theme_source_unknown
+    }
+    Text(stringResource(label), modifier.background(ElectricCyan.copy(.09f), RoundedCornerShape(6.dp))
+        .padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = ElectricCyan)
+}
+
+@Composable
 private fun ThemeTile(offer: ThemeOffer, active: Boolean, single: Boolean, open: () -> Unit) {
     val pack = offer.pack
     val shape = RoundedCornerShape(20.dp)
@@ -252,8 +270,8 @@ private fun ThemeTile(offer: ThemeOffer, active: Boolean, single: Boolean, open:
     Column(size.fillMaxWidth().clip(shape).background(PanelGlass)
         .border(if (active) 1.5.dp else 1.dp, rim, shape)
         .clickable(role = Role.Button, onClick = open).padding(9.dp)) {
-        DesktopPreview(pack, LocalAppPalette.current.dark, CarUiSettings.immersiveDesktop)
-        Text(pack.storeTitle(), Modifier.padding(top = 9.dp, start = 3.dp),
+        DesktopPreview(pack, LocalAppPalette.current.dark, compact = true)
+        Text(pack.storeTitle(offer.source), Modifier.padding(top = 9.dp, start = 3.dp),
             style = MaterialTheme.typography.titleSmall, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Row(Modifier.fillMaxWidth().padding(horizontal = 3.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(pack.author, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
@@ -269,6 +287,7 @@ private fun ThemeTile(offer: ThemeOffer, active: Boolean, single: Boolean, open:
             Text(stringResource(status), Modifier.padding(start = 2.dp), color = if (status == R.string.theme_installed)
                 TextSecondary else ElectricCyan, style = MaterialTheme.typography.labelSmall, maxLines = 1)
         }
+        ThemeSourceLabel(offer.source, Modifier.padding(start = 3.dp))
     }
 }
 
@@ -278,7 +297,8 @@ private fun ColumnScope.ThemeDetails(offer: ThemeOffer, active: Boolean, importi
     val pack = offer.pack
     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(if (importing) pack.name else pack.storeTitle(), style = MaterialTheme.typography.headlineSmall, color = TextPrimary)
+        ThemeSourceLabel(offer.source)
+        Text(pack.storeTitle(offer.source), style = MaterialTheme.typography.headlineSmall, color = TextPrimary)
         Text("${pack.author}   ·   v${pack.version}   ·   ${offer.size} B",
             style = MaterialTheme.typography.bodySmall, color = TextSecondary)
         if (offer.installed != null && offer.listing != null) {
@@ -287,14 +307,21 @@ private fun ColumnScope.ThemeDetails(offer: ThemeOffer, active: Boolean, importi
                     else stringResource(R.string.theme_view_local, offer.installed.pack.version))
             }
         }
-        Text(if (importing) pack.description else pack.summary(), style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
-        if (importing) Text(stringResource(R.string.theme_import_tip, pack.id), color = ElectricCyan,
-            style = MaterialTheme.typography.labelLarge)
+        Text(if (offer.source == ThemeSource.BUNDLED) pack.summary() else pack.description,
+            style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+        if (offer.source == ThemeSource.IMPORTED || offer.source == ThemeSource.UNKNOWN) {
+            Text(stringResource(R.string.theme_import_tip, pack.id), color = ElectricCyan,
+                style = MaterialTheme.typography.labelLarge)
+        }
         Text(stringResource(when {
-            pack.widgets.isEmpty() -> R.string.theme_layout_stock
             DesktopSelection(pack.style, pack).fixed -> R.string.theme_layout_fixed
+            pack.widgets.isEmpty() -> R.string.theme_layout_stock
             else -> R.string.theme_layout_custom
         }), color = ElectricCyan, style = MaterialTheme.typography.bodySmall)
+        if (pack.simplifiedEffects) {
+            Text(stringResource(R.string.theme_simplified_effects), color = TextSecondary,
+                style = MaterialTheme.typography.bodySmall)
+        }
         HorizontalDivider(color = StrokeGlass)
         Text(stringResource(R.string.theme_preview_only), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -329,7 +356,7 @@ private fun ColumnScope.ThemeDetails(offer: ThemeOffer, active: Boolean, importi
 @Composable
 private fun LabeledPreview(offer: ThemeOffer, night: Boolean, modifier: Modifier) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        DesktopPreview(offer.pack, night, CarUiSettings.immersiveDesktop, offer.installed?.assets.orEmpty())
+        DesktopPreview(offer.pack, night, offer.installed?.assets.orEmpty())
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Icon(if (night) Icons.Rounded.DarkMode else Icons.Rounded.LightMode, null,
                 Modifier.size(15.dp), tint = TextSecondary)

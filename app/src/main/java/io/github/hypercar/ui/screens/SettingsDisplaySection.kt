@@ -185,6 +185,12 @@ internal fun ScreenResourceSection() {
     }
 }
 
+internal fun audioFormatHint(codec: String): Int = when (codec) {
+    "pcm" -> R.string.phone_audio_format_pcm_hint
+    "aac" -> R.string.phone_audio_format_aac_hint
+    else -> R.string.phone_audio_format_auto_hint
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AudioSection() {
@@ -194,8 +200,12 @@ internal fun AudioSection() {
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
         AdaptiveChoiceGroup(
             title = stringResource(R.string.phone_audio_format),
-            hint = stringResource(R.string.phone_audio_format_hint),
-            options = listOf("auto" to stringResource(R.string.phone_automatic), "pcm" to "PCM", "aac" to stringResource(R.string.phone_prefer_aac)),
+            hint = stringResource(audioFormatHint(codec)),
+            options = listOf(
+                "auto" to stringResource(R.string.phone_automatic),
+                "pcm" to stringResource(R.string.phone_prefer_pcm),
+                "aac" to stringResource(R.string.phone_prefer_aac),
+            ),
             selected = codec,
             onSelect = { codec = it; SettingsStore.audioCodec = it },
         )

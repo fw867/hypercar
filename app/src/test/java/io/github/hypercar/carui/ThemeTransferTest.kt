@@ -8,6 +8,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ThemeTransferTest {
+    @Test fun documentReaderRejectsNoProgressAndAllowsShortReads() {
+        val stalled = object : java.io.InputStream() {
+            var reads = 0
+            override fun read(): Int = -1
+            override fun read(b: ByteArray, off: Int, len: Int) = if (++reads == 1) 0 else -1
+        }
+        assertThrows(IllegalArgumentException::class.java) { stalled.readThemeBytes(4) }
+        assertEquals(1, stalled.reads)
+        val input = object : java.io.ByteArrayInputStream(bytes) {
+            override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, minOf(len, 3))
+        }
+        assertArrayEquals(bytes, input.readThemeBytes(bytes.size))
+    }
+
+    @Test fun objectsAndArraysHaveABoundedNumberOfValuesBeforeSchemaValidation() {
+        fun read(count: Int) = readThemeJson(("{\"values\":[" + "0,".repeat(count - 1) + "0]}").toByteArray())
+        assertEquals(4094, read(4094).getJSONArray("values").length())
+        assertThrows(IllegalArgumentException::class.java) { read(4095) }
+    }
+
+    @Test fun eachCatalogPreviewHasItsOwnBudgetWithinTheWholeIndex() {
+        fun preview(count: Int) = """{"preview":{"data":[${"0,".repeat(count - 1)}0]}}"""
+        fun parse(a: Int, b: Int) = readThemeJson(
+            """{"api":1,"themes":[${preview(a)},${preview(b)}]}""".toByteArray(), catalog = true)
+        assertEquals(2, parse(4094, 4094).getJSONArray("themes").length())
+        assertThrows(IllegalArgumentException::class.java) { parse(4095, 1) }
+        assertThrows(IllegalArgumentException::class.java) { parse(1, 4095) }
+    }
+
     private val root = listOf(File("../themes"), File("themes")).first { it.resolve("catalog.json").exists() }
     private val bytes = root.resolve("community/coast.json").readBytes()
     private fun file(bytes: ByteArray) = ThemeTransfer.fromFile(bytes)
@@ -84,17 +113,15 @@ class ThemeTransferTest {
         val online = imported.copy(online = listOf(listing))
         val earlier = DesktopSelection(local.pack.style, local.pack)
         val running = SessionTheme()
-        running.begin(1, earlier, true)
+        running.begin(1, earlier)
         val saved = online.acceptImport(newer)
         assertThrows(Exception::class.java) { saved.acceptImport(local) }
         assertTrue(earlier.matches(local.pack))
         assertFalse(earlier.matches(saved.offers().single().pack))
         val selected = DesktopSelection(newer.pack.style, newer.pack)
-        running.begin(1, selected, false)
+        running.begin(1, selected)
         assertSame(earlier, running.active)
-        assertTrue(running.immersive)
-        running.begin(2, selected, false)
+        running.begin(2, selected)
         assertSame(selected, running.active)
-        assertFalse(running.immersive)
     }
 }

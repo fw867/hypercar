@@ -271,7 +271,7 @@ object SpikeShell {
         val shell = service ?: return null
         return readMapPixels(plan) { memory ->
             shell.captureInstrumentMap(displayOwner, id, w, h, plan.areaWidth, plan.areaHeight,
-                plan.fillBackground, plan.left, memory)
+                plan.fillBackground, plan.left, plan.top, memory)
         }
     }
 
@@ -297,7 +297,7 @@ object SpikeShell {
         val bound = mapService()?.takeIf { it.asBinder() === expected } ?: return null
         val image = readMapPixels(plan) { memory ->
             bound.captureCarWithMap(processHost, source.wire(), plan.areaWidth, plan.areaHeight,
-                plan.fillBackground, plan.left, memory).also { size ->
+                plan.fillBackground, plan.left, plan.top, memory).also { size ->
                 if (source.windowToken != null && size?.isEmpty() == true && mapServiceBinder === expected) onWindowLost()
             }
         } ?: return null
@@ -464,7 +464,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 46)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 47)
         }
         SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
         // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the
@@ -632,14 +632,14 @@ object SpikeShell {
         service?.releaseDisplay() ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
-    internal data class MediaCardDisplay(val id: Int, val owner: ISpikeShell)
+    internal data class MediaCardDisplay(val id: Int, val owner: ISpikeShell, val movesToPrimary: Boolean = false)
 
     internal fun createMediaCardDisplay(surface: Surface, width: Int, height: Int, dpi: Int) = runCatching {
         val owner = checkNotNull(service) { "shell disconnected" }
         val result = owner.createDisplay(displayOwner, surface, width, height, dpi, 0, MEDIA_CARD_DISPLAY_NAME)
         val id = result.removePrefix("OK id=").substringBefore(' ').toIntOrNull()
         check(id != null && id > 0) { result }
-        MediaCardDisplay(id, owner)
+        MediaCardDisplay(id, owner, result.startsWith("OK id=$id moveToPrimary=true "))
     }
 
     /** P2：只释放指定副屏（D1/D2 并存）。 */

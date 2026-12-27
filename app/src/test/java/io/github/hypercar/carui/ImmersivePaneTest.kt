@@ -33,10 +33,6 @@ class ImmersivePaneTest {
         }
     }
 
-    @Test fun immersiveIsTheInitialDesktopBeforePreferencesLoad() {
-        assertTrue(CarUiSettings.immersiveDesktop)
-    }
-
     @Test fun lockedDirectHomeRequiresItsCurrentPoweredMapClock() {
         var powered = true
         fun ready(clock: Int?, map: Int?) = LockedFrameCheck.directReady(clock, map) {
@@ -194,24 +190,22 @@ class ImmersivePaneTest {
         assertFalse(checkNotNull(source.current).hasGuidancePanel)
     }
 
-    @Test fun phoneMapGetsUcarControlsOnTheCardSurfaceOnlyForTheImmersiveDesktop() {
+    @Test fun phoneMapGetsUcarControlsOnEveryDesktopWithoutChangingTheResetCommand() {
         val output = MapPresentation.CARD
         for (provider in MapProvider.entries) {
-            assertEquals(output, output.nativeLayout(provider, false))
-            assertEquals(MapPresentation.FULLSCREEN, MapPresentation.FULLSCREEN.nativeLayout(provider, true))
-            if (provider != MapProvider.AMAP) assertEquals(output, output.nativeLayout(provider, true))
+            assertEquals(MapPresentation.FULLSCREEN, MapPresentation.FULLSCREEN.nativeLayout(provider))
+            if (provider != MapProvider.AMAP) assertEquals(output, output.nativeLayout(provider))
         }
         for (initial in listOf(true, false)) {
-            val full = MapProvider.AMAP.carLaunchCommand(42, output.nativeLayout(MapProvider.AMAP, true), initial)
+            val full = MapProvider.AMAP.carLaunchCommand(42, output.nativeLayout(MapProvider.AMAP), initial)
             assertTrue(full.contains("com.ucar.intent.category.UCAR "))
             assertTrue(full.contains("--ei screenMode 1 "))
-            val preview = MapProvider.AMAP.carLaunchCommand(42, output.nativeLayout(MapProvider.AMAP, false), initial)
+            val preview = MapProvider.AMAP.carLaunchCommand(42, MapPresentation.CARD, initial)
             assertTrue(preview.contains("com.ucar.intent.category.MAP_PREVIEW "))
             assertTrue(preview.contains("--ei screenMode 2 "))
         }
-        assertFalse(MapGuidanceLayout.showOverlay(MapProvider.AMAP, pausedForLock = false, embedded = true))
-        assertTrue(MapGuidanceLayout.showOverlay(MapProvider.AMAP, pausedForLock = true, embedded = true))
-        assertTrue(MapGuidanceLayout.showOverlay(MapProvider.AMAP, pausedForLock = false))
+        assertFalse(MapGuidanceLayout.showOverlay(MapProvider.AMAP, pausedForLock = false))
+        assertTrue(MapGuidanceLayout.showOverlay(MapProvider.AMAP, pausedForLock = true))
     }
 
     @Test fun collapseKeepsTheGripVisibleAndMovesTheWholeAppOffTheMap() {

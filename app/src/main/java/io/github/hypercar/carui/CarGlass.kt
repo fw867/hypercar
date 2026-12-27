@@ -66,7 +66,8 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
     val context = LocalContext.current
     val desktop = remember { CarUiCaster.activeDesktop }
     LaunchedEffect(desktop) { PersonalWallpaper.prune(context.applicationContext) }
-    val layer = desktop.pack?.wallpaper?.layer(dark)
+    val displayPack = remember(desktop.pack) { desktop.pack?.forRendering() }
+    val layer = displayPack?.wallpaper?.layer(dark)
     val selection = CarUiSettings.wallpaper
     val custom = desktop.photo != null || layer != null
     var wallpaper by remember(desktop, bounds, selection, dark) {
@@ -83,7 +84,7 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
     HyperCarTheme(if (dark) AppThemeMode.Dark else AppThemeMode.Light) {
         CompositionLocalProvider(LocalDesktopStyle provides desktop.style,
             LocalPanelPhase provides rememberCarLightPhase(),
-            LocalDesktopPack provides desktop.pack) {
+            LocalDesktopPack provides displayPack) {
             GlassLightSource(lights, frosted = true) { content(wallpaper) }
         }
     }

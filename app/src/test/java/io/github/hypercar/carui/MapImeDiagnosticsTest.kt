@@ -76,4 +76,25 @@ class MapImeDiagnosticsTest {
             assertTrue("$field=unknown" in denied.summary)
         }
     }
+
+    @Test fun android17BindingUsesCurrentAndSelectedDisplayWithoutConfusingOtherDisplays() {
+        val sample = snapshot("mCurDisplayId=-1\nmSelectedDisplayId=12\nmCurImeId=null", "")
+        assertTrue("imeTokenDisplay=-1 imeRequestedDisplay=12" in sample.summary)
+        assertFalse(sample.visible)
+    }
+
+    @Test fun onlyWarnForTheFocusedMapAndItsOwnFrozenIme() {
+        val visible = displays + "\n    mIsImeShowing=true"
+        val provider = MapProvider.AMAP
+        assertTrue(MapImeSnapshot.frozenOnMap(12, provider, visible))
+        assertFalse(MapImeSnapshot.frozenOnMap(0, provider, visible))
+        assertFalse(MapImeSnapshot.frozenOnMap(12, MapProvider.BAIDU, visible))
+        assertFalse(MapImeSnapshot.frozenOnMap(12, MapProvider.AMAP_AUTO, visible))
+        assertFalse(MapImeSnapshot.frozenOnMap(12, provider, displays))
+        assertFalse(MapImeSnapshot.frozenOnMap(12, provider, visible.replace("mCurrentFocus=Window", "mCurrentFocus=null")))
+        assertFalse(MapImeSnapshot.frozenOnMap(12, provider, visible.replace("mImeInputTarget", "mNoTarget")))
+        assertFalse(MapImeSnapshot.frozenOnMap(12, provider, displays + "\nDisplay: mDisplayId=3\nmIsImeShowing=true"))
+        val baidu = visible.replace(map, "com.baidu.BaiduMap/com.baidu.hicar.HiCarMapsActivity")
+        assertTrue(MapImeSnapshot.frozenOnMap(12, MapProvider.BAIDU, baidu))
+    }
 }

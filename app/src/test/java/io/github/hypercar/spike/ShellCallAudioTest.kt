@@ -64,12 +64,13 @@ class ShellCallAudioTest {
     }
 
     @Test
-    fun uplinkPrefillBeforePlayIsLimitedToTheReportedSamsungPlatform() {
-        assertTrue(shouldPrefillCallUplinkBeforePlay("samsung", "q7q", 36))
-        assertFalse(shouldPrefillCallUplinkBeforePlay("Xiaomi", "M154FF", 37))
-        assertFalse(shouldPrefillCallUplinkBeforePlay("Xiaomi", "q7q", 36))
-        assertFalse(shouldPrefillCallUplinkBeforePlay("samsung", "other", 36))
-        assertFalse(shouldPrefillCallUplinkBeforePlay("samsung", "q7q", 37))
+    fun samsungPstnPrefillDoesNotDependOnModelOrSdk() {
+        assertTrue(shouldPrefillCallUplinkBeforePlay("samsung"))
+        assertTrue(shouldPrefillCallUplinkBeforePlay("SAMSUNG"))
+        assertTrue(shouldPrefillCallUplinkBeforePlay("Samsung"))
+        for (other in listOf("Xiaomi", "Google", "samsung-other", "")) {
+            assertFalse(shouldPrefillCallUplinkBeforePlay(other))
+        }
     }
 
     @Test
@@ -82,6 +83,47 @@ class ShellCallAudioTest {
     fun uplinkPrimeIsBoundedByTrackBufferAndStartupBudget() {
         assertEquals(256, callUplinkPrimeFrames(16_000, 256, 256))
         assertEquals(4_800, callUplinkPrimeFrames(16_000, 5_000, 6_000))
+        assertEquals(7_200, callUplinkPrimeFrames(24_000, 8_000, 9_000))
+        assertEquals(320, callUplinkPrimeFrames(16_000, null, null))
+        assertEquals(320, callUplinkPrimeFrames(16_000, 960, 0))
+        assertEquals(128, callUplinkPrimeFrames(16_000, null, 128))
+    }
+
+    @Test fun reportedRoutesAreDiagnosticOnlyAndNeverAuthorizeAnUnknownUplink() {
+        val phone = AudioDeviceInfo.TYPE_TELEPHONY
+        val speaker = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        assertEquals("[18]", callUplinkRoutedTypes(37) { listOf(phone) })
+        assertEquals("[2, 18]", callUplinkRoutedTypes(36) { listOf(phone, speaker, phone) })
+        assertEquals("[]", callUplinkRoutedTypes(37) { emptyList() })
+        assertFalse(confirmedCallUplink(null))
+        assertFalse(confirmedCallUplink(speaker))
+        assertTrue(confirmedCallUplink(phone))
+    }
+
+    @Test fun uplinkWritesOnlyTheUnprimedTailOnceAfterPlay() {
+        for (prefilled in listOf(0, 640, 1920)) {
+            var writes = 0
+            val result = writeUplinkPrimeTail(1920, prefilled) { offset, remaining ->
+                writes++
+                assertEquals(prefilled, offset)
+                assertEquals(1920 - prefilled, remaining)
+                remaining
+            }
+            assertEquals(1920 - prefilled, result)
+            assertEquals(if (prefilled == 1920) 0 else 1, writes)
+        }
+        assertNull(writeUplinkPrimeTail(1920, 640) { _, _ -> null }) // lease revoked
+        var attempts = 0
+        assertEquals(0, writeUplinkPrimeTail(1920, 640) { _, _ -> attempts++; 0 })
+        assertEquals(1, attempts)
+    }
+
+    @Test fun optionalRouteQuerySkipsOldApisAndNeverLogsPlatformMessages() {
+        var queried = false
+        assertEquals("unsupported", callUplinkRoutedTypes(35) { queried = true; emptyList() })
+        assertFalse(queried)
+        assertEquals("unavailable", callUplinkRoutedTypes(36) { throw NoSuchMethodException("private detail") })
+        assertEquals("unavailable", callUplinkRoutedTypes(37) { throw SecurityException("private detail") })
     }
 
     private class JournalDisk(var bytes: ByteArray = ByteArray(0)) {

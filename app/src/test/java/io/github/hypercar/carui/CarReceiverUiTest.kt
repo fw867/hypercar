@@ -4,6 +4,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarReceiverUiTest {
+    @Test fun nonMusicRestrictionReturnsMenusToTheDesktopWithoutEnablingMapInput() {
+        val ui = ReceiverUiStore()
+        assertFalse(ui.state.value.showsDesktopMap(menuOpen = true, expandedPane = false))
+        ui.handle("setLimitedUI", """{"limitedUI":true,"limitedUIElements":["nonMusicLists"]}""")
+        val restricted = ui.state.value
+        assertTrue(restricted.showsDesktopMap(menuOpen = true, expandedPane = false))
+        assertTrue(restricted.limits.blockMapApp)
+        assertFalse(restricted.showsDesktopMap(menuOpen = false, expandedPane = true))
+        for (destination in CarUiDestination.entries) {
+            assertEquals(destination == CarUiDestination.MAPS,
+                restricted.copy(destination = destination).showsDesktopMap(menuOpen = true, expandedPane = false))
+        }
+        ui.handle("setLimitedUI", """{"limitedUI":false}""")
+        assertTrue(ui.state.value.showsDesktopMap(menuOpen = false, expandedPane = false))
+        assertFalse(ui.state.value.limits.blockMapApp)
+    }
+
     @Test fun externalSourceReceivesClusterRestrictionsWithoutTakingMainScreenFocus() {
         val ui = ReceiverUiStore()
         ui.handle("setLimitedUI", """{"limitedUI":true,"limitedUIElements":["japanMaps"]}""", externalSource = true)

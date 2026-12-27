@@ -1229,6 +1229,31 @@ async fn audio_pump(
             crate::audio_clock::MediaQueue { generation: mixed_generation, rate: mix_rate, frames: media_mix.len()/2 });
         // An installed stream can inherit PCM already queued at the same mixer rate.
         if !media_mix.is_empty() { pacing.note_media_queued(); }
+        // Phone playback and the external MEDIA socket have independent senders.
+        // Apply a published cut before the first new packet or tick, whichever
+        // wins. The delayed event then has nothing left to clear.
+        let mut sync_carlink = |sender: Option<&mut AudioOut>, retire_lane: bool| {
+            if sender.as_ref().is_some_and(|s| !s.supports_main_recovery()) { return false; }
+            let cut = auxiliary.pending_carlink_cut(media_boundary_at);
+            if !retire_lane && cut.is_none() { return true; }
+            clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+            clock_source_epoch = clock_source_epoch.wrapping_add(1);
+            clock_source_changed_ns = cut.map_or_else(crate::timing::monotonic_nanos,
+                |(at, _)| crate::timing::monotonic_at(at));
+            if let Some((at, _)) = cut {
+                media_boundary_at = Some(at);
+                if let Some(state) = &box_media { state.lock().reset(true); }
+            }
+            if let Some(sender) = sender {
+                let auxiliary_active = !tts_mix.is_empty() || !voice.mix.is_empty() || duck_hold > 0;
+                sender.invalidate_media_diagnostics();
+                if let Some((at, Some(generation))) = cut {
+                    sender.flush_media_boundary(&auxiliary, generation, at, auxiliary_active);
+                }
+                sender.retire_carlink_media(auxiliary_active);
+            }
+            true
+        };
         tokio::select! {
             _ = stop_a.notified() => { navigation_levels.select(None); return; },
             command = commands.recv(), if commands_open => match command {
@@ -1503,6 +1528,7 @@ async fn audio_pump(
                 Some(SourceEvent::NavigationRouteStarted) => auxiliary.begin_navigation_route(),
                 Some(SourceEvent::NavigationRouteEnded) => auxiliary.end_navigation_route(),
                 Some(SourceEvent::MediaBoundary { generation, at }) => {
+                    if carlink.has_lane() && sync_carlink(out.as_mut(), false) { continue; }
                     let local_only_setup_at = out.as_ref().filter(|sender| sender.suppresses_buffered_player_flush())
                         .and_then(|sender| sender.pacing_id.map(|id| id.setup_accepted_at));
                     if !is_current_media_boundary(&auxiliary, generation, at, local_only_setup_at, initial_output, media_boundary_at) { continue; }
@@ -1527,15 +1553,23 @@ async fn audio_pump(
                     auxiliary.media_stopped();
                     clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
                     if let Some(sender) = out.as_mut() {
-                        sender.clear_media_recovery_fade();
-                        sender.clear_pcm_splice_fade();
-                        sender.clear_aac_media_splice();
+                        if carlink.has_lane() && sender.supports_main_recovery() {
+                            sender.retire_carlink_media(!tts_mix.is_empty() || !voice.mix.is_empty() || duck_hold > 0);
+                        } else {
+                            sender.clear_media_recovery_fade();
+                            sender.clear_pcm_splice_fade();
+                            sender.clear_aac_media_splice();
+                        }
                     }
                     if tts_mix.is_empty() && voice.mix.is_empty() { last_audio_at = None; }
                 }
-                Some(SourceEvent::MediaTransportState { lane, active }) => carlink.set_lane(lane, active),
+                Some(SourceEvent::MediaTransportState { lane, active }) => {
+                    if carlink.set_lane(lane, active) { sync_carlink(out.as_mut(), true); }
+                }
                 Some(SourceEvent::AudioData { tts, rate, channels, data, received_at, capture_nanos, media_lane }) => {
-                    let intake = std::time::Instant::now();
+                    // Measure ingress age and the settle interval on the same
+                    // monotonic clock as the mixer tick, including paused time.
+                    let intake = tokio::time::Instant::now().into_std();
                     let intake_ns = crate::timing::monotonic_nanos();
                     let fallback_fmt = if tts { tts_fmt } else { media_fmt };
                     let incoming_fmt = (if rate > 0 { rate } else { fallback_fmt.0 },
@@ -1548,6 +1582,12 @@ async fn audio_pump(
                         }
                         if route!=crate::aux_audio::Route::Mix {continue;}
                     } else {
+                        if let Some(packet) = media_lane {
+                            if carlink.retired_lane(packet.lane) { continue; }
+                            let replaced = carlink.observe_lane(packet.lane, packet.paused);
+                            if sync_carlink(out.as_mut(), replaced) && packet.music &&
+                                media_boundary_at.is_some_and(|cut| packet.started_at < cut) { continue; }
+                        }
                         if media_boundary_at.is_some_and(|boundary| received_at < boundary ||
                             capture_nanos.is_some_and(|stamp| stamp < crate::timing::monotonic_at(boundary))) {
                             continue;
@@ -1600,6 +1640,12 @@ async fn audio_pump(
                             carlink.select(scope, intake_ns);
                             if scope.is_some() && sender_id.is_some_and(|id| arrival.at >= id.setup_accepted_at) {
                                 media_signal = (!expired).then(|| pcm_has_signal(&data));
+                                // Only Car+, CarWith and system CarLife+ carry a MEDIA socket lane.
+                                // Self-drawn capture and independent speech/navigation never enter here.
+                                let music = arrival.music && !arrival.paused && matches!(incoming_fmt, (44_100 | 48_000, 2))
+                                    && out.as_ref().is_some_and(AudioOut::supports_main_recovery);
+                                carlink.observe_music(arrival.at, intake, music.then_some(incoming_fmt.0),
+                                    if expired { 0 } else { data.len() / 4 }, media_signal.unwrap_or(false));
                                 carlink.packet(arrival.at, data.len(), media_signal.unwrap_or(false));
                             }
                         }
@@ -1683,6 +1729,7 @@ async fn audio_pump(
                 }
             }
             scheduled = tick.tick() => {
+                if carlink.has_lane() { sync_carlink(out.as_mut(), false); }
                 if let Some(sender) = out.as_mut().filter(|sender|
                     initial_output && sender.suppresses_buffered_player_flush() && sender.packets_sent() == 0) {
                     // A cut can arrive after sender installation, while the mixer event
@@ -1802,6 +1849,15 @@ async fn audio_pump(
                 let target = if ducking { 0.25f32 } else { 1.0f32 };
                 gain += (target - gain) * 0.15;
 
+                if carlink.active() {
+                    let scope = carlink_scope(out.as_ref(), ownership, &auxiliary, paused, clock_source_epoch);
+                    carlink.select(scope, mix_started);
+                    if carlink.burst_pending() && out.as_ref().is_some_and(AudioOut::supports_main_recovery) {
+                        ready_media -= carlink.trim_media_burst(now.into_std(), &mut media_mix, &mut media_queue_trace,
+                            main_owned && !auxiliary_queued && !ducking, pending_events.is_empty() && audio_rx.is_empty());
+                    }
+                    carlink.mix(ready_media, SPF + recovered);
+                }
                 let media_clock = out.as_ref().filter(|sender| sender.scheduled_main_clock && ready_media > 0)
                     .and_then(|_| media_queue_trace.head_clock(media_mix.len() / 2, mix_rate));
                 let aac_probe = navigation_probe.as_ref().filter(|_| !auxiliary_queued &&
@@ -1812,11 +1868,6 @@ async fn audio_pump(
                             .then(|| probe.ack_ns())
                     });
                 let mixed = &mut mixed[..(SPF + recovered) * 2];
-                if carlink.active() {
-                    let scope = carlink_scope(out.as_ref(), ownership, &auxiliary, paused, clock_source_epoch);
-                    carlink.select(scope, mix_started);
-                    carlink.mix(ready_media, SPF + recovered);
-                }
                 let splice_gains = &mut media_splice_gains[..ready_media.min(SPF + recovered)];
                 media_queue_trace.take_splice_gains(splice_gains, mix_rate);
                 let defer_media_mix = main_owned && out.as_ref().is_some_and(AudioOut::supports_main_recovery);
@@ -3308,8 +3359,10 @@ pub enum CarLifeEvent {
 #[derive(Clone, Copy, Debug)]
 pub struct MediaArrival {
     pub lane: u64,
+    pub started_at: std::time::Instant,
     pub at: std::time::Instant,
     pub paused: bool,
+    pub music: bool,
 }
 
 // Empty PCM drops a lane immediately. A normal TTS stop drains the final syllable.
@@ -4212,6 +4265,157 @@ mod main_audio_command_tests {
                 }).await;
                 assert!(heard.is_ok(), "expected sample level {minimum} in type {kind}");
             }
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MusicChange { PauseResume, Reopen, FirstPacket, PhoneResume, LateDecode, LateCut, RepeatInit }
+
+    async fn check_carlink_change(change: MusicChange) {
+        let (sender, peer, _) = output().await;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let (events, audio) = mpsc::unbounded_channel();
+        let (_commands, cmd) = mpsc::unbounded_channel();
+        let (claims, _claimed) = mpsc::channel(4);
+        let input = Arc::new(crate::aux_audio::Input::default());
+        assert!(ready.send(sender).is_ok());
+        let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+            input.clone(), test_pipeline()));
+        let mut wire = [0; 4096];
+        peer.recv(&mut wire).await.unwrap();
+        let first_ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+        let send = |event| events.send(event).unwrap();
+        let signal = |lane, active| send(SourceEvent::MediaTransportState { lane, active });
+        let pcm = |lane, at, sample: i16| send(SourceEvent::AudioData {
+            tts: false, rate: 48_000, channels: 2, data: sample.to_le_bytes().repeat(SPF * 8),
+            received_at: tokio::time::Instant::now().into_std(), capture_nanos: None,
+            media_lane: Some(MediaArrival { lane, started_at: at, at, paused: false, music: true }),
+        });
+        let old = tokio::time::Instant::now().into_std();
+        signal(5, true);
+        pcm(5, old, 1100);
+        peer.recv(&mut wire).await.unwrap();
+        let cut = tokio::time::Instant::now().into_std();
+        let mut lane = 5;
+        match change {
+            MusicChange::PauseResume => { signal(5, false); signal(5, true); }
+            MusicChange::Reopen => { lane = 6; signal(6, true); }
+            MusicChange::FirstPacket => { lane = 6; }
+            MusicChange::RepeatInit => {
+                signal(5, true);
+                send(SourceEvent::audio_init(false, 48_000, 2));
+            }
+            MusicChange::PhoneResume => {
+                input.observe_phone_playback(false, cut);
+                let generation = input.playback_boundary(cut).unwrap();
+                input.observe_phone_playback(true, cut + Duration::from_micros(1));
+                send(SourceEvent::MediaBoundary { generation, at: cut });
+            }
+            MusicChange::LateDecode | MusicChange::LateCut => {
+                let generation = input.playback_boundary(cut).unwrap();
+                if matches!(change, MusicChange::LateCut) {
+                    pcm(5, cut, 3200);
+                }
+                send(SourceEvent::MediaBoundary { generation, at: cut });
+                if matches!(change, MusicChange::LateDecode) { pcm(5, old, 2100); }
+            }
+        }
+        if !matches!(change, MusicChange::LateCut) { pcm(lane, cut, 3200); }
+        signal(lane, true); // Redundant RESUME is not a new stream.
+        if lane == 6 { signal(5, false); pcm(5, cut, 4100); }
+        let n = peer.recv(&mut wire).await.unwrap();
+        let ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+        assert_eq!(ts.wrapping_sub(first_ts), 704, "{change:?}");
+        let nonce = u64::from_le_bytes(wire[n-8..n].try_into().unwrap());
+        let decoded = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+            &wire[12..n-8], &wire[4..12]).unwrap();
+        let expected = if matches!(change, MusicChange::RepeatInit) { 1100 } else { 3200 };
+        assert_eq!(i16::from_be_bytes([decoded[0], decoded[1]]), expected, "{change:?}");
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carlink_change_pause_drops_old_pcm_but_repeated_init_preserves_music() {
+        check_carlink_change(MusicChange::RepeatInit).await;
+        check_carlink_change(MusicChange::PauseResume).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carlink_change_replacement_socket_is_clean_with_or_without_init() {
+        check_carlink_change(MusicChange::Reopen).await;
+        check_carlink_change(MusicChange::FirstPacket).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carlink_change_phone_resume_does_not_cancel_local_cut() {
+        check_carlink_change(MusicChange::PhoneResume).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carlink_change_late_decode_cannot_relabel_an_old_read() {
+        check_carlink_change(MusicChange::LateDecode).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carlink_change_late_boundary_preserves_new_pcm() {
+        check_carlink_change(MusicChange::LateCut).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carlink_music_catch_up_splices_without_a_second_rtp_jump_and_excludes_local_pcm_and_tts() {
+        for music in [Some(true), None, Some(false)] {
+            let (mut sender, peer, _) = output().await;
+            let ownership = crate::buffered_ownership::BufferedOwnership::default();
+            let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            ownership.publish_with_gate(&gate, true);
+            sender.set_ownership(gate);
+            let clock = tokio::time::Instant::now().into_std();
+            sender.observe_main_stream(19, 51, 0, clock - Duration::from_secs(4), &ownership, None);
+            let (ready, rx) = tokio::sync::oneshot::channel();
+            let (events, audio) = mpsc::unbounded_channel();
+            let (_commands, cmd) = mpsc::unbounded_channel();
+            let (claims, _claimed) = mpsc::channel(4);
+            let stats = Arc::new(Mutex::new(AudioPumpStat::default()));
+            assert!(ready.send(sender).is_ok());
+            let task = tokio::spawn(audio_pump(Arc::default(), stats, claims, rx, audio, cmd,
+                Arc::default(), test_pipeline()));
+            let mut wire = [0; 4096];
+            peer.recv(&mut wire).await.unwrap();
+            let initial_ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+            // All sources overflow the same 500 ms FIFO. Only actual external
+            // music has the socket evidence needed to splice the remaining tail.
+            let received_at = tokio::time::Instant::now().into_std();
+            for i in 0..=142 {
+                let sample = if i < 130 { 2000i16 } else { 8000 };
+                let at = received_at - Duration::from_millis(if i == 0 { 3020 } else { 20 });
+                events.send(SourceEvent::AudioData { tts: false, rate: 48_000, channels: 2,
+                    data: sample.to_le_bytes().repeat(2048), capture_nanos: None,
+                    media_lane: music.map(|music| MediaArrival { lane: 1, started_at: at, at, paused: false, music }),
+                    received_at }).unwrap();
+            }
+            // Count actual RTP ticks. Debug-build resampling time on the host
+            // cannot expire the synthetic packets or move the splice deadline.
+            let mut spliced = false;
+            for tick in 1..=18 {
+                let n = peer.recv(&mut wire).await.unwrap();
+                let ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+                assert_eq!(ts.wrapping_sub(initial_ts), tick * SPF as u32);
+                let nonce = u64::from_le_bytes(wire[n-8..n].try_into().unwrap());
+                let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                    &wire[12..n-8], &wire[4..12]).unwrap();
+                let sample = |i: usize| i16::from_be_bytes([pcm[4*i], pcm[4*i+1]]);
+                let block = [sample(0), sample(120), sample(240)];
+                if !spliced && block[0] == 0 {
+                    assert_eq!(block, [0, 4000, 8000]);
+                    spliced = true;
+                } else {
+                    assert_eq!(block, [if spliced { 8000 } else { 2000 }; 3]);
+                }
+            }
+            assert_eq!(spliced, music == Some(true));
             task.abort();
             let _ = task.await;
         }

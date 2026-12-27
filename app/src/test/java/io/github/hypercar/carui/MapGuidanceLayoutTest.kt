@@ -9,7 +9,7 @@ class MapGuidanceLayoutTest {
     @Test fun autoHasItsOwnGuidanceUntilTheMapIsCoveredAndPhoneFallbackKeepsItsOverlay() {
         assertFalse(MapGuidanceLayout.showOverlay(MapProvider.AMAP_AUTO, pausedForLock = false))
         assertTrue(MapGuidanceLayout.showOverlay(MapProvider.AMAP_AUTO, pausedForLock = true))
-        assertTrue(MapGuidanceLayout.showOverlay(MapProvider.AMAP, pausedForLock = false))
+        assertFalse(MapGuidanceLayout.showOverlay(MapProvider.AMAP, pausedForLock = false))
         assertTrue(MapGuidanceLayout.showOverlay(MapProvider.AMAP, pausedForLock = true))
         assertFalse(MapGuidanceLayout.showOverlay(null, pausedForLock = false))
         assertFalse(MapGuidanceLayout.showOverlay(MapProvider.BAIDU, pausedForLock = false))

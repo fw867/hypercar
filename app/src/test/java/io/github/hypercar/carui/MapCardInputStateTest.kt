@@ -1,5 +1,6 @@
 package io.github.hypercar.carui
 
+import android.view.MotionEvent
 import kotlinx.coroutines.Job
 import org.junit.Assert.*
 import org.junit.Test
@@ -7,7 +8,26 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class MapCardInputStateTest {
-    @Test fun aCardTapCanJoinADoubleTapOnlyOnTheSameBindingAndScreenCycle() {
+    @Test fun keyboardHintToleratesJitterButNotDragPinchOrCancellation() {
+        val state = MapCardInputState()
+        state.bind(Any(), 44, 800, 400)
+        fun tap(action: Int, moveX: Float, upX: Float, pointers: Int = 1): Boolean {
+            val gesture = MapPreview.CardGesture(checkNotNull(state.current), CarTouchPage().snapshot())
+            gesture.trackTap(MotionEvent.ACTION_DOWN, 100f, 50f, 1)
+            gesture.trackTap(action, moveX, 47f, pointers)
+            gesture.trackTap(MotionEvent.ACTION_UP, upX, 50f, 1)
+            return gesture.tap
+        }
+        assertTrue(tap(MotionEvent.ACTION_MOVE, 103f, 100f))
+        assertTrue(tap(MotionEvent.ACTION_MOVE, 90f, 110f))
+        assertFalse(tap(MotionEvent.ACTION_MOVE, 111f, 100f))
+        assertFalse(tap(MotionEvent.ACTION_MOVE, 101f, 89f))
+        assertFalse(tap(MotionEvent.ACTION_POINTER_DOWN, 100f, 100f, 2))
+        assertFalse(tap(MotionEvent.ACTION_MOVE, 100f, 100f, 2))
+        assertFalse(tap(MotionEvent.ACTION_CANCEL, 100f, 100f))
+    }
+
+    @Test fun cardGesturesAreBoundToOneScreenCycle() {
         val card = Any()
         val state = MapCardInputState()
         val page = CarTouchPage()
@@ -16,10 +36,10 @@ class MapCardInputStateTest {
         val first = MapPreview.CardGesture(binding, page.snapshot())
         val second = MapPreview.CardGesture(binding, page.snapshot())
         assertNotSame(first, second)
-        assertTrue(first.sharesTarget(second))
+        assertTrue(state.accepts(binding, first.page, page.snapshot()))
 
         page.advanceScreenCycle()
-        assertFalse(first.sharesTarget(MapPreview.CardGesture(binding, page.snapshot())))
+        assertFalse(state.accepts(binding, second.page, page.snapshot()))
         assertFalse(state.accepts(binding, first.page, page.snapshot()))
     }
     @Test fun autoEngineRebindInvalidatesWriteTicketsEvenWhenTheSameDisplayWasRetained() {

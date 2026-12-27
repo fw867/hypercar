@@ -6,6 +6,121 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MapCompositeCadenceTest {
+    @Test fun delayedListenerCannotReplaceTheOnlyFrameWaitingForTheNextDraw() {
+        val source = ClusterSourceFrame()
+        var latest = 0L
+        fun notifyFrame(callback: Long): Boolean {
+            if (!source.acceptsCallback(callback, latest)) return false
+            latest = callback
+            return true
+        }
+        assertTrue(notifyFrame(0L))
+        val a = source.beginAttachment(100L)
+        assertTrue(notifyFrame(a))
+        val b = source.beginAttachment(200L)
+        // A previously scheduled main draw may still run before B arrives.
+        assertTrue(notifyFrame(a))
+        assertTrue(notifyFrame(b))
+        assertFalse(notifyFrame(a))
+        source.latched(210L, 215L, latest)
+        assertTrue(source.ready)
+        assertFalse(notifyFrame(a))
+        assertTrue(notifyFrame(b))
+        val c = source.beginAttachment(300L)
+        assertFalse(notifyFrame(a))
+        assertTrue(notifyFrame(c))
+        assertFalse(notifyFrame(b))
+        source.latched(310L, 315L, latest)
+        assertTrue(source.ready)
+        source.retire(320L, requireTimestamp = true)
+        assertFalse(notifyFrame(a))
+        assertTrue(notifyFrame(c))
+        source.latched(51_000_000L, 51_000_010L, latest)
+        assertTrue(source.ready)
+    }
+
+    @Test fun queuedPredictedBufferCannotBeReusedAsTheOnlyFrameOfTheNewAttachment() {
+        val source = ClusterSourceFrame()
+        val start = 1_000_000_000L
+        val queued = start + 42_000_000L
+        val old = source.beginAttachment(start - 50_000_000L)
+        val current = source.beginAttachment(start, queued)
+        source.latched(queued, start + 1, old)
+        source.confirmPending(queued, start + 85_000_000L, current)
+        assertFalse(source.ready)
+        // An earlier PTS than the old prediction is valid with a new buffer and listener.
+        source.latched(start + 16_000_000L, start + 86_000_000L, current)
+        assertTrue(source.ready)
+    }
+
+    @Test fun onlyFrameDuringAMapHandoffCanStayStaticWithoutReopeningTheOldCard() {
+        val source = ClusterSourceFrame()
+        var previous = 0L
+        repeat(12) { index ->
+            val start = 1_000_000_000L + 30_000_000L * index
+            val current = source.beginAttachment(start)
+            assertFalse(source.ready)
+            // The previous listener may have been queued with a predicted timestamp.
+            source.latched(start + 20_000_000L, start + 1L, previous)
+            assertFalse(source.ready)
+            source.latched(start - 1L, start + 2L, current)
+            assertFalse(source.ready)
+            val only = start + 16_000_000L
+            source.latched(only, start + 5_000_000L, current)
+            assertTrue(source.ready)
+            // No second latch. A late duplicate cannot withdraw a confirmed image.
+            source.confirmPending(only, start + 25_000_000L, previous)
+            assertTrue(source.readySince(Long.MIN_VALUE))
+            previous = current
+        }
+    }
+
+    @Test fun aPendingDrawCanOnlyBeConfirmedByTheCurrentListenerForTheSameBuffer() {
+        val source = ClusterSourceFrame()
+        val start = 1_000_000_000L
+        val old = source.beginAttachment(start - 100)
+        val current = source.beginAttachment(start)
+        val only = start + 10_000_000L
+        source.latched(only, start - 1, old)
+        source.confirmPending(only, start + 1, old)
+        source.confirmPending(only + 1, start + 2, current)
+        assertFalse(source.ready)
+        source.confirmPending(only, start + 3, current)
+        assertTrue(source.ready)
+
+        val next = source.beginAttachment(start + 4)
+        source.latched(only, start + 5, next) // pre-existing predicted buffer
+        assertFalse(source.ready)
+        val future = start + 100_000_000L
+        source.latched(future, start + 6, next)
+        source.confirmPending(future, future + 1, next)
+        assertFalse(source.ready)
+        source.latched(future + 10, future + 20, current)
+        val replacement = source.beginAttachment(future + 21)
+        source.confirmPending(future + 10, future + 22, replacement)
+        assertFalse(source.ready)
+        source.latched(future + 30, future + 40, replacement)
+        assertTrue(source.ready)
+    }
+
+    @Test fun aReusedMapBridgeRejectsFramesCapturedDuringTheLayoutSwitch() {
+        val source = ClusterSourceFrame()
+        val attached = 1_000_000_000L
+        source.latched(100L, 105L)
+        source.retire(attached, requireTimestamp = true)
+        assertFalse(source.ready)
+        source.latched(attached + 50_000_000L, attached + 80_000_000L)
+        assertFalse(source.ready)
+        val restored = attached + 100_000_000L
+        source.retire(restored, requireTimestamp = true)
+        source.latched(attached + 90_000_000L, restored + 1)
+        assertFalse(source.ready)
+        source.latched(restored + 60_000_000L, restored + 62_000_000L)
+        assertTrue(source.ready)
+        source.latched(attached + 90_000_000L, restored + 100_000_000L)
+        assertFalse(source.ready)
+    }
+
     @Test fun baiduReplanHidesPreviousTextureWithoutStoppingTheMainProjection() {
         val source = ClusterSourceFrame()
         val start = 1_000_000_000L

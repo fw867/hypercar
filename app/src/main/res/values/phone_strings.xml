@@ -383,9 +383,12 @@
     <string name="phone_complete_first">"Complete first: %1$s"</string>
     <string name="phone_screen_ownership_setting">"Manage video with screen ownership (experimental)"</string>
     <string name="phone_screen_ownership_hint">"Start video when the phone owns the main screen. When the head unit takes it back, release video and keep audio. Applies at the next connection."</string>
-    <string name="phone_audio_format">"Audio format"</string>
+    <string name="phone_audio_format">"Audio format (next connection)"</string>
+    <string name="phone_prefer_pcm">"Prefer PCM"</string>
     <string name="phone_prefer_aac">"Prefer AAC"</string>
-    <string name="phone_audio_format_hint">"Automatic uses the tested PCM format. ID9 selects a format based on capabilities. AAC requires advertised head unit support. Changes apply at the next connection."</string>
+    <string name="phone_audio_format_auto_hint">"HyperCar chooses a format based on the head unit profile and supported audio formats."</string>
+    <string name="phone_audio_format_pcm_hint">"Prefer PCM for music. If the head unit lists real-time AAC but no PCM for music playback, HyperCar uses AAC."</string>
+    <string name="phone_audio_format_aac_hint">"Prefer AAC when supported. CarWith matches the source sample rate first."</string>
     <string name="phone_separate_navigation_audio_channel">"Separate navigation audio channel"</string>
     <string name="phone_navigation_audio_hint">"Off by default. Navigation prompts mix with music and temporarily lower its volume. If music goes silent after enabling this option, turn it off and reconnect."</string>
     <string name="phone_just_now">"Just now"</string>

@@ -2,7 +2,9 @@ package io.github.hypercar.carui
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
+import android.os.Build
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -37,7 +39,8 @@ internal object ThemeArchive {
         }
         obj.put("api", 2).put("wallpaper", wall)
         val key = ThemeFormat.hash(obj.toString().toByteArray()).take(20)
-        obj.put("id", "photo_$key").put("version", 1)
+        val prefix = if (theme.pack.classicSplit) "photo_classic_split_" else "photo_"
+        obj.put("id", prefix + key).put("version", 1)
         val name = theme.pack.name.take(27).dropLastWhile { it.isHighSurrogate() }
         obj.put("name", "$name · 📷")
         val json = obj.toString()
@@ -77,6 +80,24 @@ internal object ThemeArchive {
             pos = next
         }
         require(pos == end && entries.size == count && entries.firstKey() == 0)
+        require(entries.values.count { it.name == JSON } == 1)
+        // Validate the complete allocation budget before opening any member.
+        // ZipInputStream stops at a non-entry signature, even before the real directory.
+        var cursor = 0
+        for ((local, entry) in entries) {
+            require(local == cursor && u16(local + 8) == entry.method)
+            val limit = if (entry.name == JSON) ThemeFormat.MAX_PACK else MAX_IMAGE
+            require(entry.size in 1L..limit.toLong() && entry.compressedSize in 1L..MAX_FILE.toLong())
+            // ZipInputStream consumes size for STORED entries, while directory
+            // offsets use compressedSize. Both must end at the same byte.
+            if (entry.method == ZipEntry.STORED) require(entry.compressedSize == entry.size)
+            cursor = local + 30 + u16(local + 26) + u16(local + 28) + entry.compressedSize.toInt()
+            if (u16(local + 6) and 8 != 0) {
+                require(cursor <= start - 12)
+                cursor += if (buffer.getInt(cursor) == 0x08074b50) 16 else 12 // data descriptor
+            }
+        }
+        require(cursor == start)
         return entries.values.toList()
     }
 
@@ -88,9 +109,13 @@ internal object ThemeArchive {
             for (listed in expected) {
                 val entry = requireNotNull(zip.nextEntry)
                 require(entry.name == listed.name && !entry.isDirectory && entry.name !in entries)
-                val limit = if (entry.name == JSON) ThemeFormat.MAX_PACK else MAX_IMAGE
-                require(entry.method == listed.method && listed.size in 1L..limit.toLong())
-                entries[entry.name] = zip.readThemeBytes(limit)
+                require(entry.method == listed.method)
+                // The directory size has been capped. Read once into that bounded
+                // buffer, and still require the stream to end exactly there.
+                val data = ByteArray(listed.size.toInt())
+                java.io.DataInputStream(zip).readFully(data)
+                require(zip.read() == -1)
+                entries[entry.name] = data
                 zip.closeEntry()
                 require(entry.crc == listed.crc && entry.size == listed.size && entry.compressedSize == listed.compressedSize)
             }
@@ -98,12 +123,10 @@ internal object ThemeArchive {
         }
         val data = requireNotNull(entries.remove(JSON))
         val pack = ThemeFormat.parse(data)
-        require(entries.keys == pack.pictures.map { it.name }.toSet())
-        for (ref in pack.pictures) {
-            val asset = entries.getValue(ref.name)
-            checkPicture(ref, asset)
-            validate(ref, asset)
-        }
+        val pictures = pack.pictures
+        require(entries.keys == pictures.map { it.name }.toSet())
+        for (ref in pictures) checkPicture(ref, entries.getValue(ref.name))
+        for (ref in pictures) validate(ref, entries.getValue(ref.name))
         return InstalledTheme(pack, data.decodeToString(), entries)
     }
 
@@ -131,22 +154,37 @@ internal object ThemeArchive {
         require(ref.bytes == bytes.size && ThemeFormat.hash(bytes) == ref.sha256)
     }
 
-    fun decode(data: ByteArray, maxSide: Int, ref: ThemePicture? = null): Bitmap =
-        ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(data))) { decoder, info, _ ->
-            val type = when (info.mimeType) {
-                "image/jpeg" -> setOf("jpg", "jpeg")
-                "image/png" -> setOf("png")
-                "image/webp" -> setOf("webp")
-                else -> error("Unsupported image")
-            }
-            require(!info.isAnimated && (ref == null || ref.name.substringAfterLast('.') in type))
-            val w = info.size.width
-            val h = info.size.height
-            require(w in 1..8192 && h in 1..8192 && w.toLong() * h <= 32_000_000L)
-            val scale = minOf(1f, maxSide.toFloat() / maxOf(w, h))
-            decoder.setTargetSize((w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1))
+    fun decode(data: ByteArray, maxSide: Int, ref: ThemePicture? = null): Bitmap {
+        val limit = if (ref == null) ThemeImages.PHOTO_BYTES else MAX_IMAGE
+        require(data.size in 1..limit)
+        val mime = ThemeImages.checkStillContainer(data)
+        return decodeImage(ImageDecoder.createSource(ByteBuffer.wrap(data)), maxSide, ref?.name, mime)
+    }
+
+    fun decodePhoto(file: File): Bitmap {
+        require(file.length() in 1L..ThemeImages.PHOTO_BYTES.toLong())
+        return decodeImage(ImageDecoder.createSource(file), ThemeImages.MAX_SIDE, file.name, "image/jpeg")
+    }
+
+    private fun decodeImage(source: ImageDecoder.Source, maxSide: Int, name: String?, mime: String): Bitmap {
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            require(info.mimeType == mime)
+            val (w, h) = ThemeImages.target(info.mimeType, info.isAnimated, info.size.width, info.size.height,
+                maxSide, name)
+            decoder.setTargetSize(w, h)
+            decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         }
+        // An Ultra HDR gainmap is a separate allocation excluded from the
+        // bitmap's byte count. Only the SDR image is used for the desktop.
+        if (Build.VERSION.SDK_INT >= 34 && bitmap.hasGainmap()) bitmap.setGainmap(null)
+        if (bitmap.width !in 1..maxSide || bitmap.height !in 1..maxSide ||
+            bitmap.allocationByteCount !in 1..(maxSide * maxSide * 4)) {
+            bitmap.recycle()
+            throw IllegalArgumentException("Decoded image exceeds bitmap budget")
+        }
+        return bitmap
+    }
 
     private fun folder(context: Context) = File(context.noBackupFilesDir, "theme-assets")
     fun read(context: Context, ref: ThemePicture): ByteArray =

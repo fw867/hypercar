@@ -57,8 +57,8 @@ internal class ClusterPixelProbe {
         pending = null
         nextAt = now + 5_000
         val view = layout.view
-        val top = maxOf(view.y, ceil(layout.compassY + layout.compassRadius).toInt() + 1)
-        val end = if (layout.bannerTop > layout.compassY) layout.bannerTop.toInt() else view.bottom
+        val top = if (layout.showGuidanceOverlay) maxOf(view.y, ceil(layout.compassY + layout.compassRadius).toInt() + 1) else view.y
+        val end = if (layout.showGuidanceOverlay && layout.bannerTop > layout.compassY) layout.bannerTop.toInt() else view.bottom
         if (end - top < 4 || view.width !in 1..8192) return null
         val y = top + (end - top) * (row + 1) / 4
         row = (row + 1) % 3

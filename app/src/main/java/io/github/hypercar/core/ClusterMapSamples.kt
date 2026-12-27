@@ -9,6 +9,8 @@ internal class ClusterMapSamples {
     private var pending: Long? = null
     private var clockOffset: Long? = null
     private var lastAcceptedPts = Long.MIN_VALUE
+    // Only the serial sampler calls await(), after successfully submitting a draw.
+    private var submissions = 0L
     @Volatile var discarded = 0L
         private set
 
@@ -33,7 +35,17 @@ internal class ClusterMapSamples {
         ready.offer(bytes)
     }
 
+    // The same AVC encoder backs both paths. Once a GPU draw was submitted,
+    // a timeout or stale result must reach the stream's IDR recovery path:
+    // a second draw could reference the picture the receiver never got.
+    inline fun gpuOrCanvas(gpu: () -> ByteArray?, canvas: () -> ByteArray?): ByteArray? {
+        val before = submissions
+        val result = gpu()
+        return if (result != null || submissions != before) result else canvas()
+    }
+
     fun await(timeoutMs: Long): ByteArray? = try {
+        submissions++
         ready.poll(timeoutMs, TimeUnit.MILLISECONDS)
     } finally {
         clear()

@@ -54,12 +54,14 @@ internal class InstrumentMapCapture private constructor(
 
         fun plan(sourceWidth: Int, sourceHeight: Int, areaWidth: Int, areaHeight: Int,
                  fillBackground: Boolean, fallbackFor: InstrumentMapCapture? = null,
+                 topForHeight: ((Int) -> Int)? = null,
                  leftForWidth: ((Int) -> Int)? = null): InstrumentMapCapture? {
             if (sourceWidth !in 1..MAX_DISPLAY_EDGE || sourceHeight !in 1..MAX_DISPLAY_EDGE) return null
             if (!fillBackground) {
                 if (areaWidth !in 1..LEGACY_WIDTH || areaHeight !in 1..LEGACY_HEIGHT) return null
                 val scale = minOf(areaWidth.toFloat() / sourceWidth, areaHeight.toFloat() / sourceHeight)
                 if (leftForWidth != null && leftForWidth(sourceWidth) != 0) return null
+                if (topForHeight != null && topForHeight(sourceHeight) != 0) return null
                 return InstrumentMapCapture(areaWidth, areaHeight, false, 0, 0, sourceWidth, sourceHeight,
                     scale, areaWidth, areaHeight, fallbackFor)
             }
@@ -68,13 +70,14 @@ internal class InstrumentMapCapture private constructor(
             val cropWidth = (sourceHeight * areaWidth / areaHeight).coerceIn(1, sourceWidth)
             val cropHeight = (sourceWidth * areaHeight / areaWidth).coerceIn(1, sourceHeight)
             val left = leftForWidth?.invoke(cropWidth) ?: ((sourceWidth - cropWidth) / 2)
-            if (left !in 0..sourceWidth - cropWidth) return null
+            val top = topForHeight?.invoke(cropHeight) ?: ((sourceHeight - cropHeight) / 2)
+            if (left !in 0..sourceWidth - cropWidth || top !in 0..sourceHeight - cropHeight) return null
             val scale = minOf(1f, areaWidth.toFloat() / cropWidth, areaHeight.toFloat() / cropHeight,
                 // Bound the shared RGBA buffer even if both displays report very large dimensions.
                 4096f / maxOf(cropWidth, cropHeight), 2160f / minOf(cropWidth, cropHeight))
             val bufferWidth = ceil(cropWidth * scale).toInt().coerceIn(1, areaWidth)
             val bufferHeight = ceil(cropHeight * scale).toInt().coerceIn(1, areaHeight)
-            return InstrumentMapCapture(areaWidth, areaHeight, true, left, (sourceHeight - cropHeight) / 2,
+            return InstrumentMapCapture(areaWidth, areaHeight, true, left, top,
                 cropWidth, cropHeight, scale, bufferWidth, bufferHeight)
         }
     }

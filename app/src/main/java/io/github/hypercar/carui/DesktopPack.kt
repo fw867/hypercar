@@ -24,13 +24,9 @@ internal class SessionTheme {
     @Volatile var active = DesktopSelection()
         private set
 
-    var immersive = false
-        private set
-
-    fun begin(connection: Long, selection: DesktopSelection, immersive: Boolean = false) {
+    fun begin(connection: Long, selection: DesktopSelection) {
         if (ticket == connection) return
         active = selection
-        this.immersive = immersive
         ticket = connection
     }
 }
@@ -68,10 +64,14 @@ internal data class DesktopPack(
     val wallpaper: ThemeWallpaper? = null,
 ) {
     val supportsPortrait get() = widgets[DesktopSlot.MAP]?.portraitBox != null
+    // A native split has no fixed coordinates. Keep API 1 catalogs readable by older clients.
+    // The id selects geometry only, never the theme's source or import permissions.
+    val classicSplit get() = widgets.isEmpty() && (id == "classic_split" || id.startsWith("photo_classic_split_"))
+    val simplifiedEffects = ThemeRenderBudget.exceeds(widgets, illustrations)
 
     fun canCollapse(slot: DesktopSlot, portrait: Boolean = false): Boolean {
         if (slot != DesktopSlot.MUSIC && slot != DesktopSlot.APP) return false
-        val pane = widgets[slot] ?: return true
+        val pane = widgets[slot] ?: return !classicSplit
         return pane.collapseHandle?.visible ?:
             (pane.bounds(portrait).intersect(widgets.getValue(DesktopSlot.MAP).bounds(portrait)) != null)
     }
@@ -85,15 +85,23 @@ internal data class DesktopPack(
     // Keep the standard host layout for legacy themes and tiny receivers. One conversion
     // from normalized coordinates into the actual safe rectangle feeds rendering and input.
     fun resolve(w: Int, h: Int, density: Float): Map<DesktopSlot, DisplayRect> {
-        if (widgets.isEmpty() || w <= 0 || h <= 0 || density <= 0) return emptyMap()
+        if (widgets.isEmpty() || w <= 0 || h <= 0 || !density.isFinite() || density <= 0) return emptyMap()
         val boxes = widgets.mapValues { it.value.rect(w, h) }
         fun fits(slot: DesktopSlot, width: Int, height: Int): Boolean {
             val rect = boxes.getValue(slot)
             return rect.width >= width * density && rect.height >= height * density
         }
-        if (!fits(DesktopSlot.MAP, 270, 155) || !fits(DesktopSlot.MUSIC, 210, 212) ||
+        if (!fits(DesktopSlot.MUSIC, 210, 212) ||
             !fits(DesktopSlot.APP, 200, 164) ||
             !fits(DesktopSlot.DOCK, if (horizontalDock) 240 else 86, if (horizontalDock) 68 else 200)) return emptyMap()
+        val dock = boxes.getValue(DesktopSlot.DOCK)
+        // Only the map can be a full-bleed background behind the Dock.
+        if (boxes.any { (slot, rect) ->
+            slot != DesktopSlot.DOCK && slot != DesktopSlot.MAP && dock.intersect(rect) != null
+        }) return emptyMap()
+        for (pane in listOf(DesktopSlot.MUSIC, DesktopSlot.APP)) {
+            if (boxes.usableMap(density, pane) == null) return emptyMap()
+        }
         return boxes
     }
 }
@@ -121,7 +129,9 @@ internal object ThemeFormat {
 
     private fun JSONObject.only(allowed: Set<String>) = require(keys().asSequence().all { it in allowed })
     private fun JSONObject.text(key: String, limit: Int) = (get(key) as String).also { value ->
-        require(value.isNotBlank() && value.length <= limit && value.none { it.isISOControl() || it in '\u202a'..'\u202e' })
+        require(value.isNotBlank() && value.length <= limit && value.none {
+            it.isISOControl() || it in '\u2028'..'\u202e' || it in '\u2066'..'\u2069'
+        })
     }
     private fun JSONObject.number(key: String, range: IntRange, default: Int? = null) =
         (if (!has(key) && default != null) default else get(key) as Int).also { require(it in range) }
@@ -239,7 +249,7 @@ internal object ThemeFormat {
 
     fun catalog(bytes: ByteArray): List<ThemeListing> {
         require(bytes.size in 1..MAX_INDEX)
-        val root = readThemeJson(bytes)
+        val root = readThemeJson(bytes, catalog = true)
         root.only(setOf("api", "themes"))
         root.number("api", 1..1)
         val list = root.getJSONArray("themes")

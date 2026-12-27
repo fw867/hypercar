@@ -145,6 +145,46 @@ class ThemeMaterialTest {
         }
     }
 
+    @Test fun rejectsUnlistedDataBetweenTheLastEntryAndTheDirectory() {
+        val copy = ThemeArchive.withPictures(theme, listOf(a))
+        val bytes = ThemeArchive.encode(copy) { copy.assets.getValue(it.name) }
+        val order = java.nio.ByteOrder.LITTLE_ENDIAN
+        val start = java.nio.ByteBuffer.wrap(bytes).order(order).getInt(bytes.size - 6)
+        val gap = ByteArray(40)
+        val padded = bytes.copyOfRange(0, start) + gap + bytes.copyOfRange(start, bytes.size)
+        java.nio.ByteBuffer.wrap(padded).order(order).putInt(padded.size - 6, start + gap.size)
+        assertThrows(IllegalArgumentException::class.java) {
+            ThemeArchive.unpack(padded) { _, _ -> fail("unexpected image decode") }
+        }
+    }
+
+    @Test fun storedEntryCannotClaimExtraBytesAfterItsPayload() {
+        val output = ByteArrayOutputStream()
+        ZipOutputStream(output).use { zip ->
+            zip.putNextEntry(ZipEntry("theme.json").apply {
+                method = ZipEntry.STORED
+                size = data.size.toLong()
+                crc = java.util.zip.CRC32().apply { update(data) }.value
+            })
+            zip.write(data)
+            zip.closeEntry()
+        }
+        val valid = output.toByteArray()
+        assertEquals(theme, ThemeArchive.unpack(valid) { _, _ -> fail() })
+        val order = java.nio.ByteOrder.LITTLE_ENDIAN
+        val start = java.nio.ByteBuffer.wrap(valid).order(order).getInt(valid.size - 6)
+        val gap = ByteArray(40)
+        val malformed = valid.copyOfRange(0, start) + gap + valid.copyOfRange(start, valid.size)
+        java.nio.ByteBuffer.wrap(malformed).order(order).apply {
+            putInt(malformed.size - 6, start + gap.size)
+            putInt(18, data.size + gap.size)
+            putInt(start + gap.size + 20, data.size + gap.size)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ThemeArchive.unpack(malformed) { _, _ -> fail() }
+        }
+    }
+
     @Test fun rejectsMissingSwappedOversizedCorruptAndUnlistedEntriesBeforeInstallation() {
         val copy = ThemeArchive.withPictures(theme, listOf(a, b))
         val entries = copy.assets + ("theme.json" to copy.json.toByteArray())
@@ -153,6 +193,11 @@ class ThemeMaterialTest {
         }
         reject(archive(entries - "day.jpg"))
         reject(archive(entries + ("day.jpg" to b)))
+        assertThrows(IllegalArgumentException::class.java) {
+            ThemeArchive.unpack(archive(entries + ("night.jpg" to a))) { _, _ ->
+                fail("both wallpaper digests must be checked before any image decode")
+            }
+        }
         reject(archive(entries + ("../day.jpg" to a)))
         reject(archive(entries + ("theme.json" to ByteArray(32769))))
         reject(archive(entries + ("day.jpg" to ByteArray(ThemeArchive.MAX_IMAGE + 1))))

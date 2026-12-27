@@ -91,4 +91,59 @@ class ProjectionHeartbeatTest {
         assertEquals(4L, lines.single().first)
         assertTrue("elapsed_gap_ms=1500" in lines.single().second)
     }
+
+    @Test fun keeperHeadHandlesUnsignedWrapStopsAndNewLogOrProjectionBaselines() {
+        val checks = session(7).diagnostics
+        assertTrue("keeperDeltaFrames=NA" in checks.progress(1, 10, -10))
+        assertTrue("keeperDeltaFrames=14 keeperIntervalMs=20" in checks.progress(1, 30, 4))
+        assertTrue("keeperDeltaFrames=0" in checks.progress(1, 60, 4))
+        assertTrue("keeperDeltaFrames=NA" in checks.progress(1, 80, 1))
+        assertTrue("keeperDeltaFrames=NA keeperIntervalMs=NA" in checks.progress(2, 90, 8))
+        assertTrue("keeperDeltaFrames=NA" in session(8).diagnostics.progress(2, 105, 12))
+    }
+
+    @Test fun gapEnrichmentIsCoalescedAndStaleProbesCannotPublishAcrossReconnectOrClear() = runTest {
+        val checks = session(7).diagnostics
+        val seen = mutableListOf<String>()
+        val emitted = mutableListOf<String>()
+        var live = true
+        backgroundScope.launch {
+            checks.collect({ live && it == epoch }, { event ->
+                seen += event.reason
+                if (event.reason == "foreground") epoch = 2
+                if (event.reason == "worker") live = false
+                event.reason
+            }, { text, _ -> emitted += text })
+        }
+        fun send(reason: String, at: Long, id: Long? = epoch) {
+            checks.request(reason, at, id)
+            runCurrent()
+        }
+        send("background", 1)
+        send("main", 2000)
+        send("worker", 2020)
+        send("foreground", 2100)
+        send("background", 2200, 1)
+        send("main", 2250, null)
+        send("worker", 2300)
+        send("main", 4000)
+        assertEquals(listOf("background", "main", "foreground", "worker"), seen)
+        assertEquals(listOf("background", "main"), emitted)
+    }
+
+    @Test fun unavailableDiagnosticDoesNotCancelSubsequentProjectionChecks() = runTest {
+        val checks = session(7).diagnostics
+        val emitted = mutableListOf<String>()
+        backgroundScope.launch {
+            checks.collect({ true }, {
+                if (it.reason == "foreground") throw SecurityException()
+                it.reason
+            }, { line, _ -> emitted += line })
+        }
+        checks.request("foreground", 10, 1)
+        runCurrent()
+        checks.request("background", 20, 1)
+        runCurrent()
+        assertEquals(listOf("background"), emitted)
+    }
 }

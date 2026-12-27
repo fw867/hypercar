@@ -1166,15 +1166,20 @@ async fn revoked_phone_endpoint_discards_unread_speaker_pcm() {
 
 #[tokio::test]
 async fn mgu_call_without_control_port_keeps_handset_output_with_advancing_feedback() {
-    mgu_duplex_without_control_port(false).await;
+    mgu_duplex_without_control_port(false, 24_000).await;
 }
 
 #[tokio::test]
 async fn mgu_call_without_control_port_compat_requires_duplex_and_matching_feedback() {
-    mgu_duplex_without_control_port(true).await;
+    mgu_duplex_without_control_port(true, 24_000).await;
 }
 
-async fn mgu_duplex_without_control_port(compat: bool) {
+#[tokio::test]
+async fn mgu_call_without_control_port_compat_keeps_24k_feedback_for_a_16k_phone() {
+    mgu_duplex_without_control_port(true, 16_000).await;
+}
+
+async fn mgu_duplex_without_control_port(compat: bool, phone_rate: u32) {
     let _guard = CALL_AUDIO_TESTS.lock().await;
     let mut fixture = Fixture::with_config(|_, info| {
         let mut formats = info.get("audioFormats").unwrap().as_array().unwrap().clone();
@@ -1183,13 +1188,15 @@ async fn mgu_duplex_without_control_port(compat: bool) {
     }).await;
     let token = call_audio_token().await;
     let (offered, mut phone) = tokio::net::UnixStream::pair().unwrap();
-    assert!(crate::call_audio::offer_with_policy(token, 1, 24_000, offered.into_std().unwrap(), compat));
+    assert!(crate::call_audio::offer_with_policy(token, 1, phone_rate, offered.into_std().unwrap(), compat));
     let (pause, _) = fixture.request("teardown:100").await;
     fixture.ack(&pause, None).await;
     let (setup, body) = fixture.request("setup:100:telephony").await;
-    let mic_port = body.get("streams").unwrap().as_array().unwrap()[0].get("dataPort").unwrap().as_int().unwrap() as u16;
-    let id = body.get("streams").unwrap().as_array().unwrap()[0]
-        .get("streamConnectionID").unwrap().as_int().unwrap();
+    let row = &body.get("streams").unwrap().as_array().unwrap()[0];
+    assert_eq!(row.get("sr").and_then(Value::as_int), Some(24_000));
+    assert_eq!(row.get("spf").and_then(Value::as_int), Some(480));
+    let mic_port = row.get("dataPort").unwrap().as_int().unwrap() as u16;
+    let id = row.get("streamConnectionID").unwrap().as_int().unwrap();
     fixture.ack(&setup, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
         ("type", Value::int(100)), ("dataPort", Value::int(fixture.data.local_addr().unwrap().port().into())),
         ("streamConnectionID", Value::int(id)),
@@ -1197,9 +1204,16 @@ async fn mgu_duplex_without_control_port(compat: bool) {
     let (state, _) = fixture.request("modesChanged").await;
     fixture.ack(&state, None).await;
     assert_eq!(phone.read_u8().await.unwrap(), 1);
-    phone.write_u16(960).await.unwrap();
-    phone.write_all(&123i16.to_le_bytes().repeat(480)).await.unwrap();
+    let phone_frames = phone_rate as usize / 50;
+    let downlink = 123i16.to_le_bytes().repeat(phone_frames);
+    phone.write_u16(downlink.len() as u16).await.unwrap();
+    phone.write_all(&downlink).await.unwrap();
     phone.write_u8(1).await.unwrap();
+    // #532: 16 -> 24 kHz interpolation needs the next block's first sample.
+    // The shell keeps recording after READY without waiting for STARTED_FRAME.
+    if phone_rate == 16_000 {
+        phone.write_all(&downlink).await.unwrap();
+    }
     assert_eq!(phone.read_u16().await.unwrap(), crate::call_audio::STARTED_FRAME);
     let (mut phone_out, mut phone_in) = phone.into_split();
     let pump = tokio::spawn(async move {
@@ -1208,7 +1222,7 @@ async fn mgu_duplex_without_control_port(compat: bool) {
         let mut cadence = tokio::time::interval(Duration::from_millis(20));
         for n in 1u64.. {
             cadence.tick().await;
-            phone_in.write_all(&123i16.to_le_bytes().repeat(480)).await.unwrap();
+            phone_in.write_all(&downlink).await.unwrap();
             let mut packet = vec![0x80, 100, 0, n as u8];
             packet.extend_from_slice(&(n as u32 * 480).to_be_bytes());
             packet.extend_from_slice(&1u32.to_be_bytes());
@@ -1221,13 +1235,16 @@ async fn mgu_duplex_without_control_port(compat: bool) {
     });
     let mut leases = tokio::spawn(async move {
         let mut count = 0;
+        let expected_mic = 321i16.to_le_bytes().repeat(phone_frames);
+        let mut pcm = vec![0; expected_mic.len()];
         loop {
             let len = phone_out.read_u16().await.unwrap();
             if len == crate::call_audio::OUTPUT_RECEIPT_FRAME {
                 return (count, phone_out.read_u64().await.unwrap(), phone_out);
             }
-            assert!(len > 0 && len < 0x8000);
-            phone_out.read_exact(&mut vec![0; len as usize]).await.unwrap();
+            assert_eq!(usize::from(len), expected_mic.len());
+            phone_out.read_exact(&mut pcm).await.unwrap();
+            assert_eq!(pcm, expected_mic);
             count += 1;
         }
     });

@@ -9,6 +9,14 @@ class ClusterPixelProbeTest {
     private val layout = ClusterMapLayout(DisplayRect(0, 0, 1920, 900), DisplayRect(514, 192, 612, 526))
     private val probe = ClusterPixelProbe()
 
+    @Test fun positioningStripDoesNotRestrictDiagnosticsToAnEmptyBottomMargin() {
+        val map = ClusterMapLayout(DisplayRect(416, 120, 1088, 480), DisplayRect(950, 584, 8, 16))
+        assertNull(probe.begin(0, map))
+        val first = checkNotNull(probe.begin(1_000, map))
+        assertEquals(240, first.y)
+        assertEquals(1088, first.width)
+    }
+
     private fun sample(at: Long, source: Int = 0, output: Int? = 0, row: Int = source): String {
         val sample = checkNotNull(probe.begin(at, layout))
         repeat(48) { sample.source.add(0, 0, source) }

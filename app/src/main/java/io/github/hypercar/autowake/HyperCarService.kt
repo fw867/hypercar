@@ -10,6 +10,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import io.github.hypercar.session.AsyncLogcat as Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -62,7 +64,7 @@ class HyperCarService : Service() {
                 .distinctUntilChanged().collect { owner ->
                 val generation = owner?.let {
                     ProjectionHeartbeat.Session(it, HyperCarRepo::diagnosticLogEpoch, HyperCarRepo::logDiagnostic,
-                        onObserved = ::sampleHeartbeatPower)
+                        onObserved = { session, scheduler, at, epoch -> session.diagnostics.request(scheduler, at, epoch) })
                 }
                 val previous = keeperGeneration
                 keeperGeneration = generation
@@ -73,6 +75,12 @@ class HyperCarService : Service() {
                     coroutineScope {
                         launch { generation.main.watch { projectionCurrent(owner, generation) } }
                         launch(Dispatchers.Default) { generation.worker.watch { projectionCurrent(owner, generation) } }
+                        launch(Dispatchers.IO) { collectProjectionState(generation) }
+                        launch {
+                            HyperCarRepo.phoneUiVisibility.drop(1).collect { visible ->
+                                generation.requestState(if (visible) "foreground" else "background")
+                            }
+                        }
                         ProjectionPlayback.withTrackSlot { holdProjectionPlayback(owner, generation) }
                     }
                 } else null
@@ -80,15 +88,26 @@ class HyperCarService : Service() {
         }
     }
 
-    // The gap is already queued. Only enrich it while the original projection is still live.
-    private fun sampleHeartbeatPower(session: ProjectionHeartbeat.Session, scheduler: String, at: Long, epoch: Long) {
-        serviceScope.launch(Dispatchers.IO) {
-            fun current() = projectionCurrent(session.engine, session) && HyperCarRepo.diagnosticLogEpoch() == epoch
-            if (!current()) return@launch
-            val power = io.github.hypercar.session.AudioScheduling.backgroundState(this@HyperCarService)
-            if (current()) HyperCarRepo.logDiagnostic("FREEZE-STATE: engine=${session.engine} scheduler=$scheduler " +
-                "elapsed_ms=$at $power", epoch)
-        }
+    private fun ProjectionHeartbeat.Session.requestState(reason: String) =
+        diagnostics.request(reason, SystemClock.elapsedRealtime(), HyperCarRepo.diagnosticLogEpoch())
+
+    private suspend fun collectProjectionState(session: ProjectionHeartbeat.Session) {
+        session.diagnostics.collect(
+            current = { projectionCurrent(session.engine, session) && HyperCarRepo.diagnosticLogEpoch() == it },
+            read = { event ->
+                val now = SystemClock.elapsedRealtime()
+                val keeper = session.diagnostics.keeperState(event.epoch, now)
+                val pump = HyperCarRepo.projectionPumpState(session.engine, event.epoch)
+                // Ask Android for the active types, not the mask passed to startForeground().
+                val types = runCatching { foregroundServiceType }.getOrNull()
+                val playback = types?.let { it and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK != 0 }
+                val power = io.github.hypercar.session.AudioScheduling.backgroundState(this@HyperCarService)
+                "FREEZE-STATE: engine=${session.engine} scheduler=${event.reason} elapsed_ms=${event.at} " +
+                    "sample_delay_ms=${now - event.at} fgsTypes=${types?.let { "0x${it.toString(16)}" } ?: "NA"} " +
+                    "fgsPlayback=${playback ?: "NA"} $keeper $pump $power"
+            },
+            emit = HyperCarRepo::logDiagnostic,
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -290,6 +309,7 @@ class HyperCarService : Service() {
         if (!projectionCurrent(owner, generation)) return@withContext
         val track = runCatching { ProjectionPlayback.start { projectionCurrent(owner, generation) } }.getOrElse {
             HyperCarRepo.log("KEEPER: 静音音轨启动失败 ${it.javaClass.simpleName}: ${it.message}")
+            generation.requestState("keeper_failed")
             return@withContext
         } ?: return@withContext
         try {
@@ -301,12 +321,16 @@ class HyperCarService : Service() {
                 }
             }
             if (promoted) {
+                generation.diagnostics.track = track
+                generation.requestState("keeper_started")
                 HyperCarRepo.log("KEEPER: 投屏静音音轨已开始")
                 awaitCancellation()
             } else {
+                generation.requestState("keeper_denied")
                 HyperCarRepo.log("KEEPER: 投屏静音音轨未获前台播放类型")
             }
         } finally {
+            generation.diagnostics.track = null
             ProjectionPlayback.releaseAfterForeground(
                 restoreForeground = {
                     withContext(NonCancellable + Dispatchers.Main.immediate) {

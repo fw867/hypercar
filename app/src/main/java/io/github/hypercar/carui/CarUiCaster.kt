@@ -66,8 +66,6 @@ object CarUiCaster {
     @Volatile private var privateHome: LocalHomeOutput? = null
     private val themes = SessionTheme()
     internal val activeDesktop get() = themes.active
-    @Volatile internal var immersiveDesktop = false
-        private set
     private var privateFallbackTicket = -1L
     @Volatile private var displayService: IBinder? = null
     private var cpuLock: PowerManager.WakeLock? = null
@@ -98,6 +96,8 @@ object CarUiCaster {
     internal val usesIndependentOutput: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
+    internal val splitDesktop get() = activeDesktop.pack.usesSplitLayout(usesIndependentOutput)
+    internal fun ownsSplitDesktop(ticket: Long) = lifecycle.isCurrent(ticket) && splitDesktop
     internal val homeRelaunches = HomeRelaunchGate<CarHomeWindow>()
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
     private data class ActivitySample(
@@ -876,7 +876,7 @@ object CarUiCaster {
         val engineToken = if (independentFrameSink == null) RustCoreBridge.nativeVoiceKeyToken() else 0L
         if (!current() || (independentFrameSink == null && engineToken == 0L)) return "会话已停止，取消界面启动"
         synchronized(CarUiSettings) {
-            themes.begin(ticket, CarUiSettings.nextDesktop, CarUiSettings.immersiveDesktop)
+            themes.begin(ticket, CarUiSettings.nextDesktop)
         }
         val browser = browserOwner != null
         val desiredCodec = if (browser) io.github.hypercar.settings.VideoCodec.H264 else SettingsStore.preferredVideoCodec
@@ -958,8 +958,9 @@ object CarUiCaster {
         MapPreview.init(context)
         MapPreview.prepareProjection(ticket, trace, boundService)
         displayService = boundService
-        immersiveDesktop = independentFrameSink == null && themes.immersive
-        val clockDisplay = if (immersiveDesktop && privateFallbackTicket != ticket && current())
+        // Independent receivers keep their own output transport. Both render
+        // paths use the same home composition and the same session theme.
+        val clockDisplay = if (independentFrameSink == null && privateFallbackTicket != ticket && current())
             MapPreview.desktopClockDisplay(ticket, boundService)?.let { id ->
                 context.getSystemService(DisplayManager::class.java)?.getDisplay(id)
             } else null
@@ -1311,7 +1312,6 @@ object CarUiCaster {
             }
         displayId = -1
         displayService = null
-        immersiveDesktop = false
         release("encoder") { caster?.stop() }
         caster = null
         running = false

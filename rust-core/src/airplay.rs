@@ -1044,8 +1044,15 @@ async fn negotiate_connection(
         (m.declaration(),m.screen_generation())
     };
     emit_log(&format!("TIMING: before RECORD {}",p.pipeline.lock().timing.summary()));
-    let media_plan = || media_setup_candidates(&info, &p.audio_codec, nbt_mode,
-        p.id9_screen_bootstrap || mbux_media_compat, p.carwith_media_rate.as_ref());
+    // A retired connection's /info must not authorize a PCM -> AAC fallback.
+    // Keep the existing bootstrap decisions for automatic and AAC-first sessions.
+    let media_info = if p.audio_codec == "pcm" { &auxiliary_info } else { &info };
+    let media_plan = || async {
+        let plan = media_setup_candidates(media_info, &p.audio_codec, nbt_mode,
+            p.id9_screen_bootstrap || mbux_media_compat, p.carwith_media_rate.as_ref()).await;
+        log_pcm_plan(rtsp_id, &p.audio_codec, media_info, &plan);
+        plan
+    };
     let mut audio = None;
     if nbt_mode {
         emit_log("NBT: screen TCP -> audio SETUP -> single RECORD; media waits for activation");
@@ -1165,8 +1172,9 @@ async fn negotiate_connection(
     emit_log(&format!("AUDIO: enabled={} preference={} owner_controller={}", p.enable_audio, p.audio_codec, modes.lock().audio_owned()));
     let mut audio_retries = Vec::new();
     if p.enable_audio && ccnc {
-        emit_log(&format!("HYUNDAI-CCNC: RTSP#{rtsp_id} waiting for audible MEDIA before claim and SETUP candidates={:?}",
-            p.ccnc_media_candidates(&auxiliary_info)));
+        let candidates = p.ccnc_media_candidates(&auxiliary_info);
+        log_pcm_plan(rtsp_id, &p.audio_codec, &auxiliary_info, &candidates);
+        emit_log(&format!("HYUNDAI-CCNC: RTSP#{rtsp_id} waiting for audible MEDIA before claim and SETUP candidates={candidates:?}"));
         let _ = auxiliary_input.buffered_owner.set(channel.buffered_ownership.subscribe());
     } else if p.enable_audio && !nbt_mode {
         let candidates = if let Some(candidates) = idc23_initial_aac {
@@ -3511,10 +3519,10 @@ fn audio_capability_lines(info: &Value) -> Vec<String> {
         let output = f.get("audioOutputFormats").and_then(Value::as_int);
         let input = f.get("audioInputFormats").and_then(Value::as_int);
         let bits = |v: Option<i64>| v.map(|n| format!("0x{n:x}")).unwrap_or_else(|| "unknown".into());
-        let flag = |bit| output.map(|n| (n & bit != 0).to_string()).unwrap_or_else(|| "unknown".into());
-        lines.push(format!("AUDIO-CAPS: [{index}] type={:?} audioType={} output={} input={} mediaOutputFlags: PCM48={} AAC44={} AAC48={}",
+        let flag = |bit| output.filter(|&n| n >= 0).map(|n| (n & bit != 0).to_string()).unwrap_or_else(|| "unknown".into());
+        lines.push(format!("AUDIO-CAPS: [{index}] type={:?} audioType={} output={} input={} mediaOutputFlags: PCM44={} PCM48={} AAC44={} AAC48={}",
             f.get("type").and_then(Value::as_int), f.get("audioType").and_then(Value::as_str).unwrap_or("unknown"),
-            bits(output), bits(input), flag(1 << 15), flag(1 << 22), flag(1 << 23)));
+            bits(output), bits(input), flag(1 << 11), flag(1 << 15), flag(1 << 22), flag(1 << 23)));
     }
     lines
 }
@@ -3678,7 +3686,7 @@ mod id9_tests {
         let lines=audio_capability_lines(&info).join("\n");
         assert!(lines.contains("receiver=MGU-fixture"));
         assert!(lines.contains("type=Some(102) audioType=media output=0x800000"));
-        assert!(lines.contains("PCM48=false AAC44=false AAC48=true"));
+        assert!(lines.contains("PCM44=false PCM48=false AAC44=false AAC48=true"));
         // This is a synthetic capability fixture, not evidence from a real MGU head unit.
     }
     #[test]
@@ -4802,8 +4810,8 @@ mod display_size_tests {
         let aac_only=info(vec![format(102,"media",1<<23)]);
         assert_eq!(audio_candidates(&aac_only,"auto",false),vec![AudioCodec::Aac,AudioCodec::Pcm]);
         assert_eq!(audio_candidates(&aac_only,"auto",true),vec![AudioCodec::Aac]);
-        assert_eq!(audio_candidates(&aac_only,"pcm",false),vec![AudioCodec::Pcm]);
-        assert_eq!(audio_candidates(&aac_only,"pcm",true),vec![]);
+        assert_eq!(audio_candidates(&aac_only,"pcm",false),vec![AudioCodec::Aac]);
+        assert_eq!(audio_candidates(&aac_only,"pcm",true),vec![AudioCodec::Aac]);
         assert_eq!(audio_candidates(&aac_only,"aac",false),vec![AudioCodec::Aac,AudioCodec::Pcm]);
         assert_eq!(audio_candidates(&info(vec![format(102,"telephony",1<<23)]),"auto",true),vec![]);
         assert_eq!(audio_candidates(&info(vec![format(100,"media",1<<23)]),"auto",true),vec![]);
@@ -6650,7 +6658,9 @@ async fn media_setup_candidates(info: &Value, preference: &str, nbt: bool, stric
     } else {
         vec![AudioCodec::Pcm, AudioCodec::Pcm441, AudioCodec::Aac, AudioCodec::Aac441]
     };
-    declared.retain(|codec| (preference != "pcm" || codec.stream_type() == 100) && declares_media(info,*codec));
+    // A source-rate match may reorder the eligible formats, never reintroduce
+    // a format eliminated by the user's preference or an undeclared PCM probe.
+    declared.retain(|codec| defaults.contains(codec) && declares_media(info,*codec));
     let mut source = source.clone();
     let mut rate = *source.borrow_and_update();
     if rate.is_none() && declared.iter().any(|c| c.rate()==44100) && declared.iter().any(|c| c.rate()==48000) {
@@ -6668,12 +6678,33 @@ async fn media_setup_candidates(info: &Value, preference: &str, nbt: bool, stric
     emit_log(&format!("AUDIO: CarWith MEDIA_INIT={rate:?}Hz media SETUP candidates={plan:?}"));
     plan
 }
-fn nbt_audio_candidates(info: &Value, preference: &str) -> Vec<AudioCodec> {
-    let candidates = if preference=="pcm" { vec![AudioCodec::Pcm,AudioCodec::Pcm441] }
-        else {vec![AudioCodec::Aac441,AudioCodec::Aac,AudioCodec::Pcm,AudioCodec::Pcm441]};
-    let mut plan: Vec<_> = candidates.into_iter().filter(|codec| declares_media(info, *codec)).collect();
+fn declared_realtime_candidates(info: &Value, preference: &str, order: [AudioCodec; 4]) -> Vec<AudioCodec> {
+    let mut plan: Vec<_> = order.into_iter().filter(|&codec| declares_media(info, codec)).collect();
+    // #533: only a missing PCM capability permits AAC. A rejected or timed-out
+    // PCM SETUP does not mean that the receiver lacks PCM support.
+    if preference == "pcm" && plan.iter().any(|codec| codec.stream_type() == 100) {
+        plan.retain(|codec| codec.stream_type() == 100);
+    }
     order_media_roles(info, preference, &mut plan);
     plan
+}
+
+fn nbt_audio_candidates(info: &Value, preference: &str) -> Vec<AudioCodec> {
+    use AudioCodec::*;
+    declared_realtime_candidates(info, preference, [Aac441, Aac, Pcm, Pcm441])
+}
+
+fn log_pcm_plan(rtsp: u64, preference: &str, info: &Value, plan: &[AudioCodec]) {
+    if preference != "pcm" { return; }
+    use AudioCodec::*;
+    let reason = match plan.first() {
+        Some(Aac | Aac441) => "pcm_not_declared_fallback_aac",
+        Some(codec) if declares_media(info, *codec) => "pcm_declared",
+        Some(_) => "legacy_pcm_probe",
+        None => "no_declared_realtime_media",
+    };
+    emit_log(&format!("AUDIO-PLAN: RTSP#{rtsp} preference=pcm reason={reason} PCM44={} PCM48={} AAC44={} AAC48={} candidates={plan:?}",
+        declares_media(info, Pcm441), declares_media(info, Pcm), declares_media(info, Aac441), declares_media(info, Aac)));
 }
 
 #[cfg(test)]
@@ -6684,6 +6715,63 @@ mod capability_audio_selection_tests {
         Value::dict(vec![("type",Value::int(kind)),("audioType",Value::str(role)),(direction,Value::int(bits))])
     }
     fn info(formats: Vec<Value>) -> Value { Value::dict(vec![("audioFormats",Value::array(formats))]) }
+
+    #[tokio::test]
+    async fn pcm_preference_id6_uses_only_advertised_aac441_before_record() {
+        use AudioCodec::*;
+        // G38-NBTEvo-0716 (#533). The type 100 rows advertise no stereo PCM.
+        let caps = info(vec![
+            format(100, "default", "audioOutputFormats", 0xc000000),
+            format(101, "default", "audioOutputFormats", 0x1000000),
+            format(102, "media", "audioOutputFormats", 0x400000),
+            format(100, "telephony", "audioOutputFormats", 0xc000000),
+            format(100, "speechRecognition", "audioOutputFormats", 0x8000000),
+            format(100, "alert", "audioOutputFormats", 0x1000000),
+        ]);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        for preference in ["pcm", "auto", "aac"] {
+            assert_eq!(nbt_audio_candidates(&caps, preference), [Aac441]);
+            assert_eq!(media_setup_candidates(&caps, preference, true, false, Some(&rx)).await, [Aac441]);
+        }
+        tx.send_replace(Some(48000));
+        assert_eq!(media_setup_candidates(&caps, "pcm", true, false, Some(&rx)).await, [Aac441]);
+    }
+
+    #[tokio::test]
+    async fn pcm_preference_keeps_declared_pcm_and_ranks_only_eligible_carwith_rates() {
+        use AudioCodec::*;
+        let aac = format(102, "media", "audioOutputFormats", (1<<22) | (1<<23));
+        let dual = info(vec![aac.clone()]);
+        let mixed = info(vec![aac, format(100, "default", "audioOutputFormats", 1<<11)]);
+        let (tx, rx) = tokio::sync::watch::channel(Some(48000));
+        for (nbt, strict) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(media_setup_candidates(&dual, "pcm", nbt, strict, None).await,
+                if nbt { [Aac441, Aac] } else { [Aac, Aac441] });
+            tx.send_replace(Some(48000));
+            assert_eq!(media_setup_candidates(&dual, "pcm", nbt, strict, Some(&rx)).await, [Aac, Aac441]);
+            let expected = if nbt || strict { vec![Pcm441] } else { vec![Pcm441, Pcm] };
+            assert_eq!(media_setup_candidates(&mixed, "pcm", nbt, strict, Some(&rx)).await, expected);
+            tx.send_replace(Some(44100));
+            assert_eq!(media_setup_candidates(&dual, "pcm", nbt, strict, Some(&rx)).await, [Aac441, Aac]);
+        }
+    }
+
+    #[test]
+    fn pcm_preference_does_not_infer_aac_from_unrelated_or_missing_outputs() {
+        use AudioCodec::*;
+        let invalid = info(vec![
+            format(102, "media", "audioInputFormats", 1<<22),
+            format(102, "telephony", "audioOutputFormats", 1<<23),
+            format(102, "media", "audioOutputFormats", -1),
+            format(103, "media", "audioOutputFormats", 1<<23),
+            format(100, "media", "audioOutputFormats", 1<<22),
+        ]);
+        for caps in [invalid, info(vec![]), Value::dict(vec![])] {
+            assert!(nbt_audio_candidates(&caps, "pcm").is_empty());
+            assert!(audio_candidates(&caps, "pcm", true).is_empty());
+            assert_eq!(audio_candidates(&caps, "pcm", false), [Pcm]);
+        }
+    }
 
     #[test]
     fn ccnc_only_overrides_requested_main_screen_keep_alive_body() {
@@ -6724,6 +6812,8 @@ mod capability_audio_selection_tests {
         assert_eq!(p.ccnc_media_candidates(&pcm), vec![AudioCodec::Pcm]);
         p.audio_codec = "pcm".into();
         assert_eq!(p.ccnc_media_candidates(&formats), vec![AudioCodec::Pcm]);
+        assert_eq!(p.ccnc_media_candidates(&info(vec![format(102, "media", "audioOutputFormats", 1<<22)])),
+            [AudioCodec::Aac441]);
         p.desktop_receiver = true;
         assert!(!p.ccnc_startup());
     }
@@ -7016,17 +7106,16 @@ mod capability_audio_selection_tests {
 }
 fn audio_candidates(info: &Value, preference: &str, strict: bool) -> Vec<AudioCodec> {
     use AudioCodec::*;
-    let ordered: &[_] = match preference {
-        "pcm" => &[Pcm, Pcm441],
-        "aac" => &[Aac, Aac441, Pcm, Pcm441],
-        _ => &[Pcm, Aac, Pcm441, Aac441],
+    let ordered = match preference {
+        "aac" => [Aac, Aac441, Pcm, Pcm441],
+        _ => [Pcm, Aac, Pcm441, Aac441],
     };
-    let mut candidates: Vec<_> = ordered.iter().copied().filter(|&codec| declares_media(info, codec)).collect();
+    let mut candidates = declared_realtime_candidates(info, preference, ordered);
     // Some older receivers accept PCM48 SETUP even without a matching /info row.
-    if !strict && !candidates.contains(&Pcm) {
+    let aac_fallback = preference == "pcm" && matches!(candidates.first(), Some(Aac | Aac441));
+    if !strict && !aac_fallback && !candidates.contains(&Pcm) {
         candidates.push(Pcm);
     }
-    order_media_roles(info, preference, &mut candidates);
     candidates
 }
 fn audio_latency_entries<'a>(info: &'a Value, stream_type: i64, audio_type: &'a str) -> impl Iterator<Item = &'a Value> {
@@ -7700,9 +7789,6 @@ pub(crate) async fn negotiate_realtime_audio(
         if let Some(socket) = sync.as_ref().or_else(|| listening.as_ref().map(|(socket, _)| socket)) {
             crate::traffic_qos::configure_audio(socket, "media_rtcp", false, channel.trace_id(), conn_id);
         }
-        emit_log(&format!(
-            "AIRPLAY: ✓ 音频流就绪 data={data_port} control={control_port}（{codec:?} {}Hz/SPF{}）", codec.rate(), codec.spf()
-        ));
         let mut out = match encoder { Some(encoder) => AudioOut::new_aac(udp, sync, key, encoder), None => AudioOut::new_pcm(udp, sync, key, codec.rate()) };
         if let Err(error) = out.offload_aac(&channel.buffered_ownership) {
             emit_log(&format!("AUDIO: AAC worker unavailable: {error}"));
@@ -7728,6 +7814,10 @@ pub(crate) async fn negotiate_realtime_audio(
         if p.head_unit_profile == "bmw_id9" {
             out.observe_id9_resume(channel.audio_unborrow_generation.clone());
         }
+        emit_log(&format!(
+            "AIRPLAY: ✓ 音频流就绪 data={data_port} control={control_port}（{codec:?} {}Hz/SPF{}） RTSP#{} preference={} type={}",
+            codec.rate(), codec.spf(), channel.trace_id(), p.audio_codec, codec.stream_type()
+        ));
         Some(out)
     }.await;
     let output = result.ok_or(allocation_error)?;

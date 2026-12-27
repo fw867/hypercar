@@ -28,8 +28,41 @@ internal class AudioScheduling(private val current: (attempt: Long, engine: Long
 
     private val pending = Channel<Pair<String, Long>>(Channel.CONFLATED)
 
+    // One writer (writeBatch). A retired window invalidates the TID even when the
+    // periodic consumer is still waiting for /proc. Never scan other threads.
+    private class Window(val line: String, val epoch: Long, val at: Long)
+    @Volatile private var latest: Window? = null
+
     fun offer(line: String, epoch: Long = 0) {
-        if (line.startsWith(PACING) && " reason=periodic " in line && isCurrent(line)) pending.trySend(line to epoch)
+        if (!line.startsWith(PACING) || !isCurrent(line)) return
+        val reason = line.field("reason")
+        if (reason != "periodic" && reason != "retired") return
+        val at = line.field("monoNs").toLongOrNull()?.takeIf { it > 0 } ?: return
+        val old = latest
+        if (old != null && old.epoch == epoch && old.at > at && isCurrent(old.line)) return
+        latest = Window(line, epoch, at)
+        if (reason == "periodic") pending.trySend(line to epoch)
+    }
+
+    // Visibility and heartbeat samples happen between the five-second pacing windows.
+    // Read fresh totals on IO, separately from observe()'s per-window delta baseline.
+    fun pumpState(engine: Long, epoch: Long, now: Long = System.nanoTime(), read: (Int) -> Stats? = ::readThread): String {
+        val window = latest?.takeIf { it.epoch == epoch && it.line.field("engine").toLongOrNull() == engine &&
+            isCurrent(it.line) } ?: return "pump=no_window"
+        val line = window.line
+        if (line.field("reason") == "retired") return "pump=retired"
+        val age = now - window.at
+        if (age !in 0..10_000_000_000L) return "pump=stale pumpAgeMs=${age / 1_000_000}"
+        val tid = line.field("pumpTid").toIntOrNull()?.takeIf { it > 0 } ?: line.peak("wake", window.at)?.first
+            ?: return "pump=no_tid"
+        val stats = read(tid) ?: return "pump=unreadable"
+        if (latest !== window || !isCurrent(line)) return "pump=window_changed"
+        if (stats.comm == null) return "pump=comm_unavailable"
+        if (stats.comm != "hypercar-audio") return "pump=tid_reused"
+        return "pump=live pumpAgeMs=${age / 1_000_000} tid=$tid nice=${stats.nice ?: "NA"} group=${stats.group} " +
+            "cpuTotalMs=${stats.cpuNs?.div(1_000_000) ?: "NA"} waitTotalMs=${stats.waitNs?.div(1_000_000) ?: "NA"}" +
+            (if (stats.cpuNs == null || stats.waitNs == null) " schedstat=unavailable" else "") +
+            (if (stats.group == "NA") " cpuset=unavailable" else "")
     }
 
     fun isCurrent(line: String): Boolean = current(line.field("attempt").toLongOrNull() ?: 0,
@@ -54,6 +87,8 @@ internal class AudioScheduling(private val current: (attempt: Long, engine: Long
 
     fun observe(line: String, now: Long, epoch: Long = 0, read: (Int) -> Stats? = ::readThread): String? {
         if (!line.startsWith(PACING) || " reason=periodic " !in line || !isCurrent(line)) return null
+        val window = latest
+        if (window != null && (window.line != line || window.epoch != epoch)) return null
         val at = line.field("monoNs").toLongOrNull() ?: return null
         val stream = line.field("streamConnectionID").takeIf { it.toULongOrNull() != null } ?: return null
         val scope = line.substringAfter(" attempt=", "").let { if (it.isEmpty()) "" else " attempt=$it" }
@@ -68,7 +103,7 @@ internal class AudioScheduling(private val current: (attempt: Long, engine: Long
         }
         val pump = sample("wake", "hypercar-audio") ?: return null
         val aac = sample("aac", "hypercar-aac", pump.tid)
-        if (!isCurrent(line)) return null
+        if (window !== latest || !isCurrent(line)) return null
         val previous = pump.previous(lastPump, now)
         val oldAac = aac?.previous(lastAac, now)
         lastPump = pump
@@ -91,9 +126,9 @@ internal class AudioScheduling(private val current: (attempt: Long, engine: Long
         val task = File("/proc/self/task/$tid")
         fun read(name: String) = runCatching { File(task, name).readText().trim() }.getOrNull()
         val comm = read("comm")
-        val stat = read("schedstat")?.split(' ')
+        val stat = read("schedstat")?.split(whitespace)
         val cpuset = read("cpuset") ?: read("cgroup")?.lineSequence()?.firstOrNull { ":cpuset:" in it }
-        val group = cpuset?.substringAfterLast('/')?.takeIf { it in groups } ?: "NA"
+        val group = cpuset?.substringAfterLast('/')?.let { if (it in groups) it else "other" } ?: "NA"
         return Stats(runCatching { Process.getThreadPriority(tid) }.getOrNull(), group,
             stat?.getOrNull(0)?.toLongOrNull(), stat?.getOrNull(1)?.toLongOrNull(), comm)
     }
@@ -128,6 +163,7 @@ internal class AudioScheduling(private val current: (attempt: Long, engine: Long
                 "aacTid=${aac?.first ?: "NA"} aacPeakMs=${aac?.second ?: "NA"}"
         }
 
+        private val whitespace = Regex("""\s+""")
         private val groups = setOf("top-app", "foreground", "background", "restricted", "system-background", "audio-app")
 
         // Sampled after a stall. This describes recovery conditions, not proof of an OS freeze.

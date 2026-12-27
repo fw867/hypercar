@@ -36,11 +36,15 @@ import io.github.hypercar.carui.DesktopAlbum
 import io.github.hypercar.carui.PersonalWallpaper
 import io.github.hypercar.carui.PanelPaint
 import io.github.hypercar.carui.brush
+import io.github.hypercar.carui.panelTint
 import io.github.hypercar.carui.previewWallpaper
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.IntOffset
 import io.github.hypercar.carui.DesktopPack
+import io.github.hypercar.carui.ThemeLibrary
+import io.github.hypercar.carui.ThemeSource
+import io.github.hypercar.carui.forRendering
 import io.github.hypercar.carui.DesktopSlot
 import io.github.hypercar.carui.GtDial
 import io.github.hypercar.carui.drawCompassDial
@@ -61,8 +65,10 @@ import io.github.hypercar.ui.theme.LocalAppPalette
 import io.github.hypercar.ui.theme.TextSecondary
 
 @Composable
-internal fun DesktopPack.storeTitle(): String = when {
+internal fun DesktopPack.storeTitle(source: ThemeSource): String = when {
+    source != ThemeSource.BUNDLED -> name
     id == style.id -> stringResource(style.label)
+    id == "classic_split" -> stringResource(R.string.theme_classic_split)
     id == "aurora" -> stringResource(R.string.theme_aurora)
     id == "lagoon" -> stringResource(R.string.theme_lagoon)
     id == "gt" -> stringResource(R.string.theme_gt)
@@ -74,8 +80,9 @@ internal fun DesktopPack.storeTitle(): String = when {
 internal fun DesktopThemeStore() {
     val current = CarUiSettings.desktopPack
     val style = CarUiSettings.desktopStyle
+    val shelf by ThemeLibrary.shelf.collectAsState()
     var open by rememberSaveable { mutableStateOf(false) }
-    SettingsSelectionRow(current?.storeTitle() ?: stringResource(style.label), { open = true },
+    SettingsSelectionRow(current?.storeTitle(shelf.sourceOf(current)) ?: stringResource(style.label), { open = true },
         caption = stringResource(R.string.car_theme_store)) {
         Icon(Icons.Rounded.Palette, null, tint = (current?.palette(LocalAppPalette.current.dark)
             ?: style.palette(LocalAppPalette.current.dark)).accent)
@@ -144,36 +151,41 @@ internal fun AlbumPicker() {
 }
 
 /** 360 x 150 logical preview. The same driving arrangement controls the actual desktop. */
-internal class DesktopPreviewLayout(layout: CarHomeArrangement, immersive: Boolean) {
+internal class DesktopPreviewLayout(layout: CarHomeArrangement, split: Boolean) {
     val bottom = layout.dockEdge == CarDockEdge.BOTTOM
     val dockRight = layout.dockEdge == CarDockEdge.RIGHT
     private val left = if (bottom || dockRight) 0f else 36f
     private val right = if (dockRight) 324f else 360f
     val height = if (bottom) 118f else 150f
-    val playerWidth = if (immersive) 98f else 109f
-    val cardWidth = playerWidth * height / 150f
+    val cardWidth = if (split) 360f * .25f else 98f * height / 150f
+    val playerWidth = cardWidth * 150f / height
     val cardLeft = if (layout.mapOnRight) left + 7f else right - cardWidth - 7f
-    val mapLeft = if (immersive) left else if (layout.mapOnRight) cardLeft + cardWidth + 7f else left + 7f
-    val mapRight = if (immersive) right else if (layout.mapOnRight) right - 7f else cardLeft - 7f
+    val mapLeft = if (!split) left else if (layout.mapOnRight) cardLeft + cardWidth + 7f else left + 7f
+    val mapRight = if (!split) right else if (layout.mapOnRight) right - 7f else cardLeft - 7f
 }
 
 /** Synthetic route and album. No live map, media session or extra virtual display. */
 @Composable
-internal fun DesktopPreview(pack: DesktopPack, night: Boolean, immersive: Boolean,
-    pending: Map<String, ByteArray> = emptyMap()) {
+internal fun DesktopPreview(source: DesktopPack, night: Boolean,
+    pending: Map<String, ByteArray> = emptyMap(), compact: Boolean = false) {
+    val pack = remember(source) { source.forRendering() }
+    val custom = remember(pack) {
+        if (pack.supportsPortrait) pack.resolve(540, 960, 1f).isNotEmpty()
+        else pack.resolve(1280, 480, 1f).isNotEmpty()
+    }
     val style = pack.style
     val colors = pack.palette(night)
     val display by CarDisplayLayout.state.collectAsState()
     val layout = CarUiSettings.drivingMode.arrangement(display)
-    val preview = remember(layout, immersive) { DesktopPreviewLayout(layout, immersive) }
-    val drawings = pack.illustrations.map { rememberDrawing(it) }
+    val preview = remember(layout, pack.classicSplit) { DesktopPreviewLayout(layout, pack.classicSplit) }
+    val drawings = if (custom) pack.illustrations.map { rememberDrawing(it) } else emptyList()
     val dial = remember(pack, night) { if (pack.widgets.values.any { it.gtDial }) GtDial(night) else null }
     val icons = listOf(colors.accent, Color(0xFF2DAA89), Color(0xFFEA6C50), Color(0xFF517DFF), colors.ink)
-    val portrait = pack.supportsPortrait
+    val portrait = custom && pack.supportsPortrait
     val canvasW = if (portrait) 180 else 360
     val canvasH = if (portrait) 320 else 150
     val wall = pack.wallpaper?.layer(night)
-    val bitmap = previewWallpaper(wall, pending)
+    val bitmap = previewWallpaper(wall, pending, if (compact) 256 else 480)
     val image = remember(bitmap) { bitmap?.asImageBitmap() }
     val frame = if (portrait) Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 194.dp) else Modifier
     Canvas(frame.fillMaxWidth().aspectRatio(canvasW.toFloat() / canvasH).clip(RoundedCornerShape(16.dp)).background(colors.background)) {
@@ -187,7 +199,7 @@ internal fun DesktopPreview(pack: DesktopPack, night: Boolean, immersive: Boolea
                 drawImage(image, dstOffset = IntOffset((canvasW - w) / 2, (canvasH - h) / 2), dstSize = IntSize(w, h))
             }
             if (wall != null) drawRect(if (night) Color.Black.copy(.22f) else Color.White.copy(.10f), size = area)
-            if (pack.widgets.isNotEmpty()) {
+            if (custom) {
                 pack.illustrations.forEachIndexed { i, art ->
                     val rect = art.panel.rect(canvasW, canvasH)
                     inset(rect.x.toFloat(), rect.y.toFloat(), size.width - rect.right, size.height - rect.bottom) {
@@ -196,9 +208,7 @@ internal fun DesktopPreview(pack: DesktopPack, night: Boolean, immersive: Boolea
                         val material = panel.material?.let { PanelPaint(it, size, night, panel.radius, .29f) }
                         if (material != null) material.behind(this)
                         else if (panel.finish != PanelFinish.CLEAR) {
-                            val tint = if (night) panel.night else panel.day
-                            drawRoundRect(tint.copy(if (panel.finish == PanelFinish.SOLID) 1f else panel.opacity / 100f),
-                                cornerRadius = corner)
+                            drawRoundRect(panel.panelTint(night), cornerRadius = corner)
                         }
                         drawIllustration(art, drawings[i], night)
                         if (material != null) material.rim(this)
@@ -216,7 +226,7 @@ internal fun DesktopPreview(pack: DesktopPack, night: Boolean, immersive: Boolea
                     Brush.linearGradient(listOf(Color.White, Color(0xFFA4E3FF), Color(0xFFB298FF))),
                     Offset(x, y), Size(w, h), corner, style = Stroke(1.4f))
             }
-            val inset = if (immersive) 0f else 7f
+            val inset = if (pack.classicSplit) 7f else 0f
             clipRect(preview.mapLeft, inset, preview.mapRight, preview.height - inset) {
                 val routeCenter = (preview.mapLeft + preview.mapRight) / 2
                 previewRoute(night, routeCenter, preview.height)
@@ -231,6 +241,12 @@ internal fun DesktopPreview(pack: DesktopPack, night: Boolean, immersive: Boolea
                 drawCircle(Color.White, 3f, p, style = Stroke(1.5f))
             }
             panel(preview.cardLeft, 7f, preview.cardWidth, preview.height - 14f, colors.panel, radius)
+            if (pack.classicSplit) {
+                val grip = if (layout.mapOnRight) preview.mapLeft - 3.5f else preview.mapRight + 3.5f
+                val mid = preview.height / 2f
+                drawLine(colors.ink.copy(alpha = .62f), Offset(grip, mid - 9f), Offset(grip, mid + 9f),
+                    1.8f, StrokeCap.Round)
+            }
             translate(left = preview.cardLeft) {
                 scale(preview.height / 150f, pivot = Offset.Zero) {
                     previewPlayer(style, night, preview.playerWidth, pack)
@@ -274,16 +290,10 @@ private fun DrawScope.previewWidgets(pack: DesktopPack, night: Boolean, instrume
         val h = rect.height.toFloat()
         translate(rect.x.toFloat(), rect.y.toFloat()) {
             clipRect(0f, 0f, w, h) {
-                val tint = if (night) widget.night else widget.day
                 val corner = CornerRadius(widget.radius * .29f)
-                val alpha = when (widget.finish) {
-                    PanelFinish.CLEAR -> 0f
-                    PanelFinish.SOLID -> 1f
-                    else -> widget.opacity / 100f
-                }
                 val material = widget.material?.let { PanelPaint(it, Size(w, h), night, widget.radius, .29f) }
                 if (material != null) material.behind(this)
-                else drawRoundRect(tint.copy(alpha), size = Size(w, h), cornerRadius = corner)
+                else drawRoundRect(widget.panelTint(night), size = Size(w, h), cornerRadius = corner)
                 if (widget.gtDial && instrument != null) {
                     instrument.draw(this, w, h, slot, if (slot == DesktopSlot.SPEED) 68 else 45, widget.font)
                 } else when (slot) {

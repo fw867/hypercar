@@ -268,9 +268,30 @@ pub(crate) struct CarLinkContinuity {
     scope: Option<CarLinkScope>,
     last_packet: Option<std::time::Instant>,
     heard_signal: bool,
+    last_music: Option<Instant>,
+    burst: Option<MediaBurst>,
     window_start_ns: u64,
     window: CarLinkWindow,
 }
+
+// The external MEDIA socket can deliver seconds of old music with fresh receive
+// times after a process stall. Track only the brief catch-up after a source gap.
+struct MediaBurst {
+    start: Instant,
+    last_growth: Instant,
+    peak_excess_us: u64,
+    growth_base_us: u64,
+    packets: usize,
+    frames: usize,
+    source_rate: u32,
+    gap: Duration,
+}
+
+const MEDIA_GAP: Duration = Duration::from_secs(1);
+const MEDIA_OBSERVATION: Duration = Duration::from_millis(500);
+const BURST_SETTLE: Duration = Duration::from_millis(60);
+// A normal packet may move slightly either side of its nominal arrival time.
+const BURST_GROWTH_US: u64 = 20_000;
 
 #[derive(Default)]
 struct CarLinkWindow {
@@ -283,21 +304,36 @@ struct CarLinkWindow {
     gaps_over_80ms: u64,
     zero_fill_ticks: u64,
     zero_fill_frames: u64,
+    catch_up_events: u64,
+    catch_up_frames: u64,
+    catch_up_gap_ms: u64,
 }
 
 impl CarLinkContinuity {
-    pub fn set_lane(&mut self, lane: u64, active: bool) {
+    /// Report only transitions that retire queued music. A repeated INIT or
+    /// RESUME on the current socket must not discard its first samples.
+    pub fn set_lane(&mut self, lane: u64, active: bool) -> bool {
         if lane >= self.lane && (lane, active) != (self.lane, self.active) {
+            let retire = self.has_lane() && (lane != self.lane || !active);
             self.lane = lane;
             self.active = active;
             self.select(None, 0);
+            return retire;
         }
+        false
     }
+
+    pub fn has_lane(&self) -> bool { self.lane != 0 }
 
     pub fn active(&self) -> bool { self.active }
 
-    pub fn accepts_lane(&mut self, lane: u64) -> bool {
-        if lane > self.lane { self.set_lane(lane, true); }
+    pub fn retired_lane(&self, lane: u64) -> bool { lane < self.lane }
+
+    pub fn observe_lane(&mut self, lane: u64, paused: bool) -> bool {
+        lane > self.lane && self.set_lane(lane, !paused)
+    }
+
+    pub fn accepts_lane(&self, lane: u64) -> bool {
         self.active && self.lane == lane
     }
 
@@ -306,9 +342,96 @@ impl CarLinkContinuity {
             self.scope = scope;
             self.last_packet = None;
             self.heard_signal = false;
+            self.last_music = None;
+            self.burst = None;
             self.window = CarLinkWindow::default();
             self.window_start_ns = now_ns;
         }
+    }
+
+    /// Only the external music service has a socket read clock. A TTS alias,
+    /// paused lane or ineligible format cannot supply a music baseline.
+    pub fn observe_music(&mut self, at: Instant, intake: Instant, music_rate: Option<u32>, fresh_frames: usize, signal: bool) {
+        let Some(source_rate) = music_rate else {
+            self.last_music = None;
+            self.burst = None;
+            return;
+        };
+        // A dropped packet cannot shorten the gap to the next live read.
+        if fresh_frames == 0 { return; }
+        let previous = self.last_music;
+        if previous.is_some_and(|last| last > at) {
+            self.burst = None;
+            return;
+        }
+        if previous.is_some() || signal { self.last_music = Some(at); }
+        let Some(last) = previous else { return; };
+        let gap = at - last;
+        if gap >= MEDIA_GAP {
+            self.burst = Some(MediaBurst { start: at, last_growth: intake, peak_excess_us: 0,
+                growth_base_us: 0, packets: 0, frames: 0, source_rate, gap });
+        }
+        let Some(burst) = self.burst.as_mut() else { return; };
+        let elapsed = at.saturating_duration_since(burst.start);
+        if source_rate != burst.source_rate || elapsed > MEDIA_OBSERVATION {
+            self.burst = None;
+        } else if signal {
+            // Silence occupies the socket but cannot prove that music was replayed.
+            burst.frames += fresh_frames;
+            burst.packets += 1;
+            // Measure coverage exactly in the source clock. For settling, a
+            // new wave can grow from a local low without setting a new peak.
+            let duration_us = burst.frames as u64 * 1_000_000 / u64::from(source_rate);
+            let excess_us = duration_us.saturating_sub(elapsed.as_micros() as u64);
+            burst.peak_excess_us = burst.peak_excess_us.max(excess_us);
+            burst.growth_base_us = burst.growth_base_us.min(excess_us);
+            if excess_us >= burst.growth_base_us + BURST_GROWTH_US {
+                burst.growth_base_us = excess_us;
+                burst.last_growth = intake;
+            }
+        }
+    }
+
+    pub fn burst_pending(&self) -> bool { self.burst.is_some() }
+
+    /// The tick scheduler already advanced RTP across the stall. Only splice the
+    /// decoded MEDIA FIFO, once per gap, after the fast reads have settled.
+    pub fn trim_media_burst(&mut self, now: Instant, mix: &mut VecDeque<i16>, trace: &mut MediaQueueTrace,
+                              music_only: bool, ingress_empty: bool) -> usize {
+        let Some(burst) = &self.burst else { return 0; };
+        let elapsed = now.saturating_duration_since(burst.start);
+        if !music_only || elapsed > MEDIA_OBSERVATION {
+            self.burst = None;
+            return 0;
+        }
+        // Empty between two socket reads does not mean caught up. Prebuffered
+        // music can easily exceed 200 ms. Require enough excess PCM to cover the
+        // original gap within the live allowance, then let the current wave
+        // settle. Normal packets keep arriving without extending this wait.
+        if burst.packets < 3 ||
+            Duration::from_micros(burst.peak_excess_us) + REALTIME_MEDIA_INGRESS_MAX_AGE < burst.gap ||
+            now.saturating_duration_since(burst.last_growth) < BURST_SETTLE {
+            return 0;
+        }
+        let Some(scope) = self.scope else { return 0; };
+        let rate = scope.rate as usize;
+        let queued = mix.len() / 2;
+        if queued <= rate / 5 {
+            // Even with pending input the scheduler has already caught up.
+            // A later normal refill must not inherit evidence from this stall.
+            self.burst = None;
+            return 0;
+        }
+        if !ingress_empty { return 0; }
+        let trim = queued - rate / 10;
+        mix.drain(..trim * 2);
+        trace.discard_front(trim, None);
+        if let Some(head) = trace.batches.front_mut() { head.splice_before = true; }
+        self.window.catch_up_events += 1;
+        self.window.catch_up_frames += trim as u64;
+        self.window.catch_up_gap_ms = self.window.catch_up_gap_ms.max(burst.gap.as_millis() as u64);
+        self.burst = None;
+        trim
     }
 
     pub fn packet(&mut self, at: std::time::Instant, bytes: usize, has_signal: bool) {
@@ -338,21 +461,317 @@ impl CarLinkContinuity {
         let scope = self.scope?;
         let window = std::mem::take(&mut self.window);
         let start = std::mem::replace(&mut self.window_start_ns, now_ns);
-        if window.packets == 0 && window.zero_fill_ticks == 0 { return None; }
+        if window.packets == 0 && window.zero_fill_ticks == 0 && window.catch_up_events == 0 { return None; }
         let last_packet_ns = self.last_packet.map(crate::timing::monotonic_at);
         Some(format!(concat!("CARLINK-AUDIO: RTSP#{} streamConnectionID={} type={} rate={} grant={} sourceEpoch={} playback={} lane={} ",
             "windowStartMonoNs={start} monoNs={now_ns} packets={} pcmBytes={} gapCount={} gapMinUs={} gapMaxUs={} gapAvgUs={} ",
-            "gapsGe80Ms={} lastPacketMonoNs={:?} zeroFillTicks={} zeroFillFrames={} stage=media_mix no_content"),
+            "gapsGe80Ms={} lastPacketMonoNs={:?} zeroFillTicks={} zeroFillFrames={} ",
+            "mediaCatchUp={} catchUpFrames={} catchUpGapMaxMs={} stage=media_mix no_content"),
             scope.rtsp, scope.stream, scope.kind, scope.rate, scope.grant, scope.source, scope.playback, self.lane,
             window.packets, window.bytes, window.gaps, window.min_us.unwrap_or(0), window.max_us,
             window.gap_sum_us.checked_div(window.gaps).unwrap_or(0), window.gaps_over_80ms,
-            last_packet_ns, window.zero_fill_ticks, window.zero_fill_frames, start = start, now_ns = now_ns))
+            last_packet_ns, window.zero_fill_ticks, window.zero_fill_frames,
+            window.catch_up_events, window.catch_up_frames, window.catch_up_gap_ms, start = start, now_ns = now_ns))
     }
 }
 
 #[cfg(test)]
 mod carlink_continuity_tests {
     use super::*;
+
+    const STABLE: CarLinkScope = CarLinkScope { rtsp: 5, stream: 1, kind: 102, rate: 48_000,
+        grant: 2, source: 3, playback: 4 };
+
+    fn resumed(at: Instant, gap_ms: u64, packets: usize, fresh: usize) -> CarLinkContinuity {
+        let mut link = CarLinkContinuity::default();
+        link.set_lane(9, true);
+        link.select(Some(STABLE), 10);
+        let last = at - Duration::from_millis(gap_ms);
+        link.observe_music(last, last, Some(48_000), 1024, true);
+        link.packet(last, 4096, true);
+        for i in 0..packets {
+            link.observe_music(at, at, Some(48_000), if i < fresh { 1024 } else { 0 }, i < fresh);
+            link.packet(at, 4096, i < fresh);
+        }
+        link
+    }
+
+    fn queued_music(at: Instant, frames: usize) -> (VecDeque<i16>, MediaQueueTrace) {
+        let mut trace = MediaQueueTrace::default();
+        trace.observe_push(0, frames, 0, at, None, &mut DroppedFrames::default());
+        (VecDeque::from(vec![800; frames * 2]), trace)
+    }
+
+    #[test]
+    fn silence_cannot_turn_a_normal_music_prefill_into_a_burst() {
+        let at = Instant::now();
+        for audible_prefix in [0, 1] {
+            let mut link = resumed(at, 1000, audible_prefix, audible_prefix);
+            for _ in audible_prefix..46 { link.observe_music(at, at, Some(48_000), 1024, false); }
+            for _ in 0..12 { link.observe_music(at, at, Some(48_000), 1024, true); }
+            let (mut mix, mut trace) = queued_music(at, 24_000);
+            mix.make_contiguous()[..(24_000 - 12 * 1024) * 2].fill(0);
+            assert_eq!(link.trim_media_burst(at + BURST_SETTLE, &mut mix, &mut trace, true, true), 0);
+            assert_eq!(mix.iter().filter(|&&v| v == 800).count(), 12 * 2048);
+        }
+    }
+
+    #[test]
+    fn expired_packet_does_not_shorten_the_observed_music_gap() {
+        let at = Instant::now();
+        let mut link = resumed(at, 0, 0, 0);
+        let stale = at + Duration::from_secs(2);
+        link.observe_music(stale, stale + REALTIME_MEDIA_INGRESS_MAX_AGE, Some(48_000), 0, false);
+        let start = at + Duration::from_secs(3);
+        // 939 ms cannot cover the three seconds since the last accepted music.
+        for _ in 0..44 { link.observe_music(start, start, Some(48_000), 1024, true); }
+        let (mut mix, mut trace) = queued_music(start, 24_000);
+        assert_eq!(link.trim_media_burst(start + BURST_SETTLE, &mut mix, &mut trace, true, true), 0);
+    }
+
+    #[test]
+    fn a_late_wave_below_the_previous_peak_still_restarts_the_settle_interval() {
+        let at = Instant::now();
+        let mut link = resumed(at, 3000, 136, 136);
+        let (mut mix, mut trace) = queued_music(at, 24_000);
+        // Two packets at +55ms add 42.7ms, leaving total excess below the
+        // original 2901ms peak. The next wave is still on its way at +60ms.
+        for (ms, count, check_ms) in [(55, 2, 60), (80, 3, 139)] {
+            let read = at + Duration::from_millis(ms);
+            for _ in 0..count { link.observe_music(read, read, Some(48_000), 1024, true); }
+            assert_eq!(link.trim_media_burst(at + Duration::from_millis(check_ms),
+                &mut mix, &mut trace, true, true), 0);
+        }
+        assert_eq!(link.trim_media_burst(at + Duration::from_millis(140),
+            &mut mix, &mut trace, true, true), 19_200);
+    }
+
+    #[test]
+    fn two_twenty_ms_packets_in_one_late_read_restart_the_settle_interval() {
+        let at = Instant::now();
+        for rate in [44_100, 48_000] {
+            let mut link = CarLinkContinuity::default();
+            link.set_lane(9, true);
+            link.select(Some(STABLE), 10);
+            let before = at - Duration::from_secs(1);
+            let frames = rate as usize / 50;
+            link.observe_music(before, before, Some(rate), frames, true);
+            for _ in 0..45 { link.observe_music(at, at, Some(rate), frames, true); }
+            let (mut mix, mut trace) = queued_music(at, 24_000);
+            // A second read starts just before the original settle deadline.
+            // Its second packet adds exactly 20 ms over the first one's local low.
+            let read = at + Duration::from_millis(55);
+            for _ in 0..2 { link.observe_music(read, read, Some(rate), frames, true); }
+            assert_eq!(link.trim_media_burst(at + BURST_SETTLE, &mut mix, &mut trace, true, true), 0);
+            assert_eq!(link.trim_media_burst(read + BURST_SETTLE, &mut mix, &mut trace, true, true), 19_200);
+        }
+    }
+
+    #[test]
+    fn busy_inbox_cannot_carry_a_drained_burst_into_a_later_refill() {
+        let at = Instant::now();
+        let mut link = resumed(at, 3000, 142, 142);
+        let (mut mix, mut trace) = queued_music(at, 9120);
+        assert_eq!(link.trim_media_burst(at + Duration::from_millis(310),
+            &mut mix, &mut trace, true, false), 0);
+        let refill = at + Duration::from_millis(380);
+        for _ in 0..12 { link.observe_music(refill, refill, Some(48_000), 1024, true); }
+        mix.extend(std::iter::repeat_n(1200, 12 * 2048));
+        trace.observe_push(9120, 12 * 1024, 0, refill, None, &mut DroppedFrames::default());
+        assert_eq!(link.trim_media_burst(refill + BURST_SETTLE, &mut mix, &mut trace, true, true), 0);
+        assert_eq!(trace.frames, 9120 + 12 * 1024);
+    }
+
+    #[test]
+    fn exact_twenty_ms_packets_at_the_gap_tolerance_use_the_source_rate() {
+        let at = Instant::now();
+        for rate in [44_100, 48_000] {
+            let mut link = CarLinkContinuity::default();
+            link.set_lane(9, true);
+            link.select(Some(STABLE), 10);
+            let before = at - Duration::from_secs(1);
+            let frames = rate as usize / 50;
+            link.observe_music(before, before, Some(rate), frames, true);
+            for _ in 0..45 { link.observe_music(at, at, Some(rate), frames, true); }
+            let (mut mix, mut trace) = queued_music(at, 24_000);
+            // A live 20 ms cadence must leave the same 900 ms excess.
+            for ms in [20, 40, 60] {
+                let read = at + Duration::from_millis(ms);
+                link.observe_music(read, read, Some(rate), frames, true);
+            }
+            assert_eq!(link.trim_media_burst(at + BURST_SETTLE, &mut mix, &mut trace, true, true), 19_200);
+            assert_eq!(trace.frames, 4800);
+        }
+    }
+
+    #[test]
+    fn media_recovery_waits_across_separate_socket_bursts_and_a_drained_inbox() {
+        let at = Instant::now();
+        let mut link = resumed(at, 3030, 12, 12);
+        let mut fifo = MediaQueueTrace::default();
+        let mut mix = VecDeque::from(vec![123; 12 * 2048]);
+        fifo.observe_push(0, 12 * 1024, 0, at, None, &mut DroppedFrames::default());
+        // The inbox is empty between reads. Even a long lull doesn't prove
+        // that a few hundred milliseconds of music cover a three-second stall.
+        for ms in [8, 32, 80] {
+            assert_eq!(link.trim_media_burst(at + Duration::from_millis(ms), &mut mix, &mut fifo, true, true), 0);
+        }
+        let push = |link: &mut CarLinkContinuity, mix: &mut VecDeque<i16>, fifo: &mut MediaQueueTrace, ms, packets, sample| {
+            let read = at + Duration::from_millis(ms);
+            for _ in 0..packets {
+                link.observe_music(read, read, Some(48_000), 1024, true);
+                link.packet(read, 4096, true);
+                let before = mix.len() / 2;
+                mix.extend(std::iter::repeat_n(sample, 2048));
+                let overflow = (before + 1024).saturating_sub(24_000);
+                mix.drain(..overflow * 2);
+                fifo.observe_push(before, 1024, overflow, read, None, &mut DroppedFrames::default());
+            }
+        };
+        push(&mut link, &mut mix, &mut fifo, 90, 80, 456);
+        assert_eq!(link.trim_media_burst(at + Duration::from_millis(168), &mut mix, &mut fifo, true, true), 0);
+        push(&mut link, &mut mix, &mut fifo, 180, 59, 789);
+        assert_eq!(link.trim_media_burst(at + Duration::from_millis(190), &mut mix, &mut fifo, true, true), 0);
+        // Live music continues every ~21 ms. It must not keep postponing recovery.
+        for ms in [201, 223, 244] { push(&mut link, &mut mix, &mut fifo, ms, 1, 900); }
+        let settled = at + Duration::from_millis(254);
+        assert_eq!(link.trim_media_burst(settled, &mut mix, &mut fifo, true, true), 19_200);
+        assert_eq!((mix[0], mix[9599]), (789, 900));
+        assert!(!link.burst_pending());
+    }
+
+    #[test]
+    fn music_prebuffer_after_a_silent_source_gap_is_not_evidence_of_replay() {
+        let at = Instant::now();
+        for (packets, frames) in [(3, 3840), (12, 1024)] {
+            let mut link = resumed(at, 0, 0, 0);
+            let start = at + Duration::from_secs(1);
+            let mut fifo = MediaQueueTrace::default();
+            for _ in 0..packets {
+                link.observe_music(start, start, Some(48_000), frames, true);
+                link.packet(start, frames * 4, true);
+            }
+            let queued = packets * frames;
+            let mut mix = VecDeque::from(vec![230; queued * 2]);
+            fifo.observe_push(0, queued, 0, start, None, &mut DroppedFrames::default());
+            for ms in [8, 32, 64, 120, 501] {
+                assert_eq!(link.trim_media_burst(start + Duration::from_millis(ms), &mut mix, &mut fifo, true, true), 0);
+            }
+            assert_eq!((mix.len(), fifo.frames), (queued * 2, queued));
+            assert!(!link.burst_pending());
+        }
+    }
+
+    #[test]
+    fn carlink_burst_after_three_seconds_splices_the_latest_stereo_pcm_only_once() {
+        let at = Instant::now();
+        let mut link = resumed(at, 3030, 141, 141);
+        let mut fifo = MediaQueueTrace::default();
+        let mut mix = VecDeque::new();
+        let mut drops = DroppedFrames::default();
+        for i in 0..142 {
+            mix.extend(std::iter::repeat_n(i as i16, 2048));
+            let queued = mix.len() / 2 - 1024;
+            let overflow = (mix.len() / 2).saturating_sub(24_000);
+            mix.drain(..overflow * 2);
+            fifo.observe_push(queued, 1024, overflow, at, None, &mut drops);
+        }
+        assert_eq!(link.trim_media_burst(at, &mut mix, &mut fifo, true, true), 0);
+        link.report(20); // The observation survives a diagnostics window boundary.
+        let intake = at + Duration::from_millis(16);
+        // The first reads are already a burst. A dispatch backlog must not consume
+        // the one splice before all of the pending socket reads are admitted.
+        assert_eq!(link.trim_media_burst(intake, &mut mix, &mut fifo, true, false), 0);
+        link.observe_music(at, intake, Some(48_000), 1024, true);
+        link.packet(at, 4096, true);
+        assert_eq!(link.trim_media_burst(intake, &mut mix, &mut fifo, true, true), 0);
+        let settled = intake + BURST_SETTLE;
+        assert_eq!(link.trim_media_burst(settled, &mut mix, &mut fifo, true, true), 19_200);
+        assert_eq!(mix.len(), 9600);
+        assert_eq!((mix[0], mix[9599]), (137, 141));
+        assert_eq!(fifo.frames, 4800);
+        assert_eq!(drops.media, 142 * 1024 - 24_000);
+        let mut gains = [1.0; 352];
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!((gains[0], gains[120], gains[240]), (0.0, 0.5, 1.0));
+        assert!(link.burst.is_none());
+        assert!(link.report(30).unwrap().contains("mediaCatchUp=1 catchUpFrames=19200 catchUpGapMaxMs=3030"));
+    }
+
+    #[test]
+    fn carlink_counts_source_duration_separately_from_mixer_rate_and_needs_real_backlog() {
+        let at = Instant::now();
+        let start = at + Duration::from_secs(2);
+        // 90 * 950 frames cover 1.94s at 44.1 kHz but only 1.78s at 48 kHz.
+        let recovered = || {
+            let mut link = CarLinkContinuity::default();
+            link.set_lane(9, true);
+            link.select(Some(STABLE), 10);
+            link.observe_music(at, at, Some(44_100), 950, true);
+            for _ in 0..90 {
+                link.observe_music(start, start, Some(44_100), 950, true);
+                link.packet(start, 3800, true);
+            }
+            link
+        };
+        let mut link = recovered();
+        let mut mix = VecDeque::from(vec![12; 9600 * 2]);
+        let mut fifo = MediaQueueTrace::default();
+        fifo.observe_push(0, 9600, 0, start, None, &mut DroppedFrames::default());
+        let tick = start + BURST_SETTLE;
+        assert_eq!(link.trim_media_burst(tick, &mut mix, &mut fifo, true, true), 0);
+        assert!(!link.burst_pending());
+        link.observe_music(tick, tick, Some(44_100), 643, true);
+        mix.extend(std::iter::repeat_n(21, 700 * 2));
+        fifo.observe_push(9600, 700, 0, tick, None, &mut DroppedFrames::default());
+        assert_eq!(link.trim_media_burst(tick, &mut mix, &mut fifo, true, true), 0);
+        assert_eq!(fifo.frames, 10_300);
+        // A separate stall with the same queue still above 200 ms on its
+        // first settled tick must keep 100 ms at the mixer rate.
+        assert_eq!(recovered().trim_media_burst(tick, &mut mix, &mut fifo, true, true), 5500);
+        assert_eq!(fifo.frames, 4800);
+    }
+
+    #[test]
+    fn carlink_jitter_normal_refill_expired_ingress_and_old_scopes_do_not_trim() {
+        let at = Instant::now();
+        let mut cases = vec![resumed(at, 999, 20, 20), resumed(at, 3020, 3, 3),
+            resumed(at, 3020, 140, 2)];
+        for scope in [CarLinkScope { grant: 9, ..STABLE }, CarLinkScope { playback: 5, ..STABLE },
+                      CarLinkScope { source: 4, ..STABLE }, CarLinkScope { stream: 2, ..STABLE }] {
+            let mut link = resumed(at, 3000, 142, 142);
+            link.select(Some(scope), 100);
+            cases.push(link);
+        }
+        let mut lane = resumed(at, 3000, 142, 142);
+        lane.set_lane(10, true);
+        assert!(lane.retired_lane(9) && !lane.accepts_lane(9));
+        assert!(!lane.retired_lane(10) && lane.accepts_lane(10));
+        cases.push(lane);
+        let mut tts = resumed(at, 3000, 142, 142);
+        tts.observe_music(at, at, None, 1024, false);
+        cases.push(tts);
+        let mut fifo = MediaQueueTrace::default();
+        let mut mix = VecDeque::from(vec![100i16; 48_000]);
+        fifo.observe_push(0, 24_000, 0, at, None, &mut DroppedFrames::default());
+        let tick = at + BURST_SETTLE;
+        for mut link in cases {
+            assert_eq!(link.trim_media_burst(tick, &mut mix, &mut fifo, true, true), 0);
+        }
+        let mut normal = resumed(at, 3000, 1, 1);
+        for i in 1..=20 {
+            let next = at + Duration::from_micros(21333 * i);
+            normal.observe_music(next, next, Some(48_000), 1024, true);
+            normal.packet(next, 4096, true);
+            assert_eq!(normal.trim_media_burst(next + Duration::from_millis(8), &mut mix, &mut fifo, true, true), 0);
+        }
+        let mut interrupted = resumed(at, 3000, 142, 142);
+        assert_eq!(interrupted.trim_media_burst(tick, &mut mix, &mut fifo, false, true), 0);
+        assert_eq!(interrupted.trim_media_burst(tick, &mut mix, &mut fifo, true, true), 0);
+        assert_eq!(resumed(at, 3000, 142, 142).trim_media_burst(at + Duration::from_millis(501),
+            &mut mix, &mut fifo, true, true), 0);
+        assert_eq!(fifo.frames, 24_000);
+    }
 
     #[test]
     fn arrival_gaps_and_zero_fill_share_the_active_grant_without_counting_source_silence() {

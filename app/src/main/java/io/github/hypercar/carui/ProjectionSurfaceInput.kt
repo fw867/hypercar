@@ -2,6 +2,21 @@ package io.github.hypercar.carui
 
 import android.view.MotionEvent
 
+/** Coalesce only rapid reversals. A first open and the first pane change stay immediate. */
+internal class ProjectionPaneChanges {
+    private var card: Boolean? = null
+    private var lastChange: Long? = null
+
+    fun settleMillis(inCard: Boolean, now: Long): Long {
+        val previous = card
+        card = inCard
+        if (previous == null) return 0
+        val recent = lastChange
+        if (previous != inCard) lastChange = now
+        return if (recent != null && now - recent in 0L..650L) 520L else 0L
+    }
+}
+
 /** TextureView lifecycle and input callbacks are ordered on the main thread. */
 internal class ProjectionSurfaceInput<T : Any>(
     private val active: () -> Boolean = { true },
@@ -9,6 +24,7 @@ internal class ProjectionSurfaceInput<T : Any>(
 ) {
     @Volatile var desired: T? = null
         private set
+    @Volatile private var revision = 0L
     private var gesture: T? = null
     private var displayId = -1
     private var downAt = 0L
@@ -18,9 +34,17 @@ internal class ProjectionSurfaceInput<T : Any>(
         if (request != null && !active()) return false
         if (desired == request) return false
         cancel()
+        revision++
         desired = request
         return true
     }
+
+    fun hide(): Long {
+        replace(null)
+        return revision
+    }
+
+    fun stillHidden(at: Long) = desired == null && revision == at
 
     fun touch(request: T, id: Int, frame: CarTouchFrame, downTime: Long): Boolean {
         if (desired !== request || !active()) return false
@@ -95,27 +119,54 @@ internal class ProjectionViewBindings<T : Any>(private val onDetach: (T) -> Unit
 internal class ProjectionSurfaceHandoff<T : Any>(private val release: (T) -> Unit) {
     // A→B→C can retire B while the binder is still switching A to B.
     // Only the attached and the in-flight producer can be prepared by the owner.
-    private val pending = java.util.IdentityHashMap<T, Boolean>()
+    private class Hold(var expected: Boolean = false, var retained: Boolean = false)
+    private val pending = java.util.IdentityHashMap<T, Hold>()
+    private var updating: T? = null
+    private var producer: T? = null
+
+    @Synchronized fun beginUpdate(texture: T) {
+        updating = texture
+    }
+
+    @Synchronized fun endUpdate(texture: T) {
+        if (updating !== texture) return
+        updating = null
+        // A stale request can exit before publishing an error or detaching the display.
+        // Only finish(keep) transfers ownership, including during a launch handoff.
+        if (producer != null && producer !== texture && pending.remove(texture)?.retained == true) release(texture)
+    }
+
+    @Synchronized fun prepareIfUpdating(texture: T) {
+        if (updating === texture) prepare(texture)
+    }
 
     @Synchronized fun prepare(texture: T) {
-        if (!pending.containsKey(texture)) pending[texture] = false
+        pending.getOrPut(texture) { Hold() }.expected = true
     }
+
+    // Keep a retired TextureView alive until the outstanding binder call and
+    // detach finish. This alone does not imply another pane is being mounted.
+    @Synchronized fun holdForHide(texture: T): Boolean = pending.getOrPut(texture) { Hold() }.expected
+
+    @Synchronized fun canObserve(texture: T, replacement: T?): Boolean =
+        texture === replacement || pending[texture]?.let { it.expected || replacement != null } == true
 
     @Synchronized fun isPending(texture: T): Boolean = pending.containsKey(texture)
 
     @Synchronized fun retainOnDestroy(texture: T): Boolean {
-        if (!isPending(texture)) return false
-        pending[texture] = true
+        val hold = pending[texture] ?: return false
+        hold.retained = true
         return true
     }
 
     @Synchronized fun finish(keep: T? = null) {
+        producer = keep
         val entries = pending.entries.iterator()
         while (entries.hasNext()) {
             val entry = entries.next()
             val texture = entry.key
             if (texture === keep) continue
-            val retained = entry.value
+            val retained = entry.value.retained
             entries.remove()
             if (retained) release(texture)
         }

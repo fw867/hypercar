@@ -14,6 +14,35 @@ class InstrumentMapWindowTest {
     private val phone = "Display: mDisplayId=0 rootTasks=2\n$map"
     private val card = "mImeWindow=null Display: mDisplayId=12 (organized)"
 
+    @Test fun unfocusedStaticCardNeedsOneVisibleMapOfTheCorrectProviderUserAndUid() {
+        val noFocus = "$phone\n$card\nmCurrentFocus=null\nmImeWindow=null"
+        for (provider in listOf(MapProvider.AMAP, MapProvider.AMAP_AUTO)) {
+            val pkg = provider.packageName
+            val activity = if (provider == MapProvider.AMAP) "com.autonavi.map.activity.UcarMapActivity"
+                else "com.autonavi.amapauto.MainMapActivity"
+            val window = """
+                Window #2 Window{abcd u0 $pkg/$activity}:
+                  mDisplayId=12 taskId=123
+                  mOwnerUid=10309 showForAllUsers=false package=$pkg appop=NONE
+                  mHasSurface=true isReadyForDisplay()=true
+                  isVisible=true
+                  isOnScreen=true
+            """.trimIndent()
+            fun capture(dump: String) = dedicatedMapWindow(noFocus.lines(), 12, provider, 10309) { dump.lines() }
+            assertEquals(InstrumentMapWindow("abcd", 0), capture(window))
+            for (invalid in listOf(window.replace("Id=12", "Id=0"), window.replace("abcd u0", "abcd u10"),
+                window.replace("10309", "10308"), window.replace(activity, "SearchActivity"),
+                window.replace("package=$pkg", "package=com.example"), window.replace("isVisible=true", "isVisible=false"),
+                "$window\n$window", "$window\nmObscured=true", "$window\nDUMP TIMEOUT")) assertNull(capture(invalid))
+            for (dump in listOf(noFocus.replace("mCurrentFocus=null", ""), "$noFocus\ntype=ime visible=true",
+                noFocus.replace("mCurrentFocus=null", "mCurrentFocus=Window{aaaa u0 Dialog}"), "$noFocus\nDUMP TIMEOUT")) {
+                assertNull(dedicatedMapWindow(dump.lines(), 12, provider, 10309) { error("unverified display") })
+            }
+            assertNull(dedicatedMapWindow(noFocus.lines(), 0, provider, 10309) { error("physical display") })
+            assertNull(dedicatedMapWindow(noFocus.lines(), 12, MapProvider.BAIDU, 10309) { error("wrong provider") })
+        }
+    }
+
     @Test fun onlyFocusedNativeCardWithConfirmedHiddenImeCanSupplyClusterPixels() {
         val ime = "InsetsSource id=3 type=ime frame=[0,0][0,0] visible="
         assertTrue(instrumentMapFocused("$phone\n${ime}true\n$card\n$map\n${ime}false", 12))

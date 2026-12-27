@@ -7,6 +7,7 @@ import android.view.Display
 /** Display window policies that require the shell UserService identity. */
 internal object ShellDisplayWindow {
     private const val LOCAL = 0
+    private const val MOVE_TO_PRIMARY = 1
     private const val DESTROY_ON_REMOVAL = 2
     private const val FLAG_TRUSTED = 1 shl 7  // Display.FLAG_TRUSTED, distinct from the creation flag.
 
@@ -27,6 +28,11 @@ internal object ShellDisplayWindow {
     }
 
     fun readIme(displayId: Int): String = imePolicy(displayId, setLocal = false)
+
+    fun movesContentToPrimary(displayId: Int): Boolean = displayId > 0 && windowManager { api, wm ->
+        val read = api.getMethod("getRemoveContentMode", Int::class.javaPrimitiveType)
+        (read.invoke(wm, displayId) == MOVE_TO_PRIMARY).toString()
+    } == "true"
 
     fun destroyContentOnRemoval(displayId: Int): String = windowManager { api, wm ->
         val read = api.getMethod("getRemoveContentMode", Int::class.javaPrimitiveType)

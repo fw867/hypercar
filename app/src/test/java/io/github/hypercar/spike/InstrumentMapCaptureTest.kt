@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class InstrumentMapCaptureTest {
+    @Test fun shellChecksBothOffsetsAndReproducesTheExactVerticalCrop() {
+        fun capture(left: Int, top: Int) = InstrumentMapCapture.plan(1280, 960, 1920, 900, true,
+            topForHeight = { top }, leftForWidth = { left })
+        assertNull(capture(0, -1))
+        assertNull(capture(0, 361))
+        assertNull(capture(1, 0))
+        assertNull(InstrumentMapCapture.plan(1280, 960, 960, 540, false, topForHeight = { 1 }))
+        for (top in listOf(0, 269, 360)) {
+            val plan = checkNotNull(capture(0, top))
+            assertEquals(top, plan.top)
+            assertEquals(1280 * 600 * 4, plan.byteCount)
+        }
+    }
+
     @Test fun shellAcceptsOnlyInBoundsCropOriginsWithoutChangingBufferSize() {
         fun capture(left: Int) = InstrumentMapCapture.plan(2736, 800, 1920, 900, true) { left }
         assertNull(capture(-1))

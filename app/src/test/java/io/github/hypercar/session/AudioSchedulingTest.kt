@@ -112,6 +112,59 @@ class AudioSchedulingTest {
             "max_late_us=2378464 wake=${end - delayMs * 1_000_000},$end,$tid pcmDispatch=NA"
     }
 
+    @Test fun eventSamplingUsesOnlyTheLatestLivePumpAndLeavesPeriodicDeltasAlone() {
+        val samples = AudioScheduling { attempt, engine -> attempt == 3L && engine == 7L }
+        val scope = " attempt=3 engine=7 source=carwith"
+        val line = pacing(5) + scope
+        val stats = AudioScheduling.Stats(-16, "foreground", 123_000_000, 700_000_000, "hypercar-audio")
+        samples.offer(line, 4)
+        assertNotNull(samples.observe(line, 5_000_000_000, 4) { stats })
+        val text = samples.pumpState(7, 4, 7_000_000_000) {
+            assertEquals(95, it)
+            stats.copy(group = "background", waitNs = 1_900_000_000)
+        }
+        assertTrue("pump=live pumpAgeMs=2000 tid=95 nice=-16 group=background cpuTotalMs=123 waitTotalMs=1900" in text)
+        val next = pacing(10, 20) + scope
+        samples.offer(next, 4)
+        val delta = samples.observe(next, 10_000_000_000, 4) { stats.copy(waitNs = 2_000_000_000) }
+        assertTrue("waitMs=1300" in delta!!)
+        samples.offer(pacing(15, tid = 0) + " pumpTid=96" + scope, 4)
+        val missing = samples.pumpState(7, 4, 16_000_000_000) {
+            assertEquals(96, it)
+            stats.copy(waitNs = null, group = "NA")
+        }
+        assertTrue("schedstat=unavailable cpuset=unavailable" in missing)
+    }
+
+    @Test fun eventSamplingRejectsRetiredStaleAndReusedThreadsWithoutLeakingTaskNames() {
+        var active = 7L
+        val samples = AudioScheduling { _, engine -> engine == active }
+        val line = pacing(5) + " attempt=3 engine=7 source=carwith"
+        val stats = AudioScheduling.Stats(-16, "foreground", 1000, 2000, "hypercar-audio")
+        samples.offer(line, 4)
+        fun noRead(engine: Long, epoch: Long, sec: Long = 6) =
+            samples.pumpState(engine, epoch, sec * 1_000_000_000) { error("stale /proc read") }
+        assertEquals("pump=no_window", noRead(8, 4))
+        assertEquals("pump=no_window", noRead(7, 5))
+        assertTrue("pump=stale" in noRead(7, 4, 16))
+        assertEquals("pump=tid_reused", samples.pumpState(7, 4, 6_000_000_000) { stats.copy(comm = "private") })
+        assertEquals("pump=comm_unavailable", samples.pumpState(7, 4, 6_000_000_000) { stats.copy(comm = null) })
+        assertEquals("pump=window_changed", samples.pumpState(7, 4, 6_000_000_000) {
+            samples.offer(line.replace("periodic", "retired"), 4)
+            stats
+        })
+        assertEquals("pump=retired", noRead(7, 4))
+        assertNull(samples.observe(line, 5_500_000_000, 4) { error("retired periodic window") })
+        active = 8
+        samples.offer(line.replace("engine=7", "engine=8"), 4)
+        samples.offer(line, 4)
+        assertEquals("pump=window_changed", samples.pumpState(8, 4, 6_000_000_000) {
+            active = 9
+            stats
+        })
+        assertEquals("pump=no_window", noRead(8, 4))
+    }
+
     @Test fun reportsOnlyFreshWindowPeakAndNeverCarriesCountersToANewStream() {
         val samples = AudioScheduling()
         fun sample(sec: Long, delay: Long, stream: Int = 1, tid: Int = 95) =

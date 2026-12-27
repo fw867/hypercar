@@ -82,18 +82,8 @@ internal fun CarUiSection() {
                 Spacer(Modifier.height(8.dp))
                 AlbumPicker()
             }
-            Spacer(Modifier.height(14.dp))
-            AdaptiveChoiceGroup(
-                title = stringResource(R.string.car_desktop_layout),
-                options = listOf(
-                    false to stringResource(R.string.car_classic_desktop),
-                    true to stringResource(R.string.car_immersive_desktop),
-                ),
-                selected = CarUiSettings.immersiveDesktop,
-                onSelect = CarUiSettings::updateImmersiveDesktop,
-                hint = stringResource(if (CarUiSettings.nextDesktop.fixed) R.string.theme_fixed else R.string.car_immersive_hint),
-            )
-            if (CarUiSettings.immersiveDesktop && !CarUiSettings.nextDesktop.fixed) {
+            if (!CarUiSettings.nextDesktop.fixed) {
+                Spacer(Modifier.height(8.dp))
                 SwitchRow(
                     title = stringResource(R.string.car_nav_music_card),
                     subtitle = stringResource(R.string.car_nav_music_card_hint),

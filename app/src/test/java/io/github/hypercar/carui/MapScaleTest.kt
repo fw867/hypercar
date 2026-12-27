@@ -108,21 +108,6 @@ class MapScaleTest {
         assertEquals(true, hasResumedUcarActivity(snapshot, 45))
     }
 
-    @Test fun onlyAShortSingleFingerTapCanOpenTheCard() {
-        val tap = MapCardTap(8, 500)
-        tap.down(10f, 10f)
-        tap.observe(12f, 10f, 1)
-        assertEquals(true, tap.isTap(499))
-        assertEquals(false, tap.isTap(500))
-        tap.observe(20f, 10f, 1)
-        tap.observe(10f, 10f, 1)
-        assertEquals(false, tap.isTap(100))
-        tap.down(10f, 10f)
-        tap.observe(10f, 10f, 2)
-        tap.observe(10f, 10f, 1)
-        assertEquals(false, tap.isTap(100))
-    }
-
     @Test fun eachButtonIsReachableInsideAnOffsetUltrawideSafeArea() {
         for (safe in listOf(DisplayRect(200, 35, 2200, 460), DisplayRect(15, 24, 77, 93))) {
             val bar = MapControlBar.inside(safe, withReset = true)
