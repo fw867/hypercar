@@ -18,6 +18,7 @@ import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.core.MainScreenFirstFrame
+import io.github.hypercar.core.HomeStartIssue
 import io.github.hypercar.settings.HardwareVideoSupport
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.settings.VideoEncodingSelection
@@ -96,6 +97,7 @@ object CarUiCaster {
     internal val usesIndependentOutput: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
+    internal val projectionGeneration get() = lifecycle.ticket()
     internal val splitDesktop get() = activeDesktop.pack.usesSplitLayout(usesIndependentOutput)
     internal fun ownsSplitDesktop(ticket: Long) = lifecycle.isCurrent(ticket) && splitDesktop
     internal val homeRelaunches = HomeRelaunchGate<CarHomeWindow>()
@@ -113,10 +115,35 @@ object CarUiCaster {
     private data class HomeWindow(val displayId: Int, val screenCycle: Long, val keyguard: Boolean)
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
-    suspend fun start(context: Context, attempt: Long = 0, current: () -> Boolean = { true }): String {
+    internal suspend fun start(context: Context, attempt: Long = 0, onIssue: (HomeStartIssue?) -> Unit = {},
+                               current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
-        return lifecycle.start(ticket, current, { stopLocked() }) {
-            startLocked(context.applicationContext, ticket, attempt) { lifecycle.isCurrent(ticket) && current() }
+        return lifecycle.start(ticket, current, { stopLocked() }) create@{
+            fun active() = lifecycle.isCurrent(ticket) && current()
+            val app = context.applicationContext
+            if (attempt <= 0 || usesIndependentOutput || running) {
+                return@create try {
+                    startLocked(app, ticket, attempt, current = ::active)
+                } catch (failure: HomeStartFailure) {
+                    // A live encoder change can tear down the old display before prepare fails.
+                    if (active()) onIssue(failure.issue)
+                    throw failure
+                }
+            }
+            val started = SystemClock.elapsedRealtime()
+            startHomeWithRecovery(::active, { ShizukuTools.verifyGrant() != null }, onIssue, { detail ->
+                HyperCarRepo.log("CARUI-START: attempt=$attempt projection=$ticket elapsedMs=${SystemClock.elapsedRealtime() - started} $detail")
+            }) { round ->
+                try {
+                    val detail = startLocked(app, ticket, attempt, initialRound = round, current = ::active)
+                    if (active() && !running) throw HomeStartFailure(HomeStartFailure.Stage.OUTPUT, detail)
+                    detail
+                } catch (failure: HomeStartFailure) {
+                    // Only dispose the failed local output. Never retire the shared audio host or video socket.
+                    if (caster != null) stopLocked(keepAudio = true)
+                    throw failure
+                }
+            }
         } ?: "会话已停止，取消界面启动"
     }
 
@@ -617,7 +644,7 @@ object CarUiCaster {
                             if (!samePage()) return@launch
                             val window = request.mounted
                             val restored = window != null && window === CarHomeWindow.current
-                            log("event=home_relaunch_result displayId=$id accepted=${result.contains(" → exit=0 ")} restored=$restored")
+                            log("event=home_relaunch_result displayId=$id accepted=${result.ok} restored=$restored")
                             if (window != null && restored) main.post {
                                 if (inTime() && window === CarHomeWindow.current && home.requestProjectionSync(binding)) {
                                     window.refreshFrame()
@@ -870,6 +897,7 @@ object CarUiCaster {
         attempt: Long,
         keepAudio: Boolean = false,
         preserveAudioRecovery: Boolean = keepAudio,
+        initialRound: Int = 0,
         current: () -> Boolean,
     ): String {
         if (!current()) return "会话已停止，取消界面启动"
@@ -913,6 +941,23 @@ object CarUiCaster {
             }
             return "已经在跑（display=$displayId，已重新上报 ${width}x$height）"
         }
+        val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
+        // Resolve the shared service before allocating a codec for a cold CarPlay desktop.
+        // Backoff happens outside SpikeShell's mutex; another consumer can finish binding first.
+        val initialBind = if (initialRound > 0) {
+            val started = SystemClock.elapsedRealtime()
+            trace?.log("home_bind", "round=$initialRound")
+            val grant = ShizukuTools.currentGrant
+            fun eligible() = current() && (initialRound == 1 || grant != null && ShizukuTools.currentGrant === grant)
+            val (status, owner) = bindHomeService(initialRound > 1, ::eligible, { SpikeShell.userServiceBinder }) { reuse ->
+                SpikeShell.connect(context, reuseConnected = reuse, current = ::eligible)
+            }
+            if (!current()) return "首页启动已取消"
+            trace?.log("home_bind_result", "round=$initialRound elapsedMs=${SystemClock.elapsedRealtime() - started} result=$status")
+            if (!eligible()) throw HomeStartFailure(HomeStartFailure.Stage.BIND, "授权已变化")
+            if (owner == null) throw HomeStartFailure(HomeStartFailure.Stage.BIND, status)
+            status to owner
+        } else null
         var lastError: Exception? = null
         var encoder = ""
         var realtimeGuaranteed = false
@@ -938,7 +983,6 @@ object CarUiCaster {
             break
         }
         val c = caster ?: throw EncoderFallbackExhausted(lastError)
-        val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
         c.traceFirstFrame(trace)
         HyperCarRepo.log("CARUI: requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} dpi=$DPI $encoder")
         HyperCarRepo.log("CARUI: theme=${activeDesktop.pack?.id ?: activeDesktop.style.id} version=${activeDesktop.pack?.version ?: 1} widgets=${activeDesktop.pack?.widgets?.size ?: 0}")
@@ -947,14 +991,15 @@ object CarUiCaster {
             caster = null
             return "编码器没有 InputSurface"
         }
-        val bind = SpikeShell.connect(context)
-        val boundService = SpikeShell.userServiceBinder
+        val bind = initialBind?.first ?: SpikeShell.connect(context)
+        val boundService = initialBind?.second ?: SpikeShell.userServiceBinder
         if (!current() || boundService == null) {
             c.stop()
             caster = null
             return "shell 建屏取消（bind=$bind）"
         }
         // Reclaim dead encoder displays without destroying the retained navigation task.
+        trace?.log("home_prepare", "round=$initialRound")
         MapPreview.init(context)
         MapPreview.prepareProjection(ticket, trace, boundService)
         displayService = boundService
@@ -966,11 +1011,13 @@ object CarUiCaster {
             } else null
         val direct = clockDisplay != null && current() && startDirectHome(context, c, surface, clockDisplay, current)
         val created = if (direct || !current()) "none" else
-            SpikeShell.createDisplay(null, width, height, DPI, 0, "hypercar-d1")
+            SpikeShell.createDisplay(null, width, height, DPI, 0, "hypercar-d1", boundService)
         shellHomeDisplayId = if (direct) -1 else homeId(created)
-        val launch = if (direct) "immersive direct" else startHomeDisplay(context, c, surface, created, ticket, current)
+        val launch = if (direct) "immersive direct" else startHomeDisplay(
+            context, c, surface, created, ticket, boundService, initialRound > 0, current)
         if (launch == null) {
             trace?.log("home_attach_failed", "shellDisplay=$shellHomeDisplayId")
+            if (initialRound > 0) throw HomeStartFailure(HomeStartFailure.Stage.DISPLAY, "shell 建屏失败: $created")
             stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
             return "shell 建屏失败: $created（bind=$bind）"
         }
@@ -1052,7 +1099,8 @@ object CarUiCaster {
     }
 
     private suspend fun startHomeDisplay(context: Context, encoder: SpikeCaster, surface: android.view.Surface,
-                                         result: String, ticket: Long, current: () -> Boolean): String? {
+                                         result: String, ticket: Long, owner: IBinder, initial: Boolean,
+                                         current: () -> Boolean): String? {
         var shellId = shellHomeDisplayId
         if (current() && privateFallbackTicket != ticket && !SpikeShell.hasHomeDisplayIsolation(result)) {
             encoder.setPushing(false)
@@ -1076,7 +1124,7 @@ object CarUiCaster {
                     encoded = { encoder.encodedFrameCount > before },
                 )
                 if (rendered && current() && presentation.active) {
-                    if (shellId > 0 && SpikeShell.releaseDisplay(shellId).startsWith("OK")) shellHomeDisplayId = -1
+                    if (shellId > 0 && SpikeShell.releaseDisplay(shellId, owner).startsWith("OK")) shellHomeDisplayId = -1
                     encoder.setPushing(true)
                     encoder.requestSyncFrame()
                     return "private Presentation"
@@ -1091,10 +1139,10 @@ object CarUiCaster {
             privateFallbackTicket = ticket
         }
         if (!current()) return null
-        if (shellId <= 0 || !SpikeShell.updateDisplaySurface(shellId, surface, 0, 0, 0).startsWith("OK")) {
-            if (shellId > 0 && !SpikeShell.releaseDisplay(shellId).startsWith("OK")) return null
+        if (shellId <= 0 || !SpikeShell.updateDisplaySurface(shellId, surface, 0, 0, 0, owner).startsWith("OK")) {
+            if (shellId > 0 && !SpikeShell.releaseDisplay(shellId, owner).startsWith("OK")) return null
             if (!current()) return null
-            val replacement = SpikeShell.createDisplay(surface, width, height, DPI, 0, "hypercar-d1")
+            val replacement = SpikeShell.createDisplay(surface, width, height, DPI, 0, "hypercar-d1", owner)
             shellId = homeId(replacement)
             shellHomeDisplayId = shellId
             if (shellId <= 0) HyperCarRepo.log("CARUI: shell 首页副屏恢复失败 $replacement")
@@ -1103,9 +1151,12 @@ object CarUiCaster {
         displayId = shellId
         encoder.setPushing(true)
         encoder.requestSyncFrame()
-        val launch = SpikeDisplay.amStartComponentOnDisplay(shellId, homeComponent, canStart = current)
-        if (launch.contains(" → exit=0 ")) return launch
-        HyperCarRepo.log("CARUI: 首页启动失败 $launch")
+        val launch = SpikeDisplay.amStartComponentOnDisplay(shellId, homeComponent) {
+            current() && SpikeShell.userServiceBinder === owner
+        }
+        if (launch.ok) return launch.detail
+        if (initial && launch.unconfirmed) throw HomeStartFailure(HomeStartFailure.Stage.UNCONFIRMED, launch.detail)
+        HyperCarRepo.log("CARUI: 首页启动失败 ${launch.detail}")
         return null
     }
 

@@ -569,6 +569,10 @@ object SettingsStore {
         get() = p().getString("audio_codec", "auto")?.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto"
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
 
+    internal var corsairA2dp: Boolean
+        get() = p().getBoolean("lincoln_corsair_a2dp", false)
+        set(value) = p().edit().putBoolean("lincoln_corsair_a2dp", value).apply()
+
     var independentNavigationAudio: Boolean
         get() = p().getBoolean("independent_navigation_audio", false)
         set(value) = p().edit().putBoolean("independent_navigation_audio", value).apply()
@@ -682,6 +686,7 @@ object SettingsStore {
         carPlusCallAudio: Boolean = true,
         manualConnection: Boolean = false,
         id9U12Confirmed: Boolean = false,
+        xiaomiCarWith: Boolean = false,
     ): String {
         fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
         // 触摸兜底空间：车机档案若给了 touchDisplay 就用它；否则用设置里的
@@ -690,6 +695,9 @@ object SettingsStore {
         val selectedProfileId = profile.id
         val identity = io.github.hypercar.iap2.Iap2Peer.softwareIdentityFor(receiverBluetoothMac)
         val desktop = io.github.hypercar.headunit.ReceiverCompatibility.isDesktopReceiver(selectedProfileId, identity)
+        val corsair = selectedProfileId == io.github.hypercar.headunit.HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID &&
+            !desktop && !profile.mbuxScreenBootstrap && !profile.id9ScreenBootstrap && !profile.nbtAudioFirst
+        val bluetoothMedia = corsair && profile.useCorsairA2dp
         val u12Box = id9U12Confirmed && selectedProfileId == "bmw_id9" && profile.id9ScreenBootstrap && !desktop
         val m2ProHandoff = io.github.hypercar.headunit.ReceiverCompatibility.useM2ProHandoff(
             selectedProfileId, bondedReceiverName,
@@ -715,6 +723,9 @@ object SettingsStore {
             append("\"car_ip\":\"").append(esc(carIp)).append("\",")
             append("\"airplay_port\":").append(airplayPort).append(",")
             append("\"head_unit_profile\":").append(org.json.JSONObject.quote(profile.protocolProfileId)).append(",")
+            if (corsair) {
+                append("\"corsair_audio\":\"").append(if (bluetoothMedia) "a2dp" else "airplay").append("\",")
+            }
             if (manualConnection) append("\"manual_connection\":true,")
             if (headUnitProfile.id == io.github.hypercar.headunit.HeadUnitProfiles.BMW_ID85.id) {
                 append("\"bmw_id85_siri_prewarm\":true,")
@@ -729,6 +740,7 @@ object SettingsStore {
             // CarWith 模式：视频/音频源改由本机 CarLife（CarWith）提供（2026-11-03）
             append("\"carlife_source\":").append(if (carWithSource) "true" else "false").append(",")
             append("\"system_carlife_source\":").append(carWithSource && systemCarLifeSource).append(",")
+            if (xiaomiCarWith && carWithSource && !systemCarLifeSource) append("\"xiaomi_carwith\":true,")
             val forceFill = carWithSource && projectionForceFill
             val hardware = VideoHardwareCapabilities.forProjection(forceFill)
             if (forceFill) append("\"projection_force_fill\":true,")
@@ -762,13 +774,13 @@ object SettingsStore {
             append("\"video_codec\":\"").append(VideoCodecPolicy.forHardware(videoCodec, hardware.hevcEncoderAvailable)).append("\",")
             append("\"bmw_capabilities\":").append(profile.protocolProfileId.startsWith("bmw_")).append(",")
             append("\"audio_codec\":\"").append(audioCodec).append("\",")
-            append("\"independent_navigation_audio\":").append(independentNavigationAudio).append(",")
+            append("\"independent_navigation_audio\":").append(independentNavigationAudio && !bluetoothMedia).append(",")
             append("\"self_microphone_asr\":").append(profile.airplayAudioEnabled && carVoiceRecognition && !carWithSource).append(",")
             append("\"keep_alive_stats\":").append(keepAliveStats).append(",")
             append("\"request_receiver_stats\":").append(debugLogEnabled).append(",")
             append("\"bmw_box_bootstrap\":").append(u12Box || io.github.hypercar.headunit.ReceiverCompatibility.useBmwBootstrap(
                 selectedProfileId, identity)).append(",")
-            append("\"skip_bluetooth_handoff\":").append(u12Box || profile.skipBluetoothHandoff).append(",")
+            append("\"skip_bluetooth_handoff\":").append(u12Box || profile.skipBluetoothHandoff || bluetoothMedia).append(",")
             if (m2ProHandoff) {
                 append("\"m2pro_bluetooth_handoff\":true,")
                 append("\"m2pro_can_learn\":").append(m2proCanLearn).append(",")

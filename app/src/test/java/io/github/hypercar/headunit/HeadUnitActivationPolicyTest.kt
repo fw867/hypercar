@@ -6,7 +6,7 @@ import org.junit.Test
 class HeadUnitActivationPolicyTest {
     @Test fun pairedWifiCtrlRecoveryKeepsEachActivationPath() {
         val profiles = listOf(HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.BMW_ID9,
-            HeadUnitProfiles.WIRELESS_BOX)
+            HeadUnitProfiles.WIRELESS_BOX, HeadUnitProfiles.ZHIDUOJING_AIBOX)
         val enabled = HeadUnitProfiles.builtin.filter { it.usesBmwCtrlRecovery }
         assertEquals(profiles.map { it.id }.toSet(), enabled.map { it.id }.toSet())
         for (profile in profiles.map { it.connectionPolicy() }) {
@@ -17,6 +17,18 @@ class HeadUnitActivationPolicyTest {
         assertFalse(HeadUnitProfiles.MOTORCYCLE.usesBmwCtrlRecovery)
         assertTrue(HeadUnitProfiles.BMW_ID6.connectionPolicy().nbtAudioFirst)
         assertTrue(HeadUnitProfiles.BMW_ID9.connectionPolicy().id9ScreenBootstrap)
+    }
+
+    @Test fun aiboxKeepsAdapterPoliciesButNeverAliasesTheOriginalProtocolProfile() {
+        val original = HeadUnitProfiles.WIRELESS_BOX
+        val box = HeadUnitProfiles.ZHIDUOJING_AIBOX
+        assertEquals("zhiduojing_aibox", box.protocolProfileId)
+        assertNotEquals(original.protocolProfileId, box.protocolProfileId)
+        assertFalse(ReceiverCompatibility.useBmwBootstrap(box.id, "AIBox-BT"))
+        assertEquals(original, box.connectionPolicy().copy(id = original.id, label = original.label,
+            model = original.model, listing = original.listing, notes = original.notes))
+        assertEquals(box, box.copy(id9ScreenBootstrap = false, mbuxScreenBootstrap = true, nbtAudioFirst = true,
+            useScreenResourceLifecycle = false, requireAirplayActivation = false).connectionPolicy())
     }
 
     @Test fun wirelessBoxKeepsItsOwnIdentityAndScreenPolicyAcrossCatalogUpdates() {

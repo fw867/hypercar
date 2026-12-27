@@ -467,7 +467,8 @@ internal fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpe
         ProjectionTarget.CarPlay -> {
             val profileText = current?.displayText(context)
             ProfileSummary(current?.badgeKey.orEmpty(), selection.displayLabel(context), profileText?.model.orEmpty(),
-                selection.blockReason(context) ?: profileText?.notes.orEmpty())
+                selection.blockReason(context) ?: if (current?.id == HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID &&
+                    SettingsStore.corsairA2dp) stringResource(R.string.phone_corsair_a2dp_active) else profileText?.notes.orEmpty())
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -507,6 +508,21 @@ internal fun HeadUnitSection(target: ProjectionTarget, connected: Boolean, onOpe
                     if (it != fps && !HyperCarRepo.hasCurrentSession) {
                         SettingsStore.mhi2qClusterFps = it
                         SettingsRevision.bump()
+                    }
+                },
+            )
+        }
+        if (target == ProjectionTarget.CarPlay && selection.profile?.id == HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID) {
+            val a2dp = SettingsStore.corsairA2dp
+            SwitchRow(
+                title = stringResource(R.string.phone_corsair_a2dp),
+                subtitle = stringResource(R.string.phone_corsair_a2dp_hint),
+                checked = a2dp, enabled = !connected,
+                onCheckedChange = {
+                    if (it != a2dp && !HyperCarRepo.hasCurrentSession) {
+                        SettingsStore.corsairA2dp = it
+                        SettingsRevision.bump()
+                        HyperCarRepo.startAutomaticListening(context)
                     }
                 },
             )

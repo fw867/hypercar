@@ -951,6 +951,11 @@ impl CarLifeHub {
                 let _ = events_task.send(CarLifeEvent::SourceReset { cache_cleared: None });
                 if let Some(policy) = &config.source_budget { policy.begin_session(); }
                 let mut round = session::Session::new(config.dialect);
+                // System CarLife+ can negotiate the same encrypted dialect. The
+                // microphone prompt handshake belongs to the explicit CarWith source.
+                if !system_source && config.microphone.is_some() {
+                    round.enable_mic_prepare();
+                }
                 round_number += 1;
                 if encrypted_source && !automatic {
                     emit_log(&format!("CARWITH-START: stage=channels_ready attempt={} round={round_number} cycles={dial_cycles} elapsed_ms={}",

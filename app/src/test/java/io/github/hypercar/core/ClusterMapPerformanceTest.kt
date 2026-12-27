@@ -5,6 +5,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ClusterMapPerformanceTest {
+    @Test fun xiaomiAmapSeparatesCropAndRetryCostAndResetsAfterReporting() {
+        val perf = ClusterMapPerformance()
+        perf.begin(0)
+        perf.amapSnapshot(false, 200_000_000L, false)
+        perf.amapSnapshot(true, 199_999_000L, true)
+        val line = checkNotNull(perf.finish(15_000, true))
+        assertTrue(line.contains("xiaomi_amap_native_us=200000/200000/200000(n=1)"))
+        assertTrue(line.contains("fallback_us=199999/199999/199999(n=1)"))
+        assertTrue(line.contains("snapshot_misses=1 snapshot_ge200ms=1"))
+        perf.begin(15_000)
+        assertTrue("xiaomi_amap" !in checkNotNull(perf.finish(30_000, true)))
+    }
+
     @Test fun sourceAndGpuFallbackAreNotAttributedToTheLastCardInTheWindow() {
         val perf = ClusterMapPerformance()
         perf.begin(0)

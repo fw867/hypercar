@@ -506,16 +506,29 @@ internal object MediaTaskWindow {
         stillOpen: () -> Boolean,
         readStacks: suspend () -> String? = { readStackList() },
         player: Boolean = false,
+        recoverPower: suspend () -> Boolean = { false },
         prepareWindow: suspend () -> Unit,
     ): Boolean {
         suspend fun awaitVisible(attempts: Int): Boolean {
-            repeat(attempts) { attempt ->
+            var remaining = attempts
+            var extended = false
+            while (remaining-- > 0) {
+                if (!stillOpen()) return false
+                val restored = recoverPower()
                 if (!stillOpen()) return false
                 val task = readStacks()?.let { visibleTask(it, displayId, packageName) }
                 if (task != null && (task.topPackageName == null || task.topPackageName == packageName)) {
                     return stillOpen()
                 }
-                if (attempt + 1 < attempts) delay(150)
+                // OFF may arrive during the very last stack read. Allow a bounded
+                // publication delay after recovery, without replaying start or move.
+                if (!stillOpen()) return false
+                if (!extended && remaining == 0 && (restored || recoverPower())) {
+                    if (!stillOpen()) return false
+                    extended = true
+                    remaining = 2
+                }
+                if (remaining > 0) delay(150)
             }
             return false
         }

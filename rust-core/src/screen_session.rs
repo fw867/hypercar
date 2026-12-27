@@ -37,7 +37,9 @@ pub(crate) struct TransportMonitor {
 pub enum ScreenCommand {
     Install(ScreenSender),
     Pause(oneshot::Sender<()>),
-    InstallIfOwned { sender:ScreenSender, modes:Arc<Mutex<crate::modes::Modes>>, revision:u64, reply:oneshot::Sender<bool> },
+    // A stale grant can invalidate the handoff without invalidating the TCP connection.
+    InstallIfOwned { sender:ScreenSender, modes:Arc<Mutex<crate::modes::Modes>>, revision:u64,
+        reply:oneshot::Sender<Result<(), Box<ScreenSender>>> },
 }
 
 pub struct ScreenSession {
@@ -103,7 +105,11 @@ impl ScreenSession {
         } else if self.params.id9_screen_bootstrap {
             // xiap2 0x3abac..0x3abb8 proposes 75ms. Keep this ID9 comparison
             // independent of SAP, HEVC and resource/RECORD ordering.
-            crate::emit_log("ID9: screen SETUP latencyMs=75 reference=box-firmware; receiver acceptance pending");
+            if self.params.is_zhiduojing_aibox() {
+                crate::emit_log("AIBox: type 110 SETUP latencyMs=75 after RECORD and modesChanged");
+            } else {
+                crate::emit_log("ID9: screen SETUP latencyMs=75 reference=box-firmware; receiver acceptance pending");
+            }
             airplay::build_screen_setup_with_latency(conn_id,&self.uuid,75)
         } else if self.params.bmw_capabilities && self.params.bmw_box_bootstrap && !self.params.nbt_audio_first && !self.software_receiver {
             crate::emit_log("BMW-MGU: screen SETUP latencyMs=75 reference=box-firmware; vehicle validation pending");
@@ -135,7 +141,9 @@ impl ScreenSession {
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);
         if self.params.ccnc_session(self.software_receiver, self.shared.is_some()) {
             sender.delay_ccnc_first_keep_alive();
-            sender.enable_ccnc_retained_lifecycle();
+            sender.enable_retained_lifecycle();
+        } else if self.params.is_zhiduojing_aibox() {
+            sender.enable_retained_lifecycle();
         }
         // #367: CarPlayBox firmware (CarLifeProxy 0x5bd6c) only posts
         // EVENT_ARIPLAY_SWITCH_DISPLAY (enabling touch & forceKeyFrame) when the
@@ -144,7 +152,8 @@ impl ScreenSession {
         sender.set_hevc_allowed(self.hevc_allowed);
         sender.attach_diagnostics(self.params.pipeline.clone(),conn_id as u64);
         sender.carwith_startup = self.control.carwith_startup().map(|trace| (trace, conn_id as u64));
-        sender.live_start = self.startup_claim.is_some();
+        sender.aibox_grant_guard = self.params.is_zhiduojing_aibox();
+        sender.live_start = self.startup_claim.is_some() || sender.aibox_grant_guard;
         if self.params.carwith_stretch { sender.set_display_target(self.display.0,self.display.1); }
         sender.set_ownership(self.owned.clone());
         sender.first_frame_written = self.first_frame_written.clone();

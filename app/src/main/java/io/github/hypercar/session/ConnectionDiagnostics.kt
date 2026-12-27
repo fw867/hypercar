@@ -306,6 +306,11 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         val at = parts[0].toLongOrNull()?.takeIf { it >= t.anchorUptime } ?: return false
         val kind = parts[1]
         val event = MediaEvent(at, kind, clean(parts[2]))
+        // Pin the initial offer and the first usable stream separately (e.g. PCM → AAC fallback).
+        if (kind == "media_setup_offer" || kind == "media_setup_ready") {
+            if (history.lastOrNull()?.let { it.id == id && it.ended == null } != true ||
+                id <= clearedThrough || t.mediaKeyEvents.containsKey(kind)) return false
+        }
         if (kind in keyframeEvents) {
             keyframeIdentity.find(event.detail)?.destructured?.let { (conn, seq) ->
                 val connection = conn.toULongOrNull() ?: return false
@@ -314,6 +319,10 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
             }
         }
         val persist = when (kind) {
+            "media_setup_offer", "media_setup_ready" -> {
+                t.mediaKeyEvents[kind] = event
+                true
+            }
             "first_video_written", "hid_touch_in" -> {
                 val first = t.mediaKeyEvents.putIfAbsent(kind, event) == null
                 val firstMapped = kind == "hid_touch_in" && event.detail.endsWith("mapped=true") &&

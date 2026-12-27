@@ -26,6 +26,9 @@ pub(crate) struct ResourceStream {
     negotiated: bool,
     ever_installed: bool,
     startup_declaration: Option<(u64, Vec<u8>)>,
+    // #531: a negotiated socket is not permission to install a video sender.
+    aibox_pending: Option<Box<crate::screen::ScreenSender>>,
+    aibox_session: std::sync::Weak<ScreenSession>,
     ccnc_manual_take_pending: bool,
     pub(crate) installed: Option<GrantedTransport>,
     auto_retry_revision: Option<u64>,
@@ -38,6 +41,16 @@ fn hid_input_mode(id: &Value) -> Vec<u8> {
 }
 
 impl ScreenSession {
+    pub(crate) fn note_reconcile_failure(&self) {
+        let mut pipeline = self.params.pipeline.lock();
+        // A duplicate requestUI may time out after the first grant has already
+        // installed the sender. Only the socket writer can invalidate this TCP.
+        if self.params.is_zhiduojing_aibox() && pipeline.video_tcp.is_some() {
+            return;
+        }
+        pipeline.video_stream = "FAILED".into();
+    }
+
     /// #433: include the Take in the normal resource declaration. The video
     /// sender is installed only after its ACK, without an extra SETUP or RECORD.
     pub(crate) async fn activate_shared(&self, modes: &Mutex<Modes>, declaration: &[u8]) -> Result<(), String> {
@@ -91,7 +104,7 @@ impl ScreenSession {
                 let mut state = self.resource_state.lock().await;
                 let revision = transport.revision;
                 let installed_matches = state.installed == Some(transport)
-                    || (self.params.ccnc_startup()
+                    || ((self.params.ccnc_startup() || self.params.is_zhiduojing_aibox())
                         && state.installed.is_some_and(|s| s.connection_id == transport.connection_id));
                 if self.activated.load(Ordering::Acquire) && self.session_is_live()
                     && installed_matches && state.auto_retry_revision != Some(revision)
@@ -211,6 +224,79 @@ impl ScreenSession {
         Ok(())
     }
 
+    /// #531: this adapter can wait for a connected type 110 before releasing
+    /// its initial Take. Neither RECORD nor a modesChanged ACK grants the screen.
+    pub(crate) async fn bootstrap_aibox(self: &Arc<Self>, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
+        if !self.params.is_zhiduojing_aibox() || !self.params.id9_screen_bootstrap
+            || !self.params.screen_resource_lifecycle || self.shared.is_none() {
+            return Err("AIBox requires verified screen lifecycle".into());
+        }
+        let mut state = self.resource_state.lock().await;
+        crate::airplay::record_for_activation(&self.control, &self.params.pipeline).await?;
+        let (revision, declaration) = {
+            let m = modes.lock();
+            crate::emit_log(&format!("AIBox: RTSP#{} RECORD accepted, declaring live owners {}",
+                self.control.trace_id(), m.diagnostics()));
+            (m.screen_grant_generation(), m.declaration())
+        };
+        let reply = self.control.send_live_modes(modes, &declaration, Duration::from_secs(5), None).await?;
+        crate::resource_trace::validate_ack("AIBox RESOURCES", &reply)?;
+        crate::pipeline::activation(&self.params.pipeline, "RESOURCES_ACCEPTED");
+        if !self.session_is_live() { return Err("AIBox session ended before screen SETUP".into()); }
+        state.negotiated = true;
+        let sender = match self.open_while(|| self.session_is_live()).await {
+            Ok(sender) => sender,
+            Err(error) => {
+                crate::emit_log(&format!("AIBox: type 110 startup failed: {error}"));
+                let _ = self.release_resource_stream(&mut state).await;
+                return Err(error);
+            }
+        };
+        let granted = {
+            let m = modes.lock();
+            if !self.session_is_live() { return Err("AIBox session ended during screen SETUP".into()); }
+            self.owned.store(m.screen_owned(), Ordering::Release);
+            self.params.pipeline.lock().screen_owned = Some(m.screen_owned());
+            crate::emit_log(&format!("AIBox: type 110 TCP connected connId={:?} grant={} owned={} (no picture sent)",
+                sender.connection_id(), m.screen_grant_generation(), m.screen_owned()));
+            m.can_restore_screen(revision)
+        };
+        crate::pipeline::activation(&self.params.pipeline, "VIDEO_CHANNEL_READY");
+        state.aibox_session = Arc::downgrade(self);
+        state.startup_declaration = Some((revision, declaration));
+        if granted {
+            self.install_resource_sender(&mut state, modes, revision, sender).await?;
+        } else {
+            state.aibox_pending = Some(Box::new(sender));
+        }
+        self.keep_aibox_pending_alive(&state);
+        self.activated.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    // Start once per newly opened, parked socket. A rejected pump handoff
+    // returns that same sender under the resource lock and needs no new task.
+    fn keep_aibox_pending_alive(&self, state: &ResourceStream) {
+        let Some(id) = state.aibox_pending.as_ref().and_then(|s| s.connection_id()) else { return; };
+        self.params.pipeline.lock().video_stream = "WAIT_OWNERSHIP".into();
+        let weak = state.aibox_session.clone();
+        crate::callback_context::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(crate::screen::KEEPALIVE_INTERVAL_MS)).await;
+                let Some(session) = weak.upgrade() else { return; };
+                let mut state = session.resource_state.lock().await;
+                if !session.session_is_live() { return; }
+                let Some(sender) = state.aibox_pending.as_mut().filter(|s| s.connection_id() == Some(id)) else { return; };
+                // Never interleave a partial keepAlive with the pump's first config.
+                if !matches!(tokio::time::timeout(Duration::from_secs(1), sender.maybe_send_keep_alive()).await, Ok(Ok(()))) {
+                    session.discard_aibox_pending(&mut state, true);
+                    crate::emit_log("AIBox: pending type 110 keepAlive failed, discard TCP and renegotiate on grant");
+                    return;
+                }
+            }
+        });
+    }
+
     /// MBUX opens the screen TCP endpoint before RECORD, but never exposes it to the pump
     /// until RECORD succeeds. Event callbacks may arbitrate while this serialized bootstrap runs.
     pub async fn bootstrap_before_record(&self, modes: &Arc<Mutex<Modes>>) -> Result<(), String> {
@@ -302,7 +388,7 @@ impl ScreenSession {
             self.commands.send(ScreenCommand::InstallIfOwned {
                 sender, modes: modes.clone(), revision, reply: done,
             }).await.map_err(|_| "视频泵已退出".to_string())?;
-            if installed.await.map_err(|_| "视频安装未确认".to_string())? {
+            if installed.await.map_err(|_| "视频安装未确认".to_string())?.is_ok() {
                 state.installed = transport;
                 state.ever_installed = true;
                 if self.is_id9_bootstrap() {
@@ -318,9 +404,22 @@ impl ScreenSession {
         Ok(prepared)
     }
 
+    // Pending senders have TCP diagnostics but never reached the pump's Pause path.
+    fn discard_aibox_pending(&self, state: &mut ResourceStream, failed: bool) {
+        let Some(sender) = state.aibox_pending.take() else { return; };
+        let id = sender.connection_id();
+        drop(sender);
+        let mut pipeline = self.params.pipeline.lock();
+        if pipeline.video_tcp.as_ref().is_some_and(|tcp| Some(tcp.connection_id) == id) {
+            pipeline.retire_video_tcp();
+            if failed { pipeline.video_stream = "FAILED".into(); }
+        }
+    }
+
     /// Query after event workers are stopped: graceful exit includes only negotiated streams.
     pub async fn resource_teardown(&self, audio: Option<i64>) -> Vec<Value> {
-        let state = self.resource_state.lock().await;
+        let mut state = self.resource_state.lock().await;
+        self.discard_aibox_pending(&mut state, false);
         let mut streams = Vec::new();
         if state.negotiated { streams.push(Value::dict(vec![("type",Value::int(110)),("uuid",Value::str(&self.uuid))])); }
         if let Some(kind) = audio { streams.push(Value::dict(vec![("type",Value::int(kind))])); }
@@ -328,13 +427,16 @@ impl ScreenSession {
     }
 
     async fn release_resource_stream(&self, state: &mut ResourceStream) -> Result<(), String> {
+        // Even if Pause fails, the parked sender is already gone. Retire only its own trace.
+        let pending = state.aibox_pending.is_some();
+        self.discard_aibox_pending(state, false);
         let (done, released) = tokio::sync::oneshot::channel();
         tokio::time::timeout(Duration::from_secs(3), async {
             self.commands.send(ScreenCommand::Pause(done)).await.map_err(|_| "video pump closed")?;
             released.await.map_err(|_| "video pause not acknowledged")
         }).await.map_err(|_| "视频释放超时".to_string())?.map_err(str::to_string)?;
         // Pump acknowledgement follows socket drop. Never retain stale TCP samples as live facts.
-        self.params.pipeline.lock().retire_video_tcp();
+        if !pending { self.params.pipeline.lock().retire_video_tcp(); }
         state.installed = None;
         state.id9_ui_recovery = None;
         if let Some(signal) = &self.m2pro_first_request { signal.send_modify(|s| s.installed = None); }
@@ -357,12 +459,22 @@ impl ScreenSession {
         // Skip only the startup echo. Live requestUI and audio returns still get feedback.
         if self.params.is_wireless_box() || self.params.ccnc_startup() {
             let mut state = self.resource_state.lock().await;
+            if self.params.is_zhiduojing_aibox() && state.startup_declaration.is_none() {
+                // Live feedback may have installed this grant between bootstrap
+                // and the caller's startup pass. Don't ask for a second ACK.
+                let m = modes.lock();
+                if self.session_is_live() && self.params.pipeline.lock().video_stream != "FAILED"
+                    && (state.installed.is_some_and(|s| m.can_restore_screen(s.revision))
+                        || (!m.screen_owned() && state.aibox_pending.is_some())) {
+                    return Ok(());
+                }
+            }
             if let Some((grant, sent)) = state.startup_declaration.take() {
                 let open = {
                     let m = modes.lock();
                     if self.session_is_live() && m.screen_grant_generation() == grant && m.declaration() == sent {
                         let mut pipeline = self.params.pipeline.lock();
-                        if !m.screen_owned() && !state.negotiated {
+                        if !m.screen_owned() && (!state.negotiated || state.aibox_pending.is_some()) {
                             pipeline.video_stream = "WAIT_OWNERSHIP".into();
                             return Ok(());
                         }
@@ -487,6 +599,10 @@ impl ScreenSession {
                 } else {
                     self.control.send_mode_feedback(modes, &declaration).await
                 }.and_then(|response| {
+                        if self.params.is_zhiduojing_aibox() {
+                            crate::resource_trace::validate_ack("AIBox SCREEN_MODES", &response)?;
+                            return Ok(response);
+                        }
                         // Apply the same ACK rules to both ccNC declarations. A
                         // malformed status must not be mistaken for an absent key.
                         if self.params.ccnc_startup() && self.shared.is_some() {
@@ -525,14 +641,30 @@ impl ScreenSession {
             }
             if modes.lock().screen_grant_generation() != revision { continue; }
             let failed = self.params.pipeline.lock().video_stream == "FAILED";
+            // A failed modes reply doesn't invalidate the socket. Only a failed
+            // keepAlive removes the pending sender before a subsequent grant.
+            if let Some(sender) = state.aibox_pending.take() {
+                if !can_open {
+                    state.aibox_pending = Some(sender);
+                    self.params.pipeline.lock().video_stream = "WAIT_OWNERSHIP".into();
+                    crate::emit_log("AIBox: holding type 110 TCP for screen grant, keepAlive only");
+                    return Ok(());
+                }
+                crate::emit_log(&format!("AIBox: grant={revision} reuse type 110 connId={:?}, request VideoConfig + live IDR",
+                    sender.connection_id()));
+                if !self.install_resource_sender(&mut state, modes, transport, *sender).await? { continue; }
+                if modes.lock().screen_grant_generation() != revision { continue; }
+                return Ok(());
+            }
             let id9_ui_rebuild = state.negotiated && can_open && !failed
                 && state.installed.map(|s| s.revision) == Some(transport)
                 && self.should_rebuild_id9_bootstrap_screen(&mut state, revision, transport, pending_ui.take());
             if state.negotiated && (!can_open || state.installed.map(|s|s.revision) != Some(transport) || failed || id9_ui_rebuild) {
-                // #497: retain the live ccNC type 110 socket, keepAlive and encoder across
-                // reverse-camera borrow/take and return; fall back to full rebuild only on TCP failure.
-                let ccnc_retained = self.params.ccnc_startup() && self.shared.is_some() && !failed && state.installed.is_some();
-                if ccnc_retained {
+                // #497 / #531: the pump retains its TCP and gates every picture
+                // against live ownership. Only a failed transport needs another SETUP.
+                let retained = self.params.ccnc_startup() || self.params.is_zhiduojing_aibox();
+                if retained && self.shared.is_some() && !failed && state.installed.is_some() {
+                    let label = if self.params.is_zhiduojing_aibox() { "AIBox" } else { "ccNC" };
                     // The event reader closes the video gate under this lock.
                     // A late ACK must not reopen it after a newer camera Borrow.
                     let conn_id = state.installed.map_or(0, |s| s.connection_id);
@@ -549,11 +681,11 @@ impl ScreenSession {
                     }
                     if can_open {
                         crate::emit_log(&format!(
-                            "SCREEN-LIFECYCLE: ccNC screen returned revision={revision}; reusing live type 110 connId={conn_id}"
+                            "SCREEN-LIFECYCLE: {label} screen returned revision={revision}; reusing live type 110 connId={conn_id}"
                         ));
                     } else {
                         crate::emit_log(&format!(
-                            "SCREEN-LIFECYCLE: ccNC receiver holds screen revision={revision}; retaining live type 110 connId={conn_id}"
+                            "SCREEN-LIFECYCLE: {label} receiver holds screen revision={revision}; retaining live type 110 connId={conn_id}"
                         ));
                     }
                     return Ok(());
@@ -589,12 +721,16 @@ impl ScreenSession {
 
     async fn establish_resource_stream(&self, state: &mut ResourceStream, modes: &Arc<Mutex<Modes>>,
         revision: u64, transport_retry: bool) -> Result<bool,String> {
-        let current = || self.session_is_live() && modes.lock().can_open_main(revision);
+        let aibox = self.params.is_zhiduojing_aibox();
+        let can_connect = || {
+            if aibox { return self.session_is_live(); }
+            !transport_retry || (self.session_is_live() && modes.lock().can_open_main(revision))
+        };
         if !self.session_is_live() || !modes.lock().begin_main_setup(revision) { return Ok(false); }
         self.params.pipeline.lock().video_stream = "REBUILDING".into();
         // SETUP may have allocated a stream even if its response or the local TCP dial failed.
         state.negotiated = true;
-        let sender = match self.open_while(|| !transport_retry || current()).await {
+        let sender = match self.open_while(can_connect).await {
             Ok(sender) => sender,
             Err(error) => {
                 if self.session_is_live() {
@@ -603,6 +739,14 @@ impl ScreenSession {
                 return Err(error);
             }
         };
+        let installed = self.install_resource_sender(state, modes, revision, sender).await?;
+        if aibox && !installed { self.keep_aibox_pending_alive(state); }
+        Ok(installed)
+    }
+
+    async fn install_resource_sender(&self, state: &mut ResourceStream, modes: &Arc<Mutex<Modes>>,
+        revision: u64, sender: crate::screen::ScreenSender) -> Result<bool, String> {
+        let current = || self.session_is_live() && modes.lock().can_open_main(revision);
         if !state.ever_installed && current() {
             if let Err(error) = self.arm_box_hids(modes, revision).await {
                 drop(sender);
@@ -611,14 +755,22 @@ impl ScreenSession {
             }
         }
         let transport = sender.transport_for(revision);
-        let accepted = if current() {
+        let outcome = if current() {
             let (done, installed) = tokio::sync::oneshot::channel();
             self.commands.send(ScreenCommand::InstallIfOwned {
                 sender, modes: modes.clone(), revision, reply: done,
             }).await.map_err(|_| "视频泵已退出".to_string())?;
             installed.await.map_err(|_| "视频安装未确认".to_string())?
-        } else { drop(sender); false };
-        if !accepted {
+        } else { Err(Box::new(sender)) };
+        if let Err(sender) = outcome {
+            // The receiver can take the screen while HID is being armed or
+            // while the pump is queued. Preserve the untouched preconnected socket.
+            if self.params.is_zhiduojing_aibox() && self.session_is_live() {
+                crate::emit_log(&format!("AIBox: grant={revision} retired before install, keep type 110 connId={:?}", sender.connection_id()));
+                state.aibox_pending = Some(sender);
+                return Ok(false);
+            }
+            drop(sender);
             if self.session_is_live() { self.release_resource_stream(state).await?; }
             return Ok(false);
         }
@@ -719,6 +871,7 @@ pub(crate) mod tests {
             let pipeline=Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
             pipeline.lock().audio_ready=true;
             let params=AirplayParams {
+                corsair_audio:None,
                 wifi_mac_address:None,
                 manual_connection:false,
                 car_ip:"127.0.0.1".into(),airplay_port:7000,device_id:"test".into(),device_name:"Test phone".into(),identity_path:"unused".into(),
@@ -1935,6 +2088,273 @@ pub(crate) mod tests {
         exercise_wireless_box_hids(false, true).await;
     }
 
+    async fn aibox_fixture() -> Fixture {
+        let info = Value::dict(vec![("modes", m2pro_take())]);
+        let mut f = Fixture::new(Modes::aibox_initial(&info, true)).await;
+        enable_id9(&mut f);
+        let session = Arc::get_mut(&mut f.session).unwrap();
+        session.params.head_unit_profile = "zhiduojing_aibox".into();
+        session.params.bmw_capabilities = false;
+        session.params.pipeline.lock().control_trace_id = Some(session.control.trace_id());
+        session.bootstrap_hids = vec![Value::str("0"), Value::str("3")];
+        f
+    }
+
+    #[tokio::test]
+    async fn aibox_preconnects_once_but_waits_for_grant_and_fresh_picture() {
+        use crate::video_format::{FrameOrigin, VideoCodec};
+        for during_setup in [false, true] {
+            let mut f = aibox_fixture().await;
+            let (session, modes) = (f.session.clone(), f.modes.clone());
+            let task = tokio::spawn(async move {
+                session.bootstrap_aibox(&modes).await?;
+                session.reconcile_after_record(&modes).await
+            });
+            let record = read(&mut f.car).await;
+            assert!(record.first_line.starts_with("RECORD "));
+            reply(&mut f.car, &record, 200, &[]).await;
+            f.modes_reply_with_audio(2, 2).await;
+            let setup = read(&mut f.car).await;
+            let release = |m: &mut Modes| { m2pro_release(m, &[1]); m.request_ui(); };
+            if during_setup { f.update(release); }
+            let (mut video, id) = f.setup_reply(&setup).await;
+            let task = if during_setup { task } else {
+                task.await.unwrap().unwrap();
+                assert_eq!(f.session.params.pipeline.lock().video_stream, "WAIT_OWNERSHIP");
+                assert!(f.session.resource_state.lock().await.aibox_pending.is_some());
+                // A successful ACK and an early requestUI cannot defeat NEVER.
+                f.update(|m| m.request_ui());
+                let early = f.reconcile();
+                f.modes_reply_with_audio(2, 2).await;
+                early.await.unwrap().unwrap();
+                assert!(!f.modes.lock().screen_owned());
+                f.source.send(SourceEvent::h264(1, vec![0,0,1,0x67,0x42,0,31,0,0,1,0x68,1,0,0,1,0x65,8])).unwrap();
+                // Read through a real keepAlive boundary rather than assuming
+                // that no bytes arrive during a short scheduler-dependent gap.
+                let mut header = [0; 128];
+                tokio::time::timeout(Duration::from_secs(3), video.read_exact(&mut header)).await.unwrap().unwrap();
+                assert_eq!(header[4], 2);
+                assert_eq!(&header[..4], &[0; 4]);
+                f.update(release);
+                f.reconcile()
+            };
+            f.modes_reply_with_audio(1, 2).await;
+            let hid = read(&mut f.car).await;
+            assert_eq!(hid.body, hid_input_mode(&Value::str("0")));
+            reply(&mut f.car, &hid, 200, &[]).await;
+            task.await.unwrap().unwrap();
+            f.update(|m| m.request_ui());
+            let repeated = f.reconcile();
+            f.modes_reply_with_audio(1, 2).await;
+            repeated.await.unwrap().unwrap();
+            assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, id);
+            assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+            f.source.send(SourceEvent::VideoFrameTagged {
+                pts_us: 1000, data: vec![0,0,1,0x67,0x42,0,31,0,0,1,0x68,1,0,0,1,0x65,9],
+                codec: VideoCodec::H264, origin: FrameOrigin::Cached, projection_trace: 0, source_at: None,
+            }).unwrap();
+            // Checks VideoConfig before IDR, decrypts the first picture with
+            // nonce zero, and rejects either the old (8) or cached (9) payload.
+            f.video_frame(&mut video, id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn aibox_stale_pump_handoff_returns_the_socket_to_the_next_grant() {
+        let mut f = aibox_fixture().await;
+        // Hold the actual install command at the pump boundary. The first
+        // handoff must be rejected even if another grant arrives before dequeue.
+        let (tx, mut pending) = mpsc::channel(2);
+        let session = Arc::get_mut(&mut f.session).unwrap();
+        let pump = std::mem::replace(&mut session.commands, tx);
+        session.bootstrap_hids.clear();
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let task = tokio::spawn(async move {
+            session.bootstrap_aibox(&modes).await?;
+            session.reconcile_after_record(&modes).await
+        });
+        let record = read(&mut f.car).await;
+        assert!(record.first_line.starts_with("RECORD "));
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply_with_audio(2, 2).await;
+        let setup = read(&mut f.car).await;
+        f.update(|m| m2pro_release(m, &[1]));
+        let (mut video, id) = f.setup_reply(&setup).await;
+        f.modes_reply_with_audio(1, 2).await;
+        let old = tokio::time::timeout(Duration::from_secs(2), pending.recv()).await.unwrap().unwrap();
+        assert!(matches!(&old, ScreenCommand::InstallIfOwned { .. }));
+        f.update(|m| borrow(m, 1000));
+        f.update(end_parking);
+        pump.send(old).await.unwrap();
+        f.modes_reply_with_audio(1, 2).await;
+        let new = tokio::time::timeout(Duration::from_secs(2), pending.recv()).await.unwrap().unwrap();
+        let ScreenCommand::InstallIfOwned { sender, revision, .. } = &new else { panic!("unexpected stream teardown") };
+        assert_eq!(sender.connection_id(), Some(id));
+        assert_eq!(*revision, f.modes.lock().screen_grant_generation());
+        pump.send(new).await.unwrap();
+        task.await.unwrap().unwrap();
+        f.video_frame(&mut video, id).await;
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+    }
+
+    #[tokio::test]
+    async fn aibox_teardown_retires_preconnected_tcp_without_losing_disconnect_diagnostics() {
+        let mut f = aibox_fixture().await;
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let task = tokio::spawn(async move { session.bootstrap_aibox(&modes).await });
+        let record = read(&mut f.car).await;
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply_with_audio(2, 2).await;
+        let setup = read(&mut f.car).await;
+        let (_video, id) = f.setup_reply(&setup).await;
+        task.await.unwrap().unwrap();
+        assert_eq!(f.session.resource_teardown(None).await.len(), 1);
+        let pipeline = f.session.params.pipeline.lock();
+        assert!(pipeline.video_tcp.is_none());
+        assert_eq!(pipeline.last_video_tcp().unwrap().connection_id, id);
+    }
+
+    #[tokio::test]
+    async fn aibox_tcp_recovery_keeps_the_replacement_if_parking_starts_during_setup() {
+        let mut f = aibox_fixture().await;
+        Arc::get_mut(&mut f.session).unwrap().bootstrap_hids.clear();
+        f.update(|m| m2pro_release(m, &[1]));
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let boot = tokio::spawn(async move { session.bootstrap_aibox(&modes).await });
+        let record = read(&mut f.car).await;
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply_with_audio(1, 2).await;
+        let setup = read(&mut f.car).await;
+        let (mut first, old_id) = f.setup_reply(&setup).await;
+        boot.await.unwrap().unwrap();
+        f.video_frame(&mut first, old_id).await;
+
+        // Inject the exact writer failure rather than racing TCP reset delivery.
+        let failed = f.session.resource_state.lock().await.installed.unwrap();
+        f.session.transport_failures.send_replace(Some(failed));
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let worker = tokio::spawn(async move { session.monitor_transport_failures(&modes).await });
+        f.teardown_reply().await;
+        let setup = read(&mut f.car).await;
+        f.update(|m| borrow(m, 1000));
+        let (mut replacement, id) = f.setup_reply(&setup).await;
+        assert_ne!(id, old_id);
+        let mut header = [0; 128];
+        tokio::time::timeout(Duration::from_secs(3), replacement.read_exact(&mut header)).await.unwrap().unwrap();
+        assert_eq!(&header[..5], &[0, 0, 0, 0, 2]);
+        f.update(end_parking);
+        let resume = f.reconcile();
+        f.modes_reply_with_audio(1, 2).await;
+        resume.await.unwrap().unwrap();
+        f.video_frame(&mut replacement, id).await;
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, id);
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 1);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn aibox_late_startup_pass_and_failed_feedback_preserve_the_live_tcp() {
+        let mut f = aibox_fixture().await;
+        Arc::get_mut(&mut f.session).unwrap().bootstrap_hids.clear();
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let boot = tokio::spawn(async move { session.bootstrap_aibox(&modes).await });
+        let record = read(&mut f.car).await;
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply_with_audio(2, 2).await;
+        let setup = read(&mut f.car).await;
+        let (mut video, id) = f.setup_reply(&setup).await;
+        boot.await.unwrap().unwrap();
+        f.update(|m| m2pro_release(m, &[1]));
+        let grant = f.reconcile();
+        f.modes_reply_with_audio(1, 2).await;
+        grant.await.unwrap().unwrap();
+        f.session.reconcile_after_record(&f.modes).await.unwrap();
+        f.video_frame(&mut video, id).await;
+
+        let repeated = f.reconcile();
+        let command = read(&mut f.car).await;
+        assert!(command.first_line.starts_with("POST /command "));
+        reply(&mut f.car, &command, 500, &[]).await;
+        assert!(repeated.await.unwrap().is_err());
+        f.session.note_reconcile_failure();
+        assert_eq!(f.session.params.pipeline.lock().video_stream, "READY");
+
+        let control = f.session.control.trace_id();
+        let pipeline = &f.session.params.pipeline;
+        f.update(|m| borrow(m, 1000));
+        crate::screen::retained_screen_changed(pipeline, control, false, f.modes.lock().screen_grant_generation());
+        let hold = f.reconcile();
+        f.modes_reply_with_audio(2, 2).await;
+        hold.await.unwrap().unwrap();
+        assert_eq!(f.session.params.pipeline.lock().video_stream, "WAIT_OWNERSHIP");
+        f.source.send(SourceEvent::VideoFrameTagged {
+            pts_us: 3000, data: vec![0,0,1,0x65,0x55],
+            codec: crate::video_format::VideoCodec::H264, origin: crate::video_format::FrameOrigin::Live,
+            projection_trace: 0, source_at: Some(tokio::time::Instant::now() - Duration::from_secs(1)),
+        }).unwrap();
+        f.update(end_parking);
+        crate::screen::retained_screen_changed(&f.session.params.pipeline, control, true, f.modes.lock().screen_grant_generation());
+        let resume = f.reconcile();
+        f.modes_reply_with_audio(1, 2).await;
+        resume.await.unwrap().unwrap();
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, id);
+        f.source.send(SourceEvent::h264(4000, vec![0,0,1,0x65,0x66])).unwrap();
+        next_m2pro_record(&mut video, 1, id, 1).await;
+        assert_eq!(next_m2pro_record(&mut video, 0, id, 1).await, [0,0,0,2,0x65,0x66]);
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 0);
+    }
+
+    #[tokio::test]
+    async fn aibox_release_during_record_is_reflected_in_the_initial_declaration() {
+        let mut f = aibox_fixture().await;
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let task = tokio::spawn(async move {
+            session.bootstrap_aibox(&modes).await?;
+            session.reconcile_after_record(&modes).await
+        });
+        let record = read(&mut f.car).await;
+        assert!(record.first_line.starts_with("RECORD "));
+        f.update(|m| m2pro_release(m, &[1]));
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply_with_audio(1, 2).await;
+        let setup = read(&mut f.car).await;
+        let (mut video, id) = f.setup_reply(&setup).await;
+        let hid = read(&mut f.car).await;
+        assert_eq!(hid.body, hid_input_mode(&Value::str("0")));
+        reply(&mut f.car, &hid, 200, &[]).await;
+        task.await.unwrap().unwrap();
+        f.video_frame(&mut video, id).await;
+    }
+
+    #[tokio::test]
+    async fn aibox_rejected_declaration_never_starts_a_video_transport() {
+        let mut f = aibox_fixture().await;
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let task = tokio::spawn(async move { session.bootstrap_aibox(&modes).await });
+        let record = read(&mut f.car).await;
+        assert!(record.first_line.starts_with("RECORD "));
+        reply(&mut f.car, &record, 200, &[]).await;
+        let declaration = read(&mut f.car).await;
+        assert!(declaration.first_line.starts_with("POST /command "));
+        reply(&mut f.car, &declaration, 200, &bplist::encode(&Value::dict(vec![("status", Value::int(1))]))).await;
+        assert!(task.await.unwrap().is_err());
+        assert!(!f.session.activated.load(Ordering::Acquire));
+        assert!(f.session.resource_teardown(None).await.is_empty());
+    }
+
+    #[test]
+    fn aibox_partial_modes_and_interruptible_parking_are_not_a_screen_grant() {
+        let mut modes = Modes::aibox_initial(&Value::dict(vec![("modes", Value::dict(vec![]))]), true);
+        assert!(!modes.screen_owned() && !modes.audio_owned());
+        modes.request_ui();
+        assert!(modes.screen_owned());
+        borrow(&mut modes, 100);
+        modes.request_ui();
+        assert!(!modes.screen_owned());
+        end_parking(&mut modes);
+        assert!(modes.screen_owned());
+    }
+
     async fn exercise_wireless_box_hids(silent_first: bool, delayed: bool) {
         let info = if delayed { Value::dict(vec![("modes", m2pro_take())]) } else { Value::dict(vec![]) };
         let mut f = Fixture::new(Modes::screen_initial(&info, true, "box", true)).await;
@@ -2355,7 +2775,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn m2pro_take() -> Value {
+    pub(crate) fn m2pro_take() -> Value {
         Value::dict(vec![("resources", Value::array(vec![Value::dict(vec![
             ("resourceID", Value::int(1)), ("transferType", Value::int(1)),
             ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(1000)),
@@ -3159,7 +3579,7 @@ pub(crate) mod tests {
         {let mut m=modes.lock();borrow(&mut m,100);m.request_ui();assert!(m.screen_owned());}
         let pipeline=Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
         let pump=tokio::spawn(video_pump(Arc::new(Notify::new()),Arc::new(Mutex::new(PumpStat::default())),true,pipeline,rx,video_rx,None,30,None,None));
-        assert!(!tokio::time::timeout(Duration::from_secs(1),accepted).await.unwrap().unwrap());
+        assert!(tokio::time::timeout(Duration::from_secs(1),accepted).await.unwrap().unwrap().is_err());
         let mut byte=[0];assert_eq!(peer.read(&mut byte).await.unwrap(),0);
         pump.abort();drop(source);
     }

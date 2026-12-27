@@ -6,6 +6,90 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class M2ProHeadsetTest {
+    @Test fun trackReleaseBeforeProofDispatchSkipsStaleRequestAndAllowsFreshProof() {
+        val proof = HeadsetProof()
+        val requests = mutableListOf<HeadsetProof.Request>()
+        fun reserve(revision: Int, time: Long) = proof.sample(revision, time) { requests.add(it) }
+        assertTrue(reserve(7, 0).pending)
+        assertFalse(proof.admit(requests.first(), 8, 1))
+        assertTrue(reserve(8, 2).pending)
+        assertFalse(proof.admit(requests.first(), 8, 3))
+        assertTrue(proof.admit(requests.last(), 8, 4))
+        assertTrue(proof.complete(requests.last(), 8, 5, intArrayOf(1, 0)))
+        assertArrayEquals(intArrayOf(1, 0), reserve(8, 6).counts)
+        assertEquals(2, requests.size)
+        assertTrue(reserve(9, 7).pending)
+        assertFalse(proof.admit(requests.last(), 9, 7 + HeadsetProof.TIMEOUT_MS))
+    }
+
+    @Test fun corsairDoesNotReplayWhenASubmixIsMirroredOrTheProofIsStale() {
+        assertFalse(HeadsetPlayback.singleOutputSufficient(strict = true, sdk = 36))
+        assertFalse(HeadsetPlayback.singleOutputSufficient(strict = true, sdk = 37))
+        assertTrue(HeadsetPlayback.singleOutputSufficient(strict = true, sdk = 35))
+        assertTrue(HeadsetPlayback.singleOutputSufficient(strict = false, sdk = 36))
+        val submix = Device.TYPE_REMOTE_SUBMIX
+        assertTrue(HeadsetPlayback.allSubmix(listOf(submix)) { it })
+        assertFalse(HeadsetPlayback.allSubmix(listOf(submix, Device.TYPE_BLUETOOTH_A2DP)) { it })
+        assertFalse(HeadsetPlayback.allSubmix(listOf(submix, null)) { it })
+        assertFalse(HeadsetPlayback.allSubmix(emptyList<Int>()) { it })
+        val car = M2ProHeadset("AA:BB:CC:DD:EE:FF", corsairCurrent = { true })
+        val proof = HeadsetProof()
+        val requests = mutableListOf<HeadsetProof.Request>()
+        fun route(revision: Int, at: Long) = car.resolve(setOf(7), null, mutableSetOf(null), mutableSetOf(),
+            intArrayOf(1, 0), booleanArrayOf(false, false)) {
+            proof.sample(revision, at) { requests.add(it) }
+        }
+        assertTrue(route(1, 0).holdMedia)
+        assertFalse(proof.complete(requests.single(), 2, 1, intArrayOf(1, 0)))
+        assertTrue(route(2, 2).holdMedia)
+        assertTrue(proof.complete(requests.last(), 2, 3, intArrayOf(-1, 0)))
+        assertNull(route(2, 4).media)
+        assertTrue(route(3, 5).holdMedia)
+        assertTrue(proof.complete(requests.last(), 3, 6, intArrayOf(1, 0)))
+        val replay = route(3, 7)
+        assertFalse(replay.holdMedia)
+        assertEquals(7, replay.media)
+        assertTrue(route(4, 8).holdMedia)
+    }
+
+    @Test fun corsairOnlyAdmitsTheCurrentCarAndRequiresProofOfDiversionPerLane() {
+        var live = true
+        val address = "AA:BB:CC:DD:EE:FF"
+        val car = M2ProHeadset(address, corsairCurrent = { live })
+        assertTrue(car.eligible(Device.TYPE_BLUETOOTH_A2DP, address.lowercase(), ""))
+        assertFalse(car.eligible(Device.TYPE_BLUETOOTH_A2DP, "BB:CC:DD:EE:FF:00", "Lincoln"))
+        assertFalse(car.eligible(Device.TYPE_BLE_HEADSET, address, "Lincoln"))
+        assertFalse(car.eligible(Device.TYPE_BUILTIN_SPEAKER, address, "Lincoln"))
+        assertTrue(car.canWrite(7, true, 7, Device.TYPE_BLUETOOTH_A2DP, address))
+        assertFalse(car.canWrite(7, true, 7, Device.TYPE_BLUETOOTH_A2DP, "BB:CC:DD:EE:FF:00"))
+        assertFalse(car.canWrite(7, true, 7, Device.TYPE_BLUETOOTH_A2DP))
+        assertFalse(car.canWrite(7, true, null, null))
+        for (masked in listOf("", "02:00:00:00:00:00", "00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF")) {
+            assertFalse(M2ProHeadset(masked, corsairCurrent = { true }).eligible(Device.TYPE_BLUETOOTH_A2DP, masked, ""))
+        }
+        fun resolve(count: Int, media: MutableSet<Int?> = mutableSetOf()) = car.resolve(
+            setOf(7), null, media, mutableSetOf(), intArrayOf(count, 0), booleanArrayOf(media.isNotEmpty(), false)
+        ) { error("No redacted player") }
+        assertNull(resolve(0).media)
+        val replay = resolve(1)
+        assertEquals(7, replay.media)
+        assertNull(replay.tts)
+        val old = car.bind(replay)
+        val native = resolve(1, mutableSetOf(7))
+        assertTrue(native.nativeMedia)
+        assertNull(car.bind(native).media)
+        assertFalse(car.disconnecting(old))
+        assertNull(resolve(1, mutableSetOf(null)).media)
+        val redacted = car.resolve(setOf(7), null, mutableSetOf(null), mutableSetOf(),
+            intArrayOf(1, 0), booleanArrayOf(false, false)) { HeadsetProof.Sample(null) }
+        assertNull(redacted.media)
+        assertNull(car.fallback(setOf(7, 8), 7, emptySet()))
+        live = false
+        assertFalse(car.canWrite(7, true, 7, Device.TYPE_BLUETOOTH_A2DP, address))
+        assertFalse(car.eligible(Device.TYPE_BLUETOOTH_A2DP, address, ""))
+        assertNull(resolve(1).media)
+    }
+
     @Test fun slowProofDoesNotBlockOtherLaneOrQueueAnotherQuery() {
         val proof = HeadsetProof()
         val requests = mutableListOf<HeadsetProof.Request>()

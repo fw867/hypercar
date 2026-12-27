@@ -469,6 +469,28 @@ class ConnectionDiagnosticsTest {
         assertTrue(summary.contains("1002ms video_write_end conn=42"))
     }
 
+    @Test fun firstMediaOfferAndAcceptedFallbackSurviveFeedbackRolloverOnlyInTheirEngine() {
+        val journal = ConnectionDiagnostics { 1_000L }
+        val attempt = journal.begin("manual", "denso_outback")
+        journal.engineStarted(attempt, 2, null, 1_000, 5_000)
+        fun setup(kind: String, codec: String, engine: Long = 2) = journal.mediaEvent(attempt, engine,
+            "MEDIA-TIMELINE: 1002 media_setup_$kind codec=$codec audioLatencyMs=135 latencySource=receiver")
+        assertFalse(setup("offer", "stale", 1))
+        assertTrue(setup("offer", "Pcm"))
+        assertFalse(setup("offer", "Aac"))
+        assertTrue(setup("ready", "Aac"))
+        assertFalse(setup("ready", "later"))
+        repeat(32) { journal.mediaEvent(attempt, 2, "MEDIA-TIMELINE: ${1100 + it} feedback_ok ok") }
+        val summary = journal.mediaSummaries().values.single()
+        assertTrue(summary, summary.contains("media_setup_offer codec=Pcm"))
+        assertTrue(summary, summary.contains("media_setup_ready codec=Aac audioLatencyMs=135 latencySource=receiver"))
+        journal.engineStarted(attempt, 3, null, 2_000, 6_000)
+        assertFalse(setup("ready", "late"))
+        assertTrue(journal.mediaSummaries().isEmpty())
+        journal.clearLogHistory()
+        assertFalse(journal.mediaEvent(attempt, 3, "MEDIA-TIMELINE: 2001 media_setup_offer codec=Pcm"))
+    }
+
     @Test fun overlappingRequestsAndRepeatedNumbersOnNewScreenSurviveFeedbackRollover() {
         val journal = ConnectionDiagnostics { 1_000L }
         val attempt = journal.begin("manual", "bmw_id85")

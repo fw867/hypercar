@@ -132,10 +132,14 @@ interface ISpikeShell {
     String detachMapSurface(IBinder owner, int displayId, IMapCardTouchAdmission admission);
     /** Visible guidance fields from the caller's dedicated Baidu map display only. */
     String readBaiduGuidance(IBinder owner, int displayId);
-    /** Read-only final check of a previously identified Xiaomi CarWith Baidu surface. */
-    boolean matchesCarWithBaiduMap(IBinder owner, in String[] identity);
+    /** Read-only final check of a previously identified Xiaomi CarWith map window. */
+    boolean matchesCarWithMapWindow(IBinder owner, in String[] identity);
     /** Second-stage recovery only for an owned, isolated home display. */
     String reconnectLockedHomeSurface(IBinder owner, int displayId, in Surface surface, IMapCardTouchAdmission admission);
     /** Re-submit only the current home or fullscreen map output, without resizing it. */
     boolean refreshLockedProjectionSurface(IBinder owner, int displayId, in Surface surface, boolean map, IMapCardTouchAdmission admission);
+    /** Only a visible app pane, never the map, home or an idle player display. */
+    String restoreCurrentMediaPower(IBinder owner, int displayId, IMapCardTouchAdmission admission);
+    /** Require complete output evidence for Corsair. Never downgrade to the legacy query. */
+    int[] corsairDivertedPlaybackCounts();
 }

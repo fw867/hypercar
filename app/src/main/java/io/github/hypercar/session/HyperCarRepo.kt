@@ -37,6 +37,7 @@ import io.github.hypercar.bluetooth.SystemDiscoverabilityPrompt
 import io.github.hypercar.bluetooth.firstPairingDiscoverabilityReady
 import io.github.hypercar.autowake.HyperCarService
 import io.github.hypercar.carui.CarUiCaster
+import io.github.hypercar.carui.HomeStartFailure
 import io.github.hypercar.carui.CarMediaKeys
 import io.github.hypercar.carui.MusicBridge
 import io.github.hypercar.core.AudioStats
@@ -44,6 +45,7 @@ import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.ReceiverPairingRecovery
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.core.SessionSnapshot
+import io.github.hypercar.core.HomeStartIssue
 import io.github.hypercar.core.VideoStats
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.iap2.Hcp3AudioHandoff
@@ -96,6 +98,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import io.github.hypercar.net.CtrlInvitationInbox
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.sync.withLock
@@ -304,7 +307,9 @@ object HyperCarRepo {
                 val iap2Profile = sessionProfile
                 val toyotaDiagnostics = sessionProfile?.id == HeadUnitProfiles.TOYOTA_WILDLANDER_ID
                 val toyotaRoute = if (toyotaDiagnostics) toyotaLibraryRoute(sockets.network, confirmedTarget, toyotaEndpoint) else null
-                val callbackOwner = engineCallbacks.begin()
+                val corsair = iap2Profile?.id == HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID
+                val corsairLocal = iap2Profile?.useCorsairA2dp == true && json.contains("\"corsair_audio\":\"a2dp\"")
+                val callbackOwner = engineCallbacks.begin(nativeMedia = corsairLocal)
                 val engineLosses = wifiLosses
                 io.github.hypercar.carui.CarReceiverUi.reset()
                 log("CORE-OWNER: start owner=$callbackOwner attempt=$attempt network=${sockets.network}")
@@ -326,16 +331,28 @@ object HyperCarRepo {
                     sessionLive.get() && connectionAttemptId == attempt && sessionSockets === sockets &&
                         engineCallbacks.isCurrent(callbackOwner) && receiver.equals(sessionReceiverMac, ignoreCase = true)
                 }
-                fun sampleCadillacProfiles(stage: String, delayMs: Long) {
-                    if (iap2Profile?.id != HeadUnitProfiles.GM_CADILLAC_ID || bluetoothProfileReceiver == null) return
+                fun currentCorsair() = bluetoothProfileReceiver != null &&
+                    engineCallbacks.projectionOwner.value == callbackOwner && bluetoothReceiverCurrent() &&
+                    iap2?.activePeerAddress?.let { it.equals(bluetoothProfileReceiver, true) } != false
+                fun sampleAudioProfiles(stage: String, delayMs: Long) {
+                    val tag = when {
+                        corsair -> "CORSAIR"
+                        iap2Profile?.id == HeadUnitProfiles.GM_CADILLAC_ID -> "CADILLAC"
+                        else -> return
+                    }
+                    if (bluetoothProfileReceiver == null) return
                     scope.launch {
                         delay(delayMs)
                         if (!bluetoothReceiverCurrent()) return@launch
                         val state = CadillacHandoff.audioProfiles(appContext() ?: return@launch, bluetoothProfileReceiver)
-                        if (bluetoothReceiverCurrent()) mediaLog.offer("CADILLAC: attempt=$attempt engine=$callbackOwner stage=$stage $state")
+                        if (bluetoothReceiverCurrent()) mediaLog.offer("$tag: attempt=$attempt engine=$callbackOwner stage=$stage $state")
                     }
                 }
-                if (json.contains("\"cadillac_bluetooth_handoff\":true")) sampleCadillacProfiles("engine_start", 0)
+                if (corsair) {
+                    mediaLog.offer("CORSAIR: attempt=$attempt a2dp=$corsairLocal targetKnown=${bluetoothProfileReceiver != null} source=$sessionCarSource")
+                    sampleAudioProfiles("engine_start", 0)
+                    sampleAudioProfiles("start+10s", 10_000)
+                } else if (json.contains("\"cadillac_bluetooth_handoff\":true")) sampleAudioProfiles("engine_start", 0)
                 val assessmentSource = sessionCarSource
                 var assessmentHevc: Boolean? = null
                 _snapshots.update { it.clearVideoAssessment() }
@@ -358,14 +375,17 @@ object HyperCarRepo {
                 if (instrumentMusicMode != io.github.hypercar.settings.InstrumentMusicMode.Standard) {
                     noteInstrument(callbackOwner, InstrumentEvent.LyricsEnabled)
                 }
-                // Created only on the first verified CarWith packet, never on a Bluetooth name alone.
+                // Use the engine's session snapshot, never a later settings change.
                 val headsetDelegate = lazy {
-                    if (!m2proDiagnostics) return@lazy null
+                    if (!m2proDiagnostics && !corsairLocal) return@lazy null
                     val context = appContext() ?: return@lazy null
-                    val policy = io.github.hypercar.yadea.M2ProHeadset(receiver, mediaLog::offer)
+                    val policy = if (corsairLocal) {
+                        io.github.hypercar.yadea.M2ProHeadset(bluetoothProfileReceiver, mediaLog::offer, ::currentCorsair)
+                    } else io.github.hypercar.yadea.M2ProHeadset(receiver, mediaLog::offer)
                     val player = runCatching { io.github.hypercar.yadea.YadeaAudio(context, policy) {} }
                         .getOrElse {
-                            mediaLog.offer("M2PRO: headset unavailable ${it.javaClass.simpleName}")
+                            val tag = if (corsairLocal) "CORSAIR: A2DP" else "M2PRO: headset"
+                            mediaLog.offer("$tag unavailable ${it.javaClass.simpleName}")
                             return@lazy null
                         }
                     if (engineCallbacks.bindHeadset(callbackOwner, player)) player else {
@@ -409,6 +429,7 @@ object HyperCarRepo {
 
                     override fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {
                         if (pcm.isEmpty() && !headsetDelegate.isInitialized()) return
+                        if (corsairLocal && pcm.isNotEmpty() && !currentCorsair()) return
                         val player = headsetDelegate.value ?: return
                         when {
                             pcm.isNotEmpty() -> player.offer(tts, rate, channels, pcm)
@@ -504,8 +525,8 @@ object HyperCarRepo {
                         if (iap2Profile?.id == HeadUnitProfiles.GM_CADILLAC_ID) {
                             if (line.startsWith("HFP-NATIVE: disable_bluetooth_written ")) {
                                 mediaLog.offer("CADILLAC: attempt=$attempt engine=$callbackOwner ${line.substringAfter("HFP-NATIVE: ")}")
-                                sampleCadillacProfiles("written+2s", 2_000)
-                                sampleCadillacProfiles("written+90s", 90_000)
+                                sampleAudioProfiles("written+2s", 2_000)
+                                sampleAudioProfiles("written+90s", 90_000)
                             } else if (line.startsWith("CADILLAC: ")) {
                                 mediaLog.offer("$line attempt=$attempt engine=$callbackOwner")
                                 return
@@ -629,9 +650,8 @@ object HyperCarRepo {
                         }
                     }
                 } catch (cancelled: CancellationException) {
-                    engineCallbacks.retire()
+                    engineCallbacks.retireIfCurrent(callbackOwner) { SettingsStore.videoCapabilities.clear() }
                     hfpTimeline.retire(callbackOwner)
-                    SettingsStore.videoCapabilities.clear()
                     throw cancelled
                 }
                 if (started) rememberEndpoint(confirmedTarget)
@@ -682,6 +702,7 @@ object HyperCarRepo {
         if (sessionLive.get() && sessionProfile?.id == HeadUnitProfiles.AUDI_MHI2Q_ID &&
             sessionCarSource == "car_ui") connectionAttemptId else 0L
     internal fun isBmwId85CallSession(): Boolean = sessionLive.get() && sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id
+    internal fun corsairNativeAudio(): Boolean = sessionLive.get() && engineCallbacks.nativeMediaActive()
     private val headUnitProfile: HeadUnitProfile
         get() = sessionProfile ?: HeadUnitProfiles.current().withConnectionSettings()
 
@@ -2325,6 +2346,7 @@ object HyperCarRepo {
     private var coordinatorProfile: HeadUnitProfile? = null
 
     private fun HeadUnitProfile.withConnectionSettings(): HeadUnitProfile {
+        if (id == HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID) return withCorsairAudio(SettingsStore.corsairA2dp)
         if (id == HeadUnitProfiles.AUDI_HCP3_ID) return copy(hcp3Trial = SettingsStore.hcp3Trial)
         if (!offersCompatibilityCaff) return this
         val target = SettingsStore.targetCarMac
@@ -5047,6 +5069,8 @@ object HyperCarRepo {
                                 id9U12Confirmed = headUnitProfile.id == HeadUnitProfiles.BMW_ID9.id &&
                                     coordinator.confirmsId9U12(receiver, diagnosticId),
                                 receiverBluetoothMac = receiver, carWithSource = sessionCarLifeMode,
+                                xiaomiCarWith = sessionCarSource == "carwith" &&
+                                    carWithEntries.provider(diagnosticId) == CarWithSourceProvider.Xiaomi,
                                 receiverModel = coordinator.activePeerAddress?.takeIf { it.equals(receiver, ignoreCase = true) }
                                     ?.let { io.github.hypercar.iap2.Iap2Peer.modelFor(it) } ?: mdnsEndpoint?.model,
                                 headUnitProfile = headUnitProfile, systemCarLifeSource = sessionSystemCarLife,
@@ -8219,12 +8243,18 @@ object HyperCarRepo {
                         io.github.hypercar.navigation.AmapLinkProbe.start(ctx)
                     }
                     if (ctx != null && !sessionCarLifeMode) {
+                        val connection = _snapshots.value.link as? LinkState.Connected ?: return
                         sessionUiJob?.cancel()
                         sessionUiJob = scope.launch {
                             // Shell display admission and UI redraws must not wait behind a
                             // delivered engine callback that may itself be waiting for the UI.
-                            fun current() = sessionLive.get() && streaming && connectionAttemptId == diagnosticId &&
+                            fun current() = isActive && sessionLive.get() && streaming && connectionAttemptId == diagnosticId &&
                                 engineCallbacks.isCurrent(callbackOwner)
+                            fun reportStartup(issue: HomeStartIssue?) {
+                                _snapshots.update {
+                                    if (current()) it.withHomeStartIssue(diagnosticId, connection, issue) else it
+                                }
+                            }
                             fun publishVideoStatus(encoding: VideoEncodingSelection?, unavailable: Boolean) {
                                 val peer = assessmentPeer ?: return
                                 _snapshots.update {
@@ -8234,9 +8264,15 @@ object HyperCarRepo {
                                 }
                             }
                             if (!current()) return@launch
-                            val result = runCatching { CarUiCaster.start(ctx, diagnosticId, ::current) }
+                            val result = runCatching { CarUiCaster.start(ctx, diagnosticId, ::reportStartup, ::current) }
                             val error = result.exceptionOrNull()
                             if (error is kotlinx.coroutines.CancellationException) throw error
+                            if (!current()) return@launch
+                            if (error !is HomeStartFailure) {
+                                // An encoder rejection after a successful rebind has its own capability warning.
+                                reportStartup(if (CarUiCaster.running || error is CarUiCaster.EncoderFallbackExhausted)
+                                    null else HomeStartIssue.DISPLAY)
+                            }
                             publishVideoStatus(CarUiCaster.videoEncoding.takeIf { result.isSuccess && CarUiCaster.running },
                                 error is CarUiCaster.EncoderFallbackExhausted)
                             log("CARUI: ${result.getOrElse { "启动失败: ${it.javaClass.simpleName}: ${it.message}" }}")
@@ -8997,7 +9033,7 @@ object HyperCarRepo {
             val now = SystemClock.elapsedRealtime()
             legacyWifiDiscovery.observeListener(binding, listenerGeneration, now)
             if (listenerGeneration == null) return null
-            val box = discoveryProfile == HeadUnitProfiles.WIRELESS_BOX_ID
+            val box = HeadUnitProfiles.isWirelessAdapter(discoveryProfile)
             fun activationPending() = endpoints.hasPendingActivation() ||
                 (box && advertiser.blocksAvailabilityOn(network)) ||
                 advertiser.pendingInvitationRoute(network) != null ||

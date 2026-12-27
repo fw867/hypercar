@@ -104,9 +104,11 @@ object SpikeShell {
 
     fun isConnected(): Boolean = userServiceBinder != null
 
-    internal fun divertedPlaybackCounts(): IntArray? {
+    internal fun divertedPlaybackCounts(strict: Boolean): IntArray? {
         val bound = currentBinding() ?: return null
-        return runCatching { bound.service.divertedPlaybackCounts() }.getOrNull()
+        return runCatching {
+            if (strict) bound.service.corsairDivertedPlaybackCounts() else bound.service.divertedPlaybackCounts()
+        }.getOrNull()
             ?.takeIf { currentBinding()?.service === bound.service }
     }
 
@@ -286,9 +288,9 @@ object SpikeShell {
         }.getOrNull().takeIf { mapServiceBinder === expected }
     }
 
-    internal fun matchesCarWithBaiduMap(expected: IBinder, source: CarWithMapIdentity): Boolean {
+    internal fun matchesCarWithMapWindow(expected: IBinder, source: CarWithMapIdentity): Boolean {
         val bound = mapService()?.takeIf { it.asBinder() === expected } ?: return false
-        return source.xiaomiBaidu && runCatching { bound.matchesCarWithBaiduMap(processHost, source.wire()) }
+        return source.boundXiaomiWindow && runCatching { bound.matchesCarWithMapWindow(processHost, source.wire()) }
             .getOrDefault(false) && mapServiceBinder === expected
     }
 
@@ -298,7 +300,8 @@ object SpikeShell {
         val image = readMapPixels(plan) { memory ->
             bound.captureCarWithMap(processHost, source.wire(), plan.areaWidth, plan.areaHeight,
                 plan.fillBackground, plan.left, plan.top, memory).also { size ->
-                if (source.windowToken != null && size?.isEmpty() == true && mapServiceBinder === expected) onWindowLost()
+                if ((source.windowToken != null || source.amapWindowToken != null) &&
+                    size?.isEmpty() == true && mapServiceBinder === expected) onWindowLost()
             }
         } ?: return null
         if (mapServiceBinder === expected) return image
@@ -326,9 +329,12 @@ object SpikeShell {
     }
 
     /** 绑定（幂等）。返回人话结果，写进 spike 报告。 */
-    suspend fun connect(context: Context, mapOnly: Boolean = false, current: () -> Boolean = { true }): String {
+    suspend fun connect(context: Context, mapOnly: Boolean = false, reuseConnected: Boolean = false,
+                        current: () -> Boolean = { true }): String {
         return bindMutex.withLock {
             if (!current()) return@withLock "expired"
+            // A shared host published during desktop backoff may already be capturing audio.
+            if (reuseConnected && isConnected()) return@withLock SHARED_REUSED
             if (confirmCurrentHost(::currentBinding) { confirmHost(it.service, 750) }) {
                 requestOutputJournal()
                 return@withLock "已连接"
@@ -634,6 +640,15 @@ object SpikeShell {
 
     internal data class MediaCardDisplay(val id: Int, val owner: ISpikeShell, val movesToPrimary: Boolean = false)
 
+    internal fun restoreMediaDisplayPower(target: MediaCardDisplay, current: () -> Boolean): String? {
+        if (target.id <= 0 || userServiceBinder !== target.owner.asBinder() || !current()) return null
+        return runCatching {
+            target.owner.restoreCurrentMediaPower(displayOwner, target.id, projectionAdmission(current))
+                // A persistent service-side rejection (e.g. lost lease) must still back off.
+                ?.takeUnless { it == "already_changed" || it == "stale" && !current() }
+        }.getOrElse { "failed=${it.javaClass.simpleName}" }
+    }
+
     internal fun createMediaCardDisplay(surface: Surface, width: Int, height: Int, dpi: Int) = runCatching {
         val owner = checkNotNull(service) { "shell disconnected" }
         val result = owner.createDisplay(displayOwner, surface, width, height, dpi, 0, MEDIA_CARD_DISPLAY_NAME)
@@ -760,6 +775,7 @@ internal suspend fun <T : Any> confirmCurrentHost(current: () -> T?, confirm: su
     return confirm(bound) && current() == bound
 }
 
+internal const val SHARED_REUSED = "shared_reused"
 internal const val CALLBACK_TIMEOUT = "绑定超时 stage=callback"
 
 internal suspend fun awaitUserServiceBinding(

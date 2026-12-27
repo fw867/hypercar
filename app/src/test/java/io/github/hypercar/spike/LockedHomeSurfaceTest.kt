@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LockedHomeSurfaceTest {
+    @Test fun powerAdmissionSeparatesMediaFromHomeMapsAndIdleMusic() {
+        val media = "hypercar-media-card"
+        assertTrue(projectionPowerTarget(18, media, media = true))
+        assertFalse(projectionPowerTarget(18, media, media = false))
+        for (id in listOf(-1, 0)) assertFalse(projectionPowerTarget(id, media, media = true))
+        for (name in listOf("hypercar-map-amap", "hypercar-d1")) {
+            assertTrue(projectionPowerTarget(6, name, media = false))
+            assertFalse(projectionPowerTarget(6, name, media = true))
+        }
+        for (name in listOf("hypercar-music", "hypercar-media-card-old", "Built-in Screen", "")) {
+            assertFalse(projectionPowerTarget(18, name, media = true))
+        }
+    }
+
     private class Display {
         private val lock = Any()
         var attached: String? = "old"

@@ -1,7 +1,7 @@
 {
-  "version": 21,
+  "version": 22,
   "_schema": 13,
-  "updated": "2026-12-24",
+  "updated": "2026-12-28",
   "_comment": "HyperCar 车机档案下发文件。新增车型改这里 + push 即可，App 端「从 GitHub 更新车型列表」后立即出现。字段含义见 docs/HEADUNIT-PROFILES.md；除 id/label 外都可省略（省略 = 用同 id 内置档案的值）。覆盖内置档案须达到各自要求的 schema：MGU 为12，ID6 为11，奔驰为10，ID9 为9，其余内置档案为8（旧缓存不能把内置修复顶回去）。",
   "profiles": [
     {
@@ -300,7 +300,27 @@
       "aliases": ["无线盒子", "CarPlayBox", "Wireless CarPlay Box"],
       "label": "无线 CarPlay Box",
       "model": "无线转接盒",
-      "notes": "适用于连接后黑屏或触摸无响应的无线转接盒。使用 H.264 和实时音频，按盒子上报的屏幕尺寸适配。",
+      "notes": "适配路先行 SmartBox（Angle）、masnuo CarPlayBox、Magic-Car-Link-1.00（JYBOX-60）等无线转接盒。使用 H.264 和实时音频，按盒子上报的屏幕尺寸适配。",
+      "verified": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": true,
+      "sendTransportIdentifier": true,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": true,
+      "requireAirplayActivation": true,
+      "useScreenResourceLifecycle": true,
+      "id9ScreenBootstrap": true,
+      "fallbackAirplayPorts": [7000],
+      "pairingHint": "将盒子接入车机的 CarPlay 接口，再选择盒子的蓝牙设备进行配对。"
+    },
+    {
+      "id": "zhiduojing_aibox",
+      "minVersionCode": 10831,
+      "category": "general",
+      "aliases": ["智多鲸", "AIBox", "AIBox-BT", "ZhiduoJing"],
+      "label": "智多鲸 AIBox",
+      "model": "第四代无线转接盒",
+      "notes": "适用于智多鲸第四代无线转接盒。先建立视频连接，盒子归还主屏后再发送画面。其它盒子请优先使用通用无线转接盒档案。",
       "verified": false,
       "sendCarPlayAvailability": true,
       "openEaSessions": true,

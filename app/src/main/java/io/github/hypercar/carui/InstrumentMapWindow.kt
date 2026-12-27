@@ -112,19 +112,24 @@ internal fun visibleMapSurface(fields: List<String>): Boolean =
         fields.any { it.trim() == "isVisible=true" } && fields.any { it.trim() == "isOnScreen=true" } &&
         fields.none { "mObscured=true" in it }
 
+/** Only identifies the UCar activity. Its display and visibility must be checked on the same record. */
+internal fun ucarWindowHeader(line: String): InstrumentMapWindow? {
+    val match = mapWindowHeader.find(line) ?: return null
+    return InstrumentMapWindow(match.groupValues[1], match.groupValues[2].toIntOrNull() ?: return null)
+}
+
 /** Count windows across all candidate displays before resolving ambiguity. */
 internal fun visibleInstrumentMapWindows(lines: List<String>, displayIds: Set<Int>): List<Pair<Int, InstrumentMapWindow>> {
     if (lines.any { "DUMP TIMEOUT" in it }) return emptyList()
     val headers = lines.indices.filter { windowHeader.containsMatchIn(lines[it]) }
     return headers.mapIndexedNotNull { index, start ->
-        val match = mapWindowHeader.find(lines[start]) ?: return@mapIndexedNotNull null
+        val window = ucarWindowHeader(lines[start]) ?: return@mapIndexedNotNull null
         val fields = lines.subList(start + 1, headers.getOrElse(index + 1) { lines.size })
         val displayId = fields.firstNotNullOfOrNull { windowDisplay.find(it)?.groupValues?.get(1)?.toIntOrNull() }
             ?: return@mapIndexedNotNull null
         if (displayId <= 0 || displayId !in displayIds) return@mapIndexedNotNull null
         if (!visibleMapSurface(fields)) return@mapIndexedNotNull null
-        val userId = match.groupValues[2].toIntOrNull() ?: return@mapIndexedNotNull null
-        displayId to InstrumentMapWindow(match.groupValues[1], userId)
+        displayId to window
     }
 }
 

@@ -269,6 +269,7 @@ pub(crate) struct CarLinkContinuity {
     last_packet: Option<std::time::Instant>,
     heard_signal: bool,
     last_music: Option<Instant>,
+    short_gap: bool,
     burst: Option<MediaBurst>,
     window_start_ns: u64,
     window: CarLinkWindow,
@@ -304,6 +305,8 @@ struct CarLinkWindow {
     gaps_over_80ms: u64,
     zero_fill_ticks: u64,
     zero_fill_frames: u64,
+    short_gaps: u64,
+    short_resumes: u64,
     catch_up_events: u64,
     catch_up_frames: u64,
     catch_up_gap_ms: u64,
@@ -343,10 +346,36 @@ impl CarLinkContinuity {
             self.last_packet = None;
             self.heard_signal = false;
             self.last_music = None;
+            self.short_gap = false;
             self.burst = None;
             self.window = CarLinkWindow::default();
             self.window_start_ns = now_ns;
         }
+    }
+
+    pub fn recent_music(&self, now: Instant) -> bool {
+        self.active && self.scope.is_some_and(|s| s.kind == 102) && self.heard_signal && self.burst.is_none() &&
+            self.last_music.and_then(|last| now.checked_duration_since(last))
+                .is_some_and(|age| age < REALTIME_MEDIA_INGRESS_MAX_AGE)
+    }
+
+    // Smooth only the final 2 ms of a real underrun, before adding any auxiliary PCM.
+    // Preserve stereo, the number of samples, and the exact silent suffix.
+    pub fn smooth_short_gap(&mut self, now: Instant, mixed: &mut [i16], ready: usize, rate: u32) {
+        if ready >= mixed.len() / 2 || !self.recent_music(now) { return; }
+        if !self.short_gap { self.window.short_gaps += 1; }
+        self.short_gap = true;
+        let tail = ready.min((rate / 500) as usize);
+        for (i, frame) in mixed[..ready * 2].rchunks_exact_mut(2).take(tail).enumerate() {
+            let gain = media_fade_gain(i, tail);
+            for sample in frame { *sample = (*sample as f32 * gain) as i16; }
+        }
+    }
+
+    pub fn resume_after_gap(&mut self, at: Instant, music: bool) -> bool {
+        let resume = std::mem::take(&mut self.short_gap) && music && self.recent_music(at);
+        if resume { self.window.short_resumes += 1; }
+        resume
     }
 
     /// Only the external music service has a socket read clock. A TTS alias,
@@ -466,11 +495,12 @@ impl CarLinkContinuity {
         Some(format!(concat!("CARLINK-AUDIO: RTSP#{} streamConnectionID={} type={} rate={} grant={} sourceEpoch={} playback={} lane={} ",
             "windowStartMonoNs={start} monoNs={now_ns} packets={} pcmBytes={} gapCount={} gapMinUs={} gapMaxUs={} gapAvgUs={} ",
             "gapsGe80Ms={} lastPacketMonoNs={:?} zeroFillTicks={} zeroFillFrames={} ",
-            "mediaCatchUp={} catchUpFrames={} catchUpGapMaxMs={} stage=media_mix no_content"),
+            "shortGaps={} shortResumes={} mediaCatchUp={} catchUpFrames={} catchUpGapMaxMs={} stage=media_mix no_content"),
             scope.rtsp, scope.stream, scope.kind, scope.rate, scope.grant, scope.source, scope.playback, self.lane,
             window.packets, window.bytes, window.gaps, window.min_us.unwrap_or(0), window.max_us,
             window.gap_sum_us.checked_div(window.gaps).unwrap_or(0), window.gaps_over_80ms,
             last_packet_ns, window.zero_fill_ticks, window.zero_fill_frames,
+            window.short_gaps, window.short_resumes,
             window.catch_up_events, window.catch_up_frames, window.catch_up_gap_ms, start = start, now_ns = now_ns))
     }
 }
@@ -500,6 +530,45 @@ mod carlink_continuity_tests {
         let mut trace = MediaQueueTrace::default();
         trace.observe_push(0, frames, 0, at, None, &mut DroppedFrames::default());
         (VecDeque::from(vec![800; frames * 2]), trace)
+    }
+
+    #[test]
+    fn short_music_gap_only_shapes_the_stereo_edge_and_splices_once() {
+        let now = Instant::now();
+        let mut link = resumed(now, 20, 0, 0);
+        let mut samples = [0i16; 704];
+        samples[..400].chunks_exact_mut(2).for_each(|s| s.copy_from_slice(&[12000, -12000]));
+        let original = samples;
+        link.smooth_short_gap(now, &mut samples, 352, 48_000);
+        assert_eq!(samples, original);
+        assert!(!link.resume_after_gap(now, true));
+        link.smooth_short_gap(now, &mut samples, 200, 48_000);
+        assert_eq!(samples[..208], original[..208]);
+        assert!(samples[302] > 0 && samples[302] < 12000 && samples[303] == -samples[302]);
+        assert!(samples[398..].iter().all(|&sample| sample == 0));
+        link.smooth_short_gap(now, &mut [0; 704], 0, 48_000);
+        assert!(link.resume_after_gap(now + Duration::from_millis(70), true));
+        assert!(!link.resume_after_gap(now + Duration::from_millis(71), true));
+        assert!(link.report(30).unwrap().contains("shortGaps=1 shortResumes=1"));
+    }
+
+    #[test]
+    fn short_gap_never_follows_a_pause_late_input_new_song_or_pcm_stream() {
+        let now = Instant::now();
+        for case in 0..5 {
+            let mut link = resumed(now, 20, 0, 0);
+            if case == 4 {
+                link.select(Some(CarLinkScope { kind: 100, ..STABLE }), 15);
+                link.observe_music(now, now, Some(44_100), 352, true);
+                link.packet(now, 1408, true);
+            }
+            link.smooth_short_gap(now, &mut [0; 704], 0, 44_100);
+            if case == 0 { link.set_lane(9, false); }
+            if case == 1 { link.select(Some(CarLinkScope { playback: 5, ..STABLE }), 20); }
+            let at = if case == 2 { now + Duration::from_millis(80) } else { now };
+            assert!(!link.resume_after_gap(at, case != 3));
+            assert!(!link.resume_after_gap(now, true));
+        }
     }
 
     #[test]

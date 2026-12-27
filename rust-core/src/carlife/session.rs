@@ -7,6 +7,8 @@ use sha2::Digest;
 use super::protocol_selection::Progress;
 use std::sync::atomic::Ordering;
 
+mod mic_prepare;
+
 pub(super) type Shared = Arc<Mutex<Session>>;
 
 /// A weak target always belongs to exactly one live CMD connection, never its retry.
@@ -625,6 +627,7 @@ pub(super) struct Session {
     voice_epoch: u64,
     keys_bound_at: Option<std::time::Instant>,
     voice_request: Arc<Notify>,
+    mic_prepare: Option<mic_prepare::Preparation>,
     voice_lease: Option<tokio::time::Instant>,
     voice_pending: std::collections::VecDeque<(u64, std::time::Instant)>,
 }
@@ -644,12 +647,13 @@ impl Default for Session {
             diagnostic_round: 0,
             sync_delay: None, carwith_native_recovery: false, encoder_sync: None,
             voice_trace: None,
+            mic_prepare: None,
             rsa: None, seed: None, ready: false, init_sent: false, init_fps: None, init_canvas: None, reconfigure_request: Arc::new(Notify::new()), encoder_epoch: 0, encoder_actual: None, encoder_fps: None, declared_display: None, started: false, video_start_written:Arc::new(Notify::new()), video_sync_received:None, native_canvas:None, plain_native_feature:false, matched: false, navigation_requested: false, navigation_started: false, vehicle_gps_subscribed: false, tracks: TrackKeys::default(), voice_epoch: 0, keys_bound_at: None, voice_request: Arc::new(Notify::new()), voice_lease: None, voice_pending: std::collections::VecDeque::new() }
     }
 }
 
 #[cfg(test)]
-pub(super) fn microphone_test_session()->Shared { let mut s=Session::default();s.started=true;s.proof_ok=true;s.admitted=true;s.ready=true;s.seed=Some(vec![7;16]);Arc::new(Mutex::new(s)) }
+pub(super) fn microphone_test_session()->Shared { let mut s=Session::new(CarLifeDialect::CarWithEncrypted41);s.started=true;s.proof_ok=true;s.admitted=true;s.ready=true;s.seed=Some(vec![7;16]);Arc::new(Mutex::new(s)) }
 
 type Action = (u32, Vec<u8>);
 
@@ -990,11 +994,29 @@ impl Session {
             }
             0x10024 if self.started && self.navigation_ready() => {
                 if let Some(mic) = cfg.microphone.as_ref() {
-                    emit_log("CARWITH-MIC: RECOG_START; request declared car microphone"); mic.request(true);
+                    if let Some(prepare) = &mut self.mic_prepare {
+                        prepare.start(mic);
+                    } else {
+                        mic.request(true);
+                        emit_log("CARWITH-MIC: RECOG_START; request declared car microphone");
+                    }
                 }
             }
-            0x10023 => { if let Some(mic) = cfg.microphone.as_ref() { mic.request(false); } }
-            0x10022 => { if cfg.microphone.is_some() { emit_log("CARWITH-MIC: background WAKEUP_START ignored; recognition requests only"); } }
+            mic_prepare::START if body.is_empty() && self.started && self.encrypted_ready() => {
+                if let (Some(prepare), Some(mic)) = (&mut self.mic_prepare, &cfg.microphone) {
+                    prepare.request(mic.generation());
+                }
+            }
+            0x10023 => {
+                if let Some(prepare) = &mut self.mic_prepare { prepare.cancel("RECORD_END"); }
+                if let Some(mic) = cfg.microphone.as_ref() { mic.request(false); }
+            }
+            0x10022 => {
+                // The assistant may have closed its dialog without RECORD_END.
+                // Retire only the prompt reply, leaving the capture policy unchanged.
+                if let Some(prepare) = &mut self.mic_prepare { prepare.background(); }
+                if cfg.microphone.is_some() { emit_log("CARWITH-MIC: background WAKEUP_START ignored; recognition requests only"); }
+            }
             CMD_MD_EXIT => return Err("peer exited CarWith".into()),
             _ => {}
         }
@@ -1296,6 +1318,7 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
     let mut rx_log = super::log_sampling::CommandRx::default();
     let reconfigure_request=state.lock().reconfigure_request.clone();
     let voice_request = state.lock().voice_request.clone();
+    let mic_ready = state.lock().mic_prepare.as_ref().map(|p| p.wake.clone());
     let track_request = state.lock().tracks.request.clone();
     let mut last_track: Option<(u64, std::time::Instant)> = None;
     let protocol_progress = state.lock().protocol_progress.clone();
@@ -1380,12 +1403,21 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
         if !waiting_for_source_sync { late_sync_deadline = None; }
         let gps = cfg.vehicle_gps.as_ref().filter(|_| state.lock().vehicle_gps_ready());
         let feature_deadline = state.lock().feature_timeout();
-        let (voice_deadline, track) = {
+        let (voice_deadline, track, mic_reply) = {
             let s = state.lock();
-            (s.voice_lease, s.tracks.pending.front().map(|(key, expires, _)| (*key, *expires)))
+            (s.voice_lease, s.tracks.pending.front().map(|(key, expires, _)| (*key, *expires)),
+                s.mic_reply())
         };
         let theme_ready = started && theme.is_some() && state.lock().navigation_ready();
         let read = tokio::select! {
+            _ = async { mic_ready.as_ref().unwrap().notified().await }, if mic_ready.is_some() && mic_reply.is_none() => continue,
+            writable = wr.writable(), if mic_reply.is_some() && mic_prepare::can_reply(&buf) => {
+                writable.map_err(|e| e.to_string())?;
+                let before = buf.len();
+                mic_prepare::write(&rd, &wr, &mut buf, &mut chunk, &state, &cfg, mic_reply.unwrap()).await?;
+                if buf.len() == before { continue; }
+                None // read ahead into buf, dispatch it through the normal parser
+            }
             _ = async { theme.as_mut().unwrap().changed().await }, if theme_ready => {
                 // The config holds the sender. Coalesce changes while START or a previous write was pending.
                 let mode = *theme.as_mut().unwrap().borrow_and_update();
@@ -1533,11 +1565,13 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
             result = async {
                 if started { Ok(rd.read(&mut chunk).await) }
                 else { tokio::time::timeout(Duration::from_secs(20),rd.read(&mut chunk)).await }
-            } => result.map_err(|_| "CarWith command timeout")?,
+            } => Some(result.map_err(|_| "CarWith command timeout")?),
         };
-        let n=read.map_err(|e|format!("CMD read ioKind={:?} errno={:?}", e.kind(), e.raw_os_error()))?;
-        if n==0 { return Err("CarWith command EOF".into()); }
-        buf.extend_from_slice(&chunk[..n]);
+        if let Some(read) = read {
+            let n=read.map_err(|e|format!("CMD read ioKind={:?} errno={:?}", e.kind(), e.raw_os_error()))?;
+            if n==0 { return Err("CarWith command EOF".into()); }
+            buf.extend_from_slice(&chunk[..n]);
+        }
         observe_buffered_authentication(&protocol_progress, cfg.dialect, &buf);
         while let Some((kind, payload, consumed)) = read_cmd_frame(&buf) {
             // Production RX diagnostics below run after processing, which can include key generation.
@@ -3280,6 +3314,254 @@ mod tests {
         session.receive(0x10024,&[],&cfg).unwrap();let first=mic.generation();assert_eq!(first&1,1);
         session.receive(0x10024,&[],&cfg).unwrap();assert_eq!(mic.generation(),first);
         session.receive(0x10023,&[],&cfg).unwrap();assert_eq!(mic.generation()&1,0);
+    }
+
+    fn carwith_mic_session() -> (Shared, CarLifeConfig, Arc<crate::mic_probe::ProbeControl>) {
+        let mic = Arc::new(crate::mic_probe::ProbeControl::for_carwith());
+        mic.arm_test();
+        let mut config = cfg();
+        config.microphone = Some(mic.clone());
+        let state = microphone_test_session();
+        {
+            let mut s = state.lock();
+            s.matched = true;
+            s.init_sent = true;
+            s.enable_mic_prepare();
+        }
+        (state, config, mic)
+    }
+
+    #[tokio::test]
+    async fn carwith_prepare_answers_once_on_cmd_after_first_encrypted_vr_packet() {
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tx = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            (tx, listener.accept().await.unwrap().0)
+        }
+        async fn frame(phone: &mut TcpStream) -> (u32, Vec<u8>) {
+            tokio::time::timeout(Duration::from_secs(3), late_display_frame(phone)).await.unwrap().unwrap()
+        }
+        let (state, config, mic) = carwith_mic_session();
+        let (cmd, mut phone) = pair().await;
+        let (vr, _vr_peer) = pair().await;
+        let events = mpsc::unbounded_channel().0;
+        let voice = tokio::spawn(crate::carlife::microphone::run(vr, state.clone(), mic.clone(),
+            Arc::new(Notify::new()), events.clone(), Arc::default()));
+        let command = tokio::spawn(run(cmd, events, Arc::new(Mutex::new((1280, 720))),
+            DisplayRequest::new(ReceiverDisplay::default()), config, state.clone(), Arc::default(), true));
+        assert_eq!(frame(&mut phone).await.0, CMD_HU_PROTOCOL_VERSION);
+        // #541 with a repeated PREPARE. FOREGROUND acts as an ordered barrier.
+        let batch: Vec<_> = [0x10024, 0x10071, 0x10024, 0x10071, CMD_FOREGROUND].into_iter()
+            .flat_map(|id| build_cmd_frame(id, &[])).collect();
+        phone.write_all(&batch).await.unwrap();
+        assert_eq!(frame(&mut phone).await.0, CMD_HU_GO_TO_FOREGROUND);
+        let generation = mic.generation();
+        assert_eq!(generation, 3);
+        mic.carwith.as_ref().unwrap().push(generation, &[123; 512], 16000).unwrap();
+        assert_eq!(frame(&mut phone).await, (0x18072, vec![]));
+        phone.write_all(&batch).await.unwrap();
+        assert_eq!(frame(&mut phone).await.0, CMD_HU_GO_TO_FOREGROUND);
+        assert_eq!(mic.generation(), generation);
+        assert_eq!(state.lock().mic_prepare.as_ref().unwrap().pending(), None);
+
+        // Opposite order on the same CMD connection: no extra VR packet is
+        // needed to wake the writer after the later PREPARE. Leave a different
+        // command's body incomplete until the empty reply has arrived.
+        let restart: Vec<_> = [0x10023, 0x10024, CMD_FOREGROUND].into_iter()
+            .flat_map(|id| build_cmd_frame(id, &[])).collect();
+        phone.write_all(&restart).await.unwrap();
+        assert_eq!(frame(&mut phone).await.0, CMD_HU_GO_TO_FOREGROUND);
+        let next = mic.generation();
+        assert_ne!(generation, next);
+        state.lock().mic_first_vr_packet(next);
+        let unrelated = build_cmd_frame(0x10026, &state.lock().encrypt(&[8, 1]).unwrap());
+        let mut prepare = build_cmd_frame(0x10071, &[]);
+        prepare.extend_from_slice(&unrelated[..10]);
+        phone.write_all(&prepare).await.unwrap();
+        assert_eq!(frame(&mut phone).await, (0x18072, vec![]));
+        phone.write_all(&unrelated[10..]).await.unwrap();
+        phone.write_all(&batch).await.unwrap();
+        assert_eq!(frame(&mut phone).await.0, CMD_HU_GO_TO_FOREGROUND);
+        assert_eq!(mic.generation(), next);
+        assert!(state.lock().mic_reply().is_none());
+        drop(phone);
+        voice.abort();
+        let _ = voice.await;
+        assert!(command.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn carwith_prompt_both_orders_commit_once_across_short_writes() {
+        for packet_first in [false, true] {
+            let (state, config, mic) = carwith_mic_session();
+            let mut s = state.lock();
+            s.receive(0x10024, &[], &config).unwrap();
+            let generation = mic.generation();
+            if packet_first { s.mic_first_vr_packet(generation); }
+            else { s.receive(0x10071, &[], &config).unwrap(); }
+            assert!(s.mic_reply().is_none());
+            s.receive(0x10024, &[], &config).unwrap();
+            s.receive(0x10071, &[], &config).unwrap();
+            s.mic_first_vr_packet(generation);
+            let mut reply = s.mic_reply().unwrap();
+            let mut wire = Vec::new();
+            let blocked = reply.attempt(&mut s, &config, |part| {
+                if !wire.is_empty() { return Err(std::io::ErrorKind::WouldBlock.into()); }
+                wire.extend_from_slice(&part[..3]);
+                Ok(3)
+            });
+            assert_eq!(blocked.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            s.receive(0x10071, &[], &config).unwrap();
+            s.mic_first_vr_packet(generation);
+            assert!(reply.attempt(&mut s, &config, |tail| {
+                wire.extend_from_slice(tail);
+                Ok(tail.len())
+            }).unwrap());
+            assert_eq!(wire, build_cmd_frame(0x18072, &[]));
+            s.receive(0x10071, &[], &config).unwrap();
+            assert!(s.mic_reply().is_none());
+            assert_eq!(mic.generation(), generation);
+        }
+    }
+
+    #[test]
+    fn carwith_prompt_call_preemption_cannot_finish_old_header_or_claim_next_capture() {
+        let (state, config, mic) = carwith_mic_session();
+        let mut s = state.lock();
+        s.receive(0x10024, &[], &config).unwrap();
+        let old = mic.generation();
+        s.receive(0x10071, &[], &config).unwrap();
+        s.mic_first_vr_packet(old);
+        let mut reply = s.mic_reply().unwrap();
+        let blocked = reply.attempt(&mut s, &config, |part| {
+            if part.len() == 8 { Ok(2) } else { Err(std::io::ErrorKind::WouldBlock.into()) }
+        });
+        assert_eq!(blocked.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        mic.request(false); // call priority can revoke without a CMD stop
+        let stale = reply.attempt(&mut s, &config, |_| panic!("stale suffix"));
+        assert_eq!(stale.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(s.mic_reply().is_none());
+        assert_eq!(mic.generation() & 1, 0);
+    }
+
+    #[test]
+    fn carwith_prompt_reconnect_reusing_generation_rejects_old_reply() {
+        let (old_state, old_config, old_mic) = carwith_mic_session();
+        let (new_state, new_config, new_mic) = carwith_mic_session();
+        for (state, config, mic) in [(&old_state, &old_config, &old_mic), (&new_state, &new_config, &new_mic)] {
+            let mut s = state.lock();
+            s.receive(0x10024, &[], config).unwrap();
+            s.receive(0x10071, &[], config).unwrap();
+            s.mic_first_vr_packet(mic.generation());
+        }
+        assert_eq!(old_mic.generation(), new_mic.generation());
+        let mut delayed = old_state.lock().mic_reply().unwrap();
+        let mut s = new_state.lock();
+        assert!(!delayed.attempt(&mut s, &new_config, |_| panic!("old socket")).unwrap());
+        let mut fresh = s.mic_reply().unwrap();
+        assert!(fresh.attempt(&mut s, &new_config, |frame| Ok(frame.len())).unwrap());
+        assert!(s.mic_reply().is_none());
+    }
+
+    #[test]
+    fn carwith_prompt_looks_past_unrelated_commands_but_waits_for_stop_header() {
+        let mut batch = build_cmd_frame(CMD_FOREGROUND, &[]);
+        let other = build_cmd_frame(0x10026, &[0; 16]);
+        batch.extend_from_slice(&other[..10]);
+        assert!(mic_prepare::can_reply(&batch));
+        batch.extend_from_slice(&other[10..]);
+        assert!(mic_prepare::can_reply(&batch));
+        for stop in [0x10022, 0x10023, CMD_MD_EXIT] {
+            let mut buf = batch.clone();
+            for byte in build_cmd_frame(stop, &[]) {
+                buf.push(byte);
+                assert!(!mic_prepare::can_reply(&buf));
+            }
+            buf.extend_from_slice(&build_cmd_frame(0x10024, &[]));
+            assert!(!mic_prepare::can_reply(&buf));
+        }
+    }
+
+    #[test]
+    fn carwith_prepare_drops_superseded_write_and_late_first_packet() {
+        let (state, config, mic) = carwith_mic_session();
+        let mut s = state.lock();
+        s.receive(0x10024, &[], &config).unwrap();
+        let old = mic.generation();
+        s.mic_first_vr_packet(old);
+        s.receive(0x10071, &[], &config).unwrap();
+        let mut old_reply = s.mic_reply().unwrap();
+        assert_eq!(old_reply.attempt(&mut s, &config, |_| Err(std::io::ErrorKind::WouldBlock.into()))
+            .unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(s.mic_prepare.as_ref().unwrap().pending(), Some(old));
+        s.receive(0x10023, &[], &config).unwrap();
+        s.receive(0x10071, &[], &config).unwrap(); // no active recognition
+        s.receive(0x10024, &[], &config).unwrap();
+        let current = mic.generation();
+        assert_ne!(current, old);
+        s.receive(0x10071, &[], &config).unwrap();
+        s.mic_first_vr_packet(old);
+        assert_eq!(s.mic_prepare.as_ref().unwrap().pending(), None);
+        s.mic_first_vr_packet(current);
+        assert!(!old_reply.attempt(&mut s, &config, |_| panic!("old CMD write")).unwrap());
+        let mut current_reply = s.mic_reply().unwrap();
+        assert!(current_reply.attempt(&mut s, &config, |bytes| Ok(bytes.len())).unwrap());
+        s.receive(0x10024, &[], &config).unwrap();
+        s.receive(0x10071, &[], &config).unwrap();
+        assert!(s.mic_reply().is_none());
+        assert_eq!(mic.generation(), current);
+    }
+
+    #[test]
+    fn carwith_prepare_cannot_survive_dialog_close_or_engine_retirement() {
+        let (state, config, mic) = carwith_mic_session();
+        let mut s = state.lock();
+        s.receive(0x10024, &[], &config).unwrap();
+        let first = mic.generation();
+        s.receive(0x10071, &[], &config).unwrap();
+        s.receive(0x10022, &[], &config).unwrap();
+        assert_eq!(mic.generation(), first); // background request does not touch capture
+        s.mic_first_vr_packet(first);
+        assert_eq!(s.mic_prepare.as_ref().unwrap().pending(), None);
+        s.receive(0x10024, &[], &config).unwrap();
+        let second = mic.generation();
+        assert_ne!(first, second);
+        s.receive(0x10071, &[], &config).unwrap();
+        s.mic_first_vr_packet(second);
+        let mut retired = s.mic_reply().unwrap();
+        let (_new_engine, _) = mic.arm();
+        mic.request(true);
+        let replacement = mic.generation();
+        assert!(!retired.attempt(&mut s, &config, |_| panic!("retired engine")).unwrap());
+        assert_eq!(mic.generation(), replacement);
+        let next = microphone_test_session();
+        let mut reconnected = next.lock();
+        reconnected.enable_mic_prepare();
+        reconnected.receive(0x10024, &[], &config).unwrap();
+        reconnected.mic_first_vr_packet(replacement);
+        assert_eq!(reconnected.mic_prepare.as_ref().unwrap().pending(), None);
+    }
+
+    #[test]
+    fn carwith_prepare_requires_hu_mic_admission_and_empty_command() {
+        let (state, config, mic) = carwith_mic_session();
+        let mut s = state.lock();
+        s.receive(0x10071, &[], &config).unwrap();
+        assert_eq!(mic.generation(), 0);
+        s.receive(0x10024, &[], &config).unwrap();
+        s.mic_first_vr_packet(mic.generation());
+        s.receive(0x10071, &[1], &config).unwrap();
+        s.receive(0x10071, &[], &cfg()).unwrap();
+        s.admitted = false;
+        s.receive(0x10071, &[], &config).unwrap();
+        assert_eq!(s.mic_prepare.as_ref().unwrap().pending(), None);
+        // System CarLife+ also negotiates encrypted 4.1 but has no CarWith prompt.
+        let system = microphone_test_session();
+        let mut other = system.lock();
+        other.receive(0x10024, &[], &config).unwrap();
+        other.receive(0x10071, &[], &config).unwrap();
+        other.mic_first_vr_packet(mic.generation());
+        assert!(other.mic_prepare.is_none());
     }
 
     #[test] fn invalid_proof_admission_and_stale_results_cannot_start_video() {

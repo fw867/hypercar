@@ -247,8 +247,10 @@ private fun CarHomeContent(
     if (previousVideo !== autoVideo) SideEffect { previousVideo = autoVideo }
     val activeApp = projectedApp ?: autoApp
     // Opening the same player from the Dock changes the controls, not its display or task.
-    val projectionOwner = remember(context, receiver.session, dialer, mediaProjectionKey(launch, autoApp)) {
-        activeApp?.let { MediaCardProjection(context, it.packageName, dialer, receiverSession = receiver.session) }
+    val mediaHome = LocalMediaHome.current
+    val projectionOwner = remember(context, mediaHome, receiver.session, dialer, mediaProjectionKey(launch, autoApp)) {
+        if (mediaHome == null || receiver.session != homeSession) null
+        else activeApp?.let { MediaCardProjection(context, it.packageName, dialer, mediaHome, receiver.session) }
     }
     val currentOwner by rememberUpdatedState(projectionOwner)
     val video = activeApp?.takeIf { ShortVideoApps.isSupported(it.packageName) }
@@ -823,7 +825,9 @@ private fun CarHomeContent(
                 if (split != null && mapVisible || destination == CarUiDestination.MAPS && (desktop == null || canCollapse)) {
                     Spacer(Modifier.weight(1f))
                 } else if (destination == CarUiDestination.PHONE) {
-                    ReceiverPhonePage(Modifier.weight(1f).fillMaxWidth(), dialer, limits.blockPhoneApp) { CarReceiverUi.showDestination(null) }
+                    ReceiverPhonePage(Modifier.weight(1f).fillMaxWidth(), dialer, limits.blockPhoneApp, receiver.session) {
+                        CarReceiverUi.showDestination(null)
+                    }
                 } else if (destination == CarUiDestination.MUSIC || destination == CarUiDestination.NOW_PLAYING) {
                     MusicCard(music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
                         musicPicker, ::openMusicPicker, { musicPicker = false }, limits, lightPhase, onSelectApp = ::selectMusicSource)
@@ -2007,6 +2011,7 @@ private class MediaProjectionTextureView(
     onFrame: (android.graphics.SurfaceTexture?) -> Unit,
 ) : android.view.TextureView(context) {
     private val binding = projection.bindView()
+    val pane = MediaPaneVisibility()
     var appliedViewport: MediaCardProjection.WindowViewport? = null
 
     init {
@@ -2018,11 +2023,17 @@ private class MediaProjectionTextureView(
         }
         surfaceTextureListener = object : SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(texture: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                if (binding.attach(texture) && projection.show(texture, width, height, musicCardDensity)) onFrame(null)
+                if (binding.attach(texture) && projection.show(texture, width, height, musicCardDensity, pane)) {
+                    pane.lastFrameAt = -1L
+                    onFrame(null)
+                }
             }
 
             override fun onSurfaceTextureSizeChanged(texture: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                if (binding.owns(texture) && projection.show(texture, width, height, musicCardDensity)) onFrame(null)
+                if (binding.owns(texture) && projection.show(texture, width, height, musicCardDensity, pane)) {
+                    pane.lastFrameAt = -1L
+                    onFrame(null)
+                }
             }
 
             override fun onSurfaceTextureDestroyed(texture: android.graphics.SurfaceTexture): Boolean {
@@ -2034,12 +2045,16 @@ private class MediaProjectionTextureView(
             }
 
             override fun onSurfaceTextureUpdated(texture: android.graphics.SurfaceTexture) {
-                if (binding.owns(texture)) onFrame(texture)
+                if (binding.owns(texture)) {
+                    pane.lastFrameAt = android.os.SystemClock.uptimeMillis()
+                    onFrame(texture)
+                }
             }
         }
     }
 
     fun release() {
+        pane.show(false)
         binding.release()
         appliedViewport = null
         setOnTouchListener(null)
@@ -2066,6 +2081,9 @@ private fun ProjectedMediaPanel(
     val settlingWindow = (inMusicCard || projection.stabilizeExpandedWindow || projection.waitForPlayerBounds) &&
         readyWindow == null
     val allowInput = interactive && !hideVideo && !LocalPaneCollapsed.current
+    // A retained video surface may be consuming audio only. Conversely the first frame
+    // cannot be a visibility prerequisite: an OFF display might never produce one.
+    val visiblePane = allowInput && !LocalPaneHidden.current && error == null
     DisposableEffect(projection, readyWindow, allowInput, error) {
         val release = projection.bindVideoKeys(readyWindow, allowInput && error == null)
         onDispose { release() }
@@ -2079,6 +2097,7 @@ private fun ProjectedMediaPanel(
                 }
             },
             update = {
+                it.pane.show(visiblePane)
                 val interactiveNow = allowInput && readyWindow != null && error == null
                 if (it.isEnabled && !interactiveNow) projection.cancelTouch()
                 it.isEnabled = interactiveNow
@@ -2124,7 +2143,7 @@ private fun ProjectedMediaPanel(
 }
 
 @Composable
-private fun ReceiverPhonePage(modifier: Modifier, dialer: String?, limited: Boolean, close: () -> Unit) {
+private fun ReceiverPhonePage(modifier: Modifier, dialer: String?, limited: Boolean, session: Long, close: () -> Unit) {
     val context = LocalContext.current
     if (dialer.isNullOrBlank() || limited) {
         Box(modifier.carGlass(22.dp, CarGlass.Page), contentAlignment = Alignment.Center) {
@@ -2132,7 +2151,8 @@ private fun ReceiverPhonePage(modifier: Modifier, dialer: String?, limited: Bool
         }
         return
     }
-    val projection = remember(context, dialer) { MediaCardProjection(context, dialer, dialer) }
+    val home = LocalMediaHome.current ?: return
+    val projection = remember(context, dialer, home, session) { MediaCardProjection(context, dialer, dialer, home, session) }
     DisposableEffect(projection) { onDispose { projection.dispose() } }
-    ProjectedMediaPanel(projection, modifier, onClose = close)
+    key(projection) { ProjectedMediaPanel(projection, modifier, onClose = close) }
 }

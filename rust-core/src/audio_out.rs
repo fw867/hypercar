@@ -1544,8 +1544,7 @@ impl AudioOut {
             if let Some(observation) = output.observation {
                 // Only the first AU owns this call's span. A batch may span two reporting windows.
                 if let Some(costs) = self.io_costs.as_mut() {
-                    if let Some(span) = observation.recovery.probe_span { costs.aac.observe(span); }
-                    costs.aac.observe(output.encode_span);
+                    observation.recovery.observe_spans(output.encode_span, |span| { costs.aac.observe(span); });
                 }
                 self.aac_levels.observe(generation, observation, output.encode_span.duration_ns());
             }
@@ -1649,6 +1648,12 @@ impl AudioOut {
             }
         }
         if frames.is_empty() { return Ok(false); }
+        // The mixer tick preceded the output drain. If it just retired an AU,
+        // arm the splice before this tick's live PCM is submitted to the worker.
+        if self.pt == 102 && mix.is_some() && rtp_generation == Some(generation) &&
+            self.expired_aac_fade_generation == Some(generation) {
+            self.observe_media_tick(rtp_generation, true, true);
+        }
         let frames_count = (frames.len() / CHANNELS) as u32;
         let mut auxiliary = aac_worker::AuxiliaryPcm::None;
         let mut carries_recovery_fade = false;
@@ -2965,6 +2970,28 @@ mod ownership_tests {
         audio.send_main_tick(&[], Some(0), None, Instant::now(), Some(0)).await.unwrap();
         assert_eq!(audio.packets_sent(), 2);
         assert!(tokio::time::timeout(Duration::from_millis(20), peer.recv(&mut [0; 128])).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn expiry_during_output_drain_marks_the_current_mix_only_for_its_track() {
+        for playback in [6, 7] {
+            let (mut audio, _peer, _rtcp, _owner, _gate) = nbt_media(48_000, 102).await;
+            audio.observe_main_playback(Some(7));
+            audio.observe_media_tick(Some(0), false, false);
+            let now = Instant::now();
+            audio.retire_aac_output(aac_worker::AacTiming {
+                ts: 0, recover_until: Some(now), live_until: Some(now), schedule: None, rtp_generation: Some(0),
+                playback_generation: Some(playback), auxiliary: aac_worker::AuxiliaryPcm::None, media_fade: None,
+            }, 0);
+            let mut nav = VecDeque::new();
+            let mut mix = MainAudioMix { navigation: &mut nav, speech: None, media_gain: 1.0,
+                media_splice_gains: &[1.0; SAMPLES_PER_PACKET], navigation_levels: None };
+            assert!(audio.pump_encoded_aac(&[1000; SAMPLES_PER_PACKET * CHANNELS], Some(0),
+                None, Some(now), Some(0), Some(&mut mix)).await.unwrap());
+            assert_eq!(audio.media_recovery_fade.as_ref().is_some_and(|fade|
+                fade.aac_delivery == AacFadeDelivery::Pending), playback == 7);
+            assert!(audio.expired_aac_fade_generation.is_none());
+        }
     }
 
     #[tokio::test]

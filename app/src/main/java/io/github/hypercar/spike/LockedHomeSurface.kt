@@ -6,6 +6,10 @@ private const val DISPLAY_FLAG_OWN_DISPLAY_GROUP = 1 shl 8
 internal fun lockedProjectionTarget(id: Int, name: String, map: Boolean): Boolean =
     id > 0 && if (map) name.startsWith("hypercar-map-") else name == "hypercar-d1"
 
+internal fun projectionPowerTarget(id: Int, name: String, media: Boolean): Boolean =
+    if (media) id > 0 && name == SpikeShell.MEDIA_CARD_DISPLAY_NAME
+    else lockedProjectionTarget(id, name, true) || lockedProjectionTarget(id, name, false)
+
 internal fun lockedProjectionCaller(hostUid: Int, callerUid: Int, serviceUid: Int): Boolean =
     callerUid == hostUid && (serviceUid == 2000 || serviceUid == 0)
 

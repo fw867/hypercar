@@ -112,6 +112,8 @@ pub struct EngineConfig {
     #[serde(default = "default_true")]
     pub enable_audio: bool,
     #[serde(default)]
+    pub corsair_audio: Option<crate::airplay::CorsairAudio>,
+    #[serde(default)]
     pub independent_navigation_audio: bool,
     #[serde(default)]
     pub audio_codec: String,
@@ -161,6 +163,8 @@ pub struct EngineConfig {
     pub carlife_source: bool,
     #[serde(default)]
     pub system_carlife_source: bool,
+    #[serde(default)]
+    pub xiaomi_carwith: bool,
     #[serde(default)]
     pub system_carlife_call_audio: bool,
     #[serde(default)]
@@ -228,6 +232,13 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    // Corsair keeps the generic transport. No other profile inherits the local audio choice.
+    fn corsair_mode(&self) -> Option<crate::airplay::CorsairAudio> {
+        self.corsair_audio.filter(|_| self.head_unit_profile == "generic" && !self.desktop_receiver &&
+            !self.m2pro_bluetooth_handoff && !self.nbt_audio_first && !self.id9_screen_bootstrap &&
+            !self.mbux_screen_bootstrap && !self.bmw_box_bootstrap)
+    }
+
     fn m2pro_headset_candidate(&self) -> bool {
         self.m2pro_bluetooth_handoff && self.carlife_source && !self.system_carlife_source && !self.enable_audio
     }
@@ -404,8 +415,9 @@ pub async fn run_engine(
     let (host_ui_tx, mut host_ui_rx) = mpsc::channel::<()>(1);
     let (focus_tx, mut focus_rx) = mpsc::channel(1);
     let (view_tx, view_rx) = mpsc::channel::<crate::display_layout::ViewRequest>(1);
+    let corsair_mode = cfg.corsair_mode();
     let ccnc = cfg.head_unit_profile == "hyundai_ccnc" && cfg.screen_resource_lifecycle && !cfg.desktop_receiver;
-    let box_media = (cfg.head_unit_profile == "wireless_carplay_box" || ccnc).then(|| {
+    let box_media = (crate::airplay::wireless_adapter(&cfg.head_unit_profile) || ccnc).then(|| {
         let generation = receiver_audio_generation.clone();
         let mut state = if ccnc { BoxMedia::ccnc(generation) } else { BoxMedia::new(generation) };
         state.fence = playback_fence.clone();
@@ -450,6 +462,7 @@ pub async fn run_engine(
                 let navigation_token = cfg.carwith_navigation_token;
                 let carwith = !cfg.system_carlife_source;
                 let headset = cfg.m2pro_headset_candidate();
+                let corsair = corsair_mode == Some(crate::airplay::CorsairAudio::A2dp);
                 let source_pipeline = pipeline.clone();
                 let source_claims = audio_claim_tx.clone();
                 let source_claim_generation = receiver_audio_generation.clone();
@@ -459,7 +472,9 @@ pub async fn run_engine(
                     // Keep channel senders and the hub alive for the entire source task.
                     let _input = crate::carwith_source::InputLease(hub);
                     while let Some((ev, origin)) = life_events.recv().await {
-                        if headset {
+                        if corsair {
+                            if route_corsair_audio(&ev, &source_pipeline, crate::emit_m2pro_audio) { continue; }
+                        } else if headset {
                             let verified = source_pipeline.lock().m2pro_verified;
                             forward_headset_audio(&ev, verified, crate::emit_m2pro_audio);
                         }
@@ -491,7 +506,7 @@ pub async fn run_engine(
                             CarLifeEvent::MediaTransportState { lane, active, playback } => {
                                 let resume = user_resume.observe_transport(origin, lane, playback);
                                 let _ = atx.send(SourceEvent::MediaTransportState { lane, active });
-                                if !resume { continue; }
+                                if !resume || corsair { continue; }
                                 let modes = source_pipeline.lock().touch_modes.upgrade();
                                 if let Some(modes) = modes {
                                     let intent = user_resume.claim(&modes.lock(), &source_claim_generation);
@@ -737,6 +752,7 @@ pub async fn run_engine(
     // ---- 音频泵：重采样 + 闪避混音 + RTP ----
     let (audio_out_tx, audio_out_rx) = tokio::sync::oneshot::channel::<AudioOut>();
     let audio_stats = Arc::new(Mutex::new(AudioPumpStat {
+        xiaomi_carwith: cfg.xiaomi_carwith && cfg.carlife_source && !cfg.system_carlife_source,
         box_media: box_media.clone(), ccnc, ..Default::default()
     }));
     let (main_audio_tx, main_audio_rx) = mpsc::unbounded_channel();
@@ -815,8 +831,10 @@ pub async fn run_engine(
         receiver_previously_connected: cfg.receiver_previously_connected,
         manual_connection: cfg.manual_connection,
         enable_audio: cfg.enable_audio,
+        corsair_audio: corsair_mode,
         call_audio_enabled,
-        independent_navigation_audio: cfg.independent_navigation_audio,
+        independent_navigation_audio: cfg.independent_navigation_audio &&
+            corsair_mode != Some(crate::airplay::CorsairAudio::A2dp),
         audio_codec: cfg.audio_codec.clone(),
         video_codec: cfg.video_codec.clone(),
         bmw_capabilities: cfg.bmw_capabilities,
@@ -1132,7 +1150,10 @@ async fn audio_pump(
     mut commands:mpsc::UnboundedReceiver<MainCommand>, auxiliary:Arc<crate::aux_audio::Input>,
     pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
 ) {
-    let (box_media, ccnc) = { let s = stats.lock(); (s.box_media.clone(), s.ccnc) };
+    let (box_media, ccnc, xiaomi_carwith) = {
+        let s = stats.lock(); (s.box_media.clone(), s.ccnc, s.xiaomi_carwith)
+    };
+    let mut preferred_input = false;
     let mut out: Option<AudioOut> = None;
     let mut levels = crate::audio_levels::MainAudioLevels::default();
     let mut navigation_levels = crate::audio_levels::NavigationMediaLevels::default();
@@ -1229,6 +1250,11 @@ async fn audio_pump(
             crate::audio_clock::MediaQueue { generation: mixed_generation, rate: mix_rate, frames: media_mix.len()/2 });
         // An installed stream can inherit PCM already queued at the same mixer rate.
         if !media_mix.is_empty() { pacing.note_media_queued(); }
+        // When the tick and an already queued socket event race, process one event first.
+        // Never wait for future PCM, reset the interval, or starve the tick on a burst.
+        preferred_input = xiaomi_carwith && !preferred_input && media_mix.len() < SPF * 2 &&
+            (!pending_events.is_empty() || !audio_rx.is_empty()) && tts_mix.is_empty() && voice.mix.is_empty() &&
+            duck_hold == 0 && !paused && carlink.recent_music(std::time::Instant::now());
         // Phone playback and the external MEDIA socket have independent senders.
         // Apply a published cut before the first new packet or tick, whichever
         // wins. The delayed event then has nothing left to clear.
@@ -1644,6 +1670,10 @@ async fn audio_pump(
                                 // Self-drawn capture and independent speech/navigation never enter here.
                                 let music = arrival.music && !arrival.paused && matches!(incoming_fmt, (44_100 | 48_000, 2))
                                     && out.as_ref().is_some_and(AudioOut::supports_main_recovery);
+                                if xiaomi_carwith && carlink.resume_after_gap(arrival.at, music && !expired &&
+                                    media_mix.is_empty() && media_signal == Some(true)) {
+                                    media_queue_trace.note_splice();
+                                }
                                 carlink.observe_music(arrival.at, intake, music.then_some(incoming_fmt.0),
                                     if expired { 0 } else { data.len() / 4 }, media_signal.unwrap_or(false));
                                 carlink.packet(arrival.at, data.len(), media_signal.unwrap_or(false));
@@ -1728,7 +1758,7 @@ async fn audio_pump(
                     pacing.costs.sync_us = pacing.costs.sync_us.max(started.elapsed().as_micros());
                 }
             }
-            scheduled = tick.tick() => {
+            scheduled = tick.tick(), if !preferred_input => {
                 if carlink.has_lane() { sync_carlink(out.as_mut(), false); }
                 if let Some(sender) = out.as_mut().filter(|sender|
                     initial_output && sender.suppresses_buffered_player_flush() && sender.packets_sent() == 0) {
@@ -1906,6 +1936,10 @@ async fn audio_pump(
                         mixed[i * 2] = mix_audio_sample(ml,tl,vl,media_gain);
                         mixed[i * 2 + 1] = mix_audio_sample(mr,tr,vr,media_gain);
                     }
+                }
+                if xiaomi_carwith && main_owned && defer_media_mix && !auxiliary_queued && !ducking &&
+                    !paused && missed == 0 && ready_media < SPF {
+                    carlink.smooth_short_gap(now.into_std(), mixed, ready_media, mix_rate);
                 }
                 hold_mixed_voice = defer_voice;
                 stats.lock().ducking = ducking;
@@ -2171,7 +2205,7 @@ pub(crate) async fn video_pump(
                 }
                 Some(crate::screen_session::ScreenCommand::InstallIfOwned { sender: mut next, modes, revision, reply }) => {
                     let mut replacement = false;
-                    let accepted = {
+                    let outcome = {
                         let state = modes.lock();
                         if state.can_open_main(revision) && next.session_is_live() {
                             diagnostic_phase.set_streaming(false);
@@ -2185,7 +2219,7 @@ pub(crate) async fn video_pump(
                             next.set_viewport_revision(viewport_revision);
                             converted.clear();
                             if next.is_retained_lifecycle() {
-                                next.set_retained_modes(modes.clone());
+                                next.set_retained_modes(modes.clone(), revision);
                             } else {
                                 next.set_resource_grant(modes.clone(), revision, state.m2pro_transport());
                             }
@@ -2193,10 +2227,11 @@ pub(crate) async fn video_pump(
                             video_pipeline.lock().video_stream="READY".into();
                             next.activate_keyframe_trace();
                             sender = Some(next);
-                            true
-                        } else { false }
+                            Ok(())
+                        } else { Err(Box::new(next)) }
                     };
-                    let _ = reply.send(accepted);
+                    let accepted = outcome.is_ok();
+                    let _ = reply.send(outcome);
                     emit_log(&format!("SCREEN-LIFECYCLE: video pump install revision={revision} accepted={accepted}"));
                     if accepted {
                         recovering_backlog = false;
@@ -2569,6 +2604,56 @@ mod video_pump_tests {
         assert!(cfg.carwith_video_profile().unwrap().force_fill);
         cfg.carlife_source = false;
         assert!(cfg.carwith_video_profile().is_none());
+    }
+
+    #[test]
+    fn corsair_extension_is_explicit_and_excludes_other_bootstraps() {
+        use crate::airplay::CorsairAudio;
+        let mut json = serde_json::json!({
+            "device_id":"test","car_ip":"127.0.0.1","airplay_port":7000,
+            "width":1024,"height":512,"fps":30,"identity_path":"unused",
+            "head_unit_profile":"generic","carlife_source":true,"carwith_microphone":true
+        });
+        let parse = |v: &serde_json::Value| serde_json::from_value::<EngineConfig>(v.clone()).unwrap();
+        assert_eq!(parse(&json).corsair_mode(), None);
+        json["corsair_audio"] = serde_json::json!("airplay");
+        assert_eq!(parse(&json).corsair_mode(), Some(CorsairAudio::Airplay));
+        json["corsair_audio"] = serde_json::json!("a2dp");
+        let cfg = parse(&json);
+        assert_eq!(cfg.corsair_mode(), Some(CorsairAudio::A2dp));
+        assert!(cfg.carlife_microphone_enabled());
+        assert!(!cfg.m2pro_headset_candidate());
+        for flag in ["desktop_receiver","m2pro_bluetooth_handoff","nbt_audio_first",
+            "mbux_screen_bootstrap","id9_screen_bootstrap","bmw_box_bootstrap"] {
+            let mut other = json.clone();
+            other[flag] = serde_json::json!(true);
+            assert_eq!(parse(&other).corsair_mode(), None);
+        }
+        for profile in ["lincoln_generic","bmw_id85","bmw_id9","audi_mib3","gm_cadillac"] {
+            json["head_unit_profile"] = serde_json::json!(profile);
+            assert_eq!(parse(&json).corsair_mode(), None);
+        }
+    }
+
+    #[test]
+    fn corsair_local_playback_is_exclusive_and_session_bound() {
+        let pipeline = Mutex::new(crate::pipeline::Pipeline::new());
+        let data = |tts| CarLifeEvent::AudioData {
+            tts, rate:48000, channels:2, data:vec![1,2,3,4], received_at:std::time::Instant::now(), media_lane:None,
+        };
+        let mut sent = Vec::new();
+        let mut route = |ev: CarLifeEvent| route_corsair_audio(&ev, &pipeline,
+            |tts, _, _, pcm| sent.push((tts, pcm.len())));
+        assert!(route(data(false)));
+        pipeline.lock().record_accepted = true;
+        assert!(route(data(true)));
+        pipeline.lock().screen_setup_accepted = true;
+        assert!(route(data(false)));
+        assert!(route(data(true)));
+        assert!(!route(CarLifeEvent::VoiceAudioData {rate:16000,channels:1,data:vec![1,0]}));
+        assert!(!route(CarLifeEvent::VideoReplay));
+        assert!(!route(CarLifeEvent::SourceReset {cache_cleared:None}));
+        assert_eq!(sent, vec![(false,4),(true,4),(false,0),(true,0)]);
     }
 
     #[test]
@@ -3310,6 +3395,7 @@ impl BoxMedia {
 
 #[derive(Default)]
 struct AudioPumpStat {
+    xiaomi_carwith: bool,
     box_media: Option<Arc<Mutex<BoxMedia>>>,
     ccnc: bool,
     payload_bytes: u64,
@@ -3363,6 +3449,24 @@ pub struct MediaArrival {
     pub at: std::time::Instant,
     pub paused: bool,
     pub music: bool,
+}
+
+// Consume only media and navigation PCM. A reset also retires video and voice,
+// so it must continue through the normal source path after both lanes are flushed.
+fn route_corsair_audio(event: &CarLifeEvent, pipeline: &Mutex<crate::pipeline::Pipeline>,
+                       send: impl FnMut(bool, u32, u8, &[u8])) -> bool {
+    let exclusive = match event {
+        CarLifeEvent::AudioInit { .. } | CarLifeEvent::AudioData { .. } |
+        CarLifeEvent::AudioStop { .. } | CarLifeEvent::NavigationAudioReset => true,
+        CarLifeEvent::MediaTransportState { active: false, .. } | CarLifeEvent::SourceReset { .. } => false,
+        _ => return false,
+    };
+    let ready = {
+        let state = pipeline.lock();
+        state.record_accepted && state.screen_setup_accepted
+    };
+    forward_headset_audio(event, ready, send);
+    exclusive
 }
 
 // Empty PCM drops a lane immediately. A normal TTS stop drains the final syllable.

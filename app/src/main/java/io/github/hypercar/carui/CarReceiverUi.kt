@@ -90,6 +90,8 @@ internal data class ReceiverUiState(
     val destination: CarUiDestination? = null,
     val route: UiRequest<CarUiDestination>? = null,
     val focus: UiRequest<ReceiverFocus>? = null,
+    // A borrow/return or restriction/unrestriction can finish before Compose gets a frame.
+    val mediaVisibilityRevision: Long = 0,
 ) {
     val effectiveUiNight get() = uiNight ?: legacyNight
     val effectiveMapNight get() = mapNight ?: legacyNight
@@ -106,13 +108,21 @@ internal open class ReceiverUiStore {
     val state = current.asStateFlow()
     private var sequence = 0L
 
+    private fun publish(next: ReceiverUiState) {
+        val old = current.value
+        current.value = if (old.limits != next.limits || old.screenOwned != next.screenOwned ||
+            old.destination != next.destination || old.route != next.route) {
+            next.copy(mediaVisibilityRevision = old.mediaVisibilityRevision + 1)
+        } else next
+    }
+
     @Synchronized fun handle(kind: String, payload: String, externalSource: Boolean = false) {
         // External sources own primary navigation/focus. Their instrument
         // renderer still consumes receiver restrictions from this session.
         if (externalSource && kind != "setLimitedUI" && kind != "updateVehicleInformation") return
         val p = runCatching { JSONObject(payload) }.getOrNull() ?: return
         val old = current.value
-        current.value = when (kind) {
+        val next = when (kind) {
             "updateVehicleInformation" -> old.copy(
                 electronicTollCollectionActive = p.opt("ElectronicTollCollection") as? Boolean ?: old.electronicTollCollectionActive,
                 navigationAidedDrivingActive = p.opt("NavigationAidedDriving") as? Boolean ?: old.navigationAidedDrivingActive,
@@ -157,6 +167,7 @@ internal open class ReceiverUiStore {
             }
             else -> return
         }
+        publish(next)
     }
 
     fun offerFocus(rect: DisplayRect, canvasWidth: Int, canvasHeight: Int, heading: Int): Boolean {
@@ -175,12 +186,12 @@ internal open class ReceiverUiStore {
 
     @Synchronized fun consumeRoute(request: UiRequest<CarUiDestination>): Boolean {
         if (current.value.route != request) return false
-        current.value = current.value.copy(route = null, destination = request.value)
+        publish(current.value.copy(route = null, destination = request.value))
         return true
     }
 
     @Synchronized fun showDestination(destination: CarUiDestination?) {
-        current.value = current.value.copy(destination = destination)
+        publish(current.value.copy(destination = destination))
     }
 
     @Synchronized fun consumeFocus(request: UiRequest<ReceiverFocus>): Boolean {

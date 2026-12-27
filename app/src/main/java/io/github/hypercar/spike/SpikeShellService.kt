@@ -65,14 +65,17 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         { it.applicationInfo.uid }, ::packageContextForCaller)
     private val appContext: Context? get() = hostContext.context
 
-    override fun divertedPlaybackCounts(): IntArray {
+    override fun divertedPlaybackCounts(): IntArray = readDivertedCounts(strict = false)
+    override fun corsairDivertedPlaybackCounts(): IntArray = readDivertedCounts(strict = true)
+
+    private fun readDivertedCounts(strict: Boolean): IntArray {
         val context = appContext ?: return intArrayOf()
         val uid = context.applicationInfo.uid
         if (android.os.Binder.getCallingUid() != uid) return intArrayOf()
         val identity = android.os.Binder.clearCallingIdentity()
         return try {
             val audio = checkNotNull(context.getSystemService(android.media.AudioManager::class.java))
-            io.github.hypercar.yadea.HeadsetPlayback.divertedCounts(audio, uid)
+            io.github.hypercar.yadea.HeadsetPlayback.divertedCounts(audio, uid, strict)
         } catch (_: Exception) {
             intArrayOf()
         } finally {
@@ -559,26 +562,47 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun restoreCurrentProjectionPower(owner: IBinder, displayId: Int,
-                                               admission: IMapCardTouchAdmission): String = synchronized(lock) {
+                                               admission: IMapCardTouchAdmission): String =
+        restoreAuthorizedPower(owner, displayId, admission, media = false)
+
+    override fun restoreCurrentMediaPower(owner: IBinder, displayId: Int,
+                                          admission: IMapCardTouchAdmission): String =
+        restoreAuthorizedPower(owner, displayId, admission, media = true)
+
+    private fun restoreAuthorizedPower(owner: IBinder, displayId: Int, admission: IMapCardTouchAdmission,
+                                       media: Boolean): String {
+        val ctx = appContext ?: return "stale"
+        if (ctx.packageName != BuildConfig.APPLICATION_ID ||
+            !lockedProjectionCaller(ctx.applicationInfo.uid, android.os.Binder.getCallingUid(), Process.myUid()))
+            return "stale"
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            restoreDisplayPower(owner, displayId, admission, media)
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    private fun restoreDisplayPower(owner: IBinder, displayId: Int, admission: IMapCardTouchAdmission,
+                                    media: Boolean): String = synchronized(lock) {
         // Keep release and surface detachment serialized with the per-display request.
         if (displayId <= 0 || !owner.isBinderAlive || !displayLease.owns(owner)) return@synchronized "stale"
         val vd = displays[displayId] ?: return@synchronized "missing"
         runCatching {
             val target = vd.display
             if (!target.isValid || target.displayId != displayId || vd.surface?.isValid != true ||
-                (target.name != "hypercar-d1" && !target.name.startsWith("hypercar-map-"))) return@synchronized "inactive"
+                !projectionPowerTarget(displayId, target.name, media)) return@synchronized "inactive"
             if (target.state != Display.STATE_OFF) return@synchronized "already_changed"
             // This is deliberately display-scoped. Never use a device wake or a global power fallback.
             val api = Class.forName("android.hardware.display.DisplayManagerGlobal")
             val instance = api.getMethod("getInstance").invoke(null)
             val request = api.getMethod("requestDisplayPower", Integer.TYPE, Integer.TYPE)
-            if (!admission.isCurrent || target.state != Display.STATE_OFF) return@synchronized "stale"
-            val identity = android.os.Binder.clearCallingIdentity()
-            val result = try {
-                request.invoke(instance, displayId, Display.STATE_ON)
-            } finally {
-                android.os.Binder.restoreCallingIdentity(identity)
-            }
+            if (!admission.isCurrent || !owner.isBinderAlive || !target.isValid ||
+                vd.surface?.isValid != true || target.state != Display.STATE_OFF) return@synchronized "stale"
+            // Display queries can block across a pane change. Recheck the app's visibility
+            // after them, while surface replacement and display release are still serialized.
+            if (media && (!admission.isCurrent || target.state != Display.STATE_OFF)) return@synchronized "stale"
+            val result = request.invoke(instance, displayId, Display.STATE_ON)
             "accepted=$result"
         }.getOrElse { "failed=${(it.cause ?: it).javaClass.simpleName}" }
     }
@@ -829,7 +853,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         val state = runCatching { vd.display.state }.getOrDefault(-1)
         val details = displays.entries.joinToString(" | ") { (id, virtualDisplay) ->
             val displayFlags = runCatching { "0x${virtualDisplay.display.flags.toString(16)}" }.getOrDefault("unknown")
-            "$id:creationFlags=0x${displayCreationFlags.getValue(id).toString(16)},displayFlags=$displayFlags"
+            val power = runCatching { virtualDisplay.display.state }.getOrDefault(-1)
+            "$id:creationFlags=0x${displayCreationFlags.getValue(id).toString(16)},displayFlags=$displayFlags,state=$power"
         }
         "OK id=$displayId state=$state flags=0x${displayCreationFlags.getValue(displayId).toString(16)} " +
             "count=${displays.size} displays=[$details]"
@@ -860,14 +885,14 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         finally { android.os.Binder.restoreCallingIdentity(token) }
     }
 
-    override fun matchesCarWithBaiduMap(owner: IBinder, identity: Array<String>?): Boolean {
+    override fun matchesCarWithMapWindow(owner: IBinder, identity: Array<String>?): Boolean {
         val ctx = appContext ?: return false
         if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
             android.os.Process.myUid() !in listOf(0, 2000) || !owner.isBinderAlive) return false
         val source = io.github.hypercar.core.CarWithMapIdentity.parse(identity) ?: return false
-        if (!source.xiaomiBaidu) return false
+        if (!source.boundXiaomiWindow) return false
         val token = android.os.Binder.clearCallingIdentity()
-        return try { ShellCarWithMap.matchesBaiduWindow(ctx, source) && owner.isBinderAlive }
+        return try { ShellCarWithMap.matchesWindow(ctx, source) && owner.isBinderAlive }
         catch (_: Exception) { false }
         catch (_: LinkageError) { false }
         finally { android.os.Binder.restoreCallingIdentity(token) }

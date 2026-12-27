@@ -402,6 +402,11 @@
     <string name="phone_disconnect_to_switch_projection_sources">"Disconnect to switch projection sources."</string>
     <string name="phone_carlife_waiting_video">"Waiting for video from CarLife+"</string>
     <string name="phone_jovi_bluetooth_help">"Choose Baidu CarLife+ via Wi-Fi Direct in Jovi. If Start connection is disabled, turn on Wi-Fi, connect to the car over Bluetooth and check that Jovi shows it as connected. Pairing alone may be insufficient."</string>
+    <string name="phone_home_retrying">Connected. Retrying the HyperCar desktop</string>
+    <string name="phone_home_retry_detail">Waiting for Shizuku or recreating the virtual display. Please stay connected.</string>
+    <string name="phone_home_unavailable">Connected, but the HyperCar desktop did not start</string>
+    <string name="phone_home_shell_detail">Could not connect to Shizuku. Check the service and HyperCar permission, restart Shizuku if needed, then reconnect.</string>
+    <string name="phone_home_display_detail">The virtual display or desktop failed to start. Reconnect and export a full diagnostic log if the screen stays blank.</string>
     <string name="phone_jovi_waiting_desktop">"Video received, Jovi dashboard not yet confirmed"</string>
     <string name="phone_jovi_check_desktop">"If the car still shows the agreement screen, open Jovi InCar on your phone and check the initial prompts and connection status."</string>
     <string name="phone_open_baidu_carlife">"Open Baidu CarLife+ (standalone)"</string>
@@ -550,4 +555,7 @@
     <string name="phone_instrument_standard">Standard</string>
     <string name="phone_instrument_lyrics">Lyrics</string>
     <string name="phone_instrument_mixed">Mixed</string>
+    <string name="phone_corsair_a2dp">Use Bluetooth media audio (A2DP)</string>
+    <string name="phone_corsair_a2dp_active">Keep Bluetooth calls and media connected. Wait 8 seconds for the car to connect before trying an outgoing connection.</string>
+    <string name="phone_corsair_a2dp_hint">For Corsair with silent CarPlay. Connect Bluetooth media and select it on the car before reconnecting. Music and navigation use Bluetooth instead of AirPlay. Calls keep their current settings.</string>
 </resources>

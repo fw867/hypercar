@@ -46,7 +46,10 @@
     <string name="profile_bmw_id9_pairing_hint">先在车机确认 Apple CarPlay 授权，等待车机发起连接。</string>
     <string name="profile_wireless_box_label">无线 CarPlay Box</string>
     <string name="profile_wireless_box_model">无线转接盒</string>
-    <string name="profile_wireless_box_notes">适用于连接后黑屏或触摸无响应的无线转接盒。使用 H.264 和实时音频，按盒子上报的屏幕尺寸适配。</string>
+    <string name="profile_wireless_box_notes">适配路先行 SmartBox（Angle）、masnuo CarPlayBox、Magic-Car-Link-1.00（JYBOX-60）等无线转接盒。使用 H.264 和实时音频，按盒子上报的屏幕尺寸适配。</string>
+    <string name="profile_zhiduojing_aibox_label">智多鲸 AIBox</string>
+    <string name="profile_zhiduojing_aibox_model">第四代无线转接盒</string>
+    <string name="profile_zhiduojing_aibox_notes">适用于智多鲸第四代无线转接盒。先建立视频连接，盒子归还主屏后再发送画面。其它盒子请优先使用通用无线转接盒档案。</string>
     <string name="profile_wireless_box_pairing_hint">将盒子接入车机的 CarPlay 接口，再选择盒子的蓝牙设备进行配对。</string>
     <string name="profile_generic_label">通用（0.27）</string>
     <string name="profile_remote_generic_label">通用配置</string>

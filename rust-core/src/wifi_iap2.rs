@@ -1340,11 +1340,18 @@ impl WifiIap2 {
                         crate::emit_log(&format!("WIFI-IAP#{id}: type 130 recovery stopped: {error}"));
                         break;
                     }
+                    // Admit a fresh DETECT/SYN even if it arrives with the next SETUP
+                    // reply. This writer cannot transmit until the transport is decided.
                     if !writer_ingress.set_tunnel_recovering(id, false) { break; }
                     match open_type_130(id, target.clone(), &channel, &shutdown).await {
                         Some(Ok(reopened)) => {
                             active_tunnel = Some(reopened);
                             tunnel_reopened = true;
+                        }
+                        Some(Err(error)) if !target.diplay && error.allows_fallback => {
+                            // The old socket was retired with its own ID. The replacement
+                            // was rejected or separately released. Resume only fresh RTSP traffic.
+                            crate::emit_log(&format!("WIFI-IAP#{id}: Corsair type 130 reopen declined: {}; using RTSP commands", error.message));
                         }
                         Some(Err(error)) => {
                             crate::emit_log(&format!("WIFI-IAP#{id}: type 130 reopen failed: {}", error.message));

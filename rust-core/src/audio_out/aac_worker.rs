@@ -112,6 +112,14 @@ pub(super) struct AacTiming {
 }
 
 impl AacTiming {
+    fn recovery_due(self, now: Instant, step: Duration, next: Self) -> bool {
+        self.recover_until.is_some() && self.live_until.is_some() && next.live_until.is_some() &&
+            self.auxiliary == AuxiliaryPcm::None && next.auxiliary == AuxiliaryPcm::None &&
+            self.rtp_generation.is_some() && self.rtp_generation == next.rtp_generation &&
+            self.playback_generation == next.playback_generation &&
+            self.deadline().is_some_and(|d| d > now && d - now <= step * 2)
+    }
+
     pub fn live_expired(self, now: Instant) -> bool {
         self.live_until.is_some_and(|deadline| now >= deadline)
     }
@@ -514,15 +522,19 @@ impl AacWorker {
             let mut recovery: Option<CodecRecovery> = None;
             let mut can_catch_up = false;
             let mut probe_armed = true;
+            let mut last_early = None;
             let mut reset_required = false;
             let mut retry_input = None;
             let mut diagnostics = crate::audio_levels::AacRecovery::default();
-            while let Some(job) = retry_input.take().or_else(|| jobs.recv().ok()) {
+            loop {
+                let retrying = retry_input.is_some();
+                let Some(job) = retry_input.take().or_else(|| jobs.recv().ok()) else { break; };
                 let state = *worker_owner.borrow();
                 if !state.owned || state.losses != job.generation { continue; }
                 let now = Instant::now();
                 if generation != Some(job.generation) {
                     generation = Some(job.generation);
+                    last_early = None;
                     pcm = AacInput { fade_frames, fade_position: fade_frames, ..AacInput::default() };
                     recovery = None;
                     can_catch_up = false;
@@ -586,7 +598,14 @@ impl AacWorker {
                     recovery.as_ref().is_none_or(|state| state.can_retry(now, saturated));
                 // One zero-timeout read at the point where a reset would discard a
                 // complete input. Do not spend another mixer tick or change any TTL.
-                let probe = can_restart && new_units != 0 && probe_armed && !reset_required && same_fifo;
+                // An already encoded recovery AU may expire behind the next vendor input call.
+                // Read it once, without waiting, preserving the original FIFO and deadlines.
+                let early = !retrying && !stale_codec && !reset_required && recovery.is_none() && new_units != 0 &&
+                    submitted <= QUEUED_BLOCKS && pcm.submitted.front().is_some_and(|&head|
+                        Some(head) != last_early && head.recovery_due(now, block_period, timing) &&
+                        pcm.submitted.iter().all(|t| t.auxiliary == AuxiliaryPcm::None &&
+                            t.rtp_generation == timing.rtp_generation && t.playback_generation == timing.playback_generation));
+                let probe = early || (can_restart && new_units != 0 && probe_armed && !reset_required && same_fifo);
                 // The zero-timeout probe retries this same job. Commit its prefix
                 // discard and splice only when consuming the input for real.
                 if trimmed_recovery && !probe {
@@ -606,7 +625,7 @@ impl AacWorker {
                 // Every submitted AU may still be in the encoder's 500 ms PCM input buffer.
                 // Leave overflow protection in AacEncoder for genuine codec failures.
                 if probe {
-                    probe_armed = false;
+                    if early { last_early = pcm.submitted.front().copied(); } else { probe_armed = false; }
                     ready.clear();
                 } else if recovery.is_some() && !can_restart && saturated {
                     diagnostics.saturated_frames += (samples.len() / CHANNELS) as u64;
@@ -647,20 +666,22 @@ impl AacWorker {
                     // dequeue may still block, so recheck ownership, deadlines and the
                     // oldest outstanding AU after publishing any already encoded output.
                     retry_input = Some(job);
-                    diagnostics.probes += 1;
+                    if early { diagnostics.early_probes += 1; } else { diagnostics.probes += 1; }
                     let drained = encode(generation, CodecRequest::Drain);
                     // Even a zero-timeout dequeue may stall in a vendor codec. Carry
                     // its span on the next result without occupying another queue slot.
-                    diagnostics.probe_span = Some(StageSpan::since(started));
+                    let span = Some(StageSpan::since(started));
+                    if early { diagnostics.early_span = span; } else { diagnostics.probe_span = span; }
                     match drained {
                         Ok(units) if units.is_empty() => continue,
                         Ok(units) if units.len() <= submitted => {
-                            diagnostics.drained += units.len() as u32;
+                            if early { diagnostics.early_drained += units.len() as u32; }
+                            else { diagnostics.drained += units.len() as u32; }
                             Ok(units)
                         }
                         _ => {
                             // Never assign an unexpected output to an unsubmitted input.
-                            diagnostics.drain_errors += 1;
+                            if early { diagnostics.early_errors += 1; } else { diagnostics.drain_errors += 1; }
                             reset_required = true;
                             continue;
                         }
@@ -1166,6 +1187,25 @@ mod tests {
         let fresh = input.submitted.pop_front().unwrap();
         assert_eq!(fresh.ts, 1024);
         assert_eq!(fresh.schedule.unwrap().navigation_probe, Some(20));
+    }
+
+    #[test]
+    fn early_drain_is_confined_to_pending_recovery_in_the_same_music_stream() {
+        let now = Instant::now();
+        let step = crate::audio_pacing::period(48_000);
+        let head = AacTiming { ts: 0, recover_until: Some(now + step * 2), live_until: Some(now + step * 8),
+            schedule: None, rtp_generation: Some(1), playback_generation: Some(2),
+            auxiliary: AuxiliaryPcm::None, media_fade: None };
+        let next = AacTiming { ts: 1024, recover_until: None, ..head };
+        assert!(head.recovery_due(now, step, next));
+        assert!(!head.recovery_due(now - step, step, next));
+        assert!(!head.recovery_due(now + step * 2, step, next));
+        assert!(!next.recovery_due(now, step, next));
+        for different in [AacTiming { playback_generation: Some(3), ..next },
+            AacTiming { rtp_generation: Some(0), ..next }, AacTiming { live_until: None, ..next },
+            AacTiming { auxiliary: AuxiliaryPcm::Mixed, ..next }] {
+            assert!(!head.recovery_due(now, step, different));
+        }
     }
 
     #[test]

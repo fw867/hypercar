@@ -158,6 +158,7 @@ pub(super) async fn run(stream:TcpStream,state:session::Shared,control:Arc<crate
     let (mut rd,mut wr)=stream.into_split();let mut discard=[0;4096];
     let mut tick=tokio::time::interval(Duration::from_millis(8));
     let mut previous=0;let mut packets=0u64;
+    let mut capture_started = Instant::now();
     let mut receiver=voice_audio::Receiver::with_control(control.clone());
     let mut stats=channel_diagnostics::Stats::default();
     let mut periodic=super::log_sampling::Repeats::default();
@@ -190,12 +191,13 @@ pub(super) async fn run(stream:TcpStream,state:session::Shared,control:Arc<crate
                     control.request(false);
                     return end;
                 }
-                emit_log(&format!("CARWITH-MIC: VR_AUDIO_DONE packets={packets} generation={previous}; input epoch closed"));
+                emit_log(&format!("CARWITH-MIC: VR_AUDIO_DONE packets={packets} generation={previous} elapsedMs={}; input epoch closed",
+                    capture_started.elapsed().as_millis()));
                 previous=0;packets=0;
                 if control.generation() != generation { continue; }
             }
             if generation&1==0 {continue;}
-            if previous==0 { previous=generation; }
+            if previous==0 { previous=generation; capture_started=Instant::now(); }
             let Some(sink)=control.carwith.as_ref() else {return ChannelEnd::new("VR", "missingSink");};
             let Some(pcm)=sink.pop(generation) else {continue;};
             let body={let s=state.lock();if !s.started || !s.navigation_ready(){continue;}match s.encrypt(&pcm){Ok(v)=>v,Err(_)=>return ChannelEnd::new("VR", "encryptFailed")}};
@@ -208,6 +210,9 @@ pub(super) async fn run(stream:TcpStream,state:session::Shared,control:Arc<crate
                 return end;
             }
             previous=generation;packets+=1;
+            if packets == 1 {
+                state.lock().mic_first_vr_packet(generation);
+            }
             if packets==1 || packets%50==0 {emit_log(&format!("CARWITH-MIC: encrypted VR_DATA packets={packets} pcmBytes={} format=16000/mono/PCM16; not recognition confirmation",packets*1024));}
         }
     }}

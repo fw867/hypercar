@@ -210,6 +210,7 @@ pub struct Modes {
     // Until the first ccNC media sender is installed, an Untake only frees the slot.
     ccnc: bool,
     ccnc_waiting_for_media: bool,
+    aibox: bool,
     receiver_audio_taken: bool,
     receiver_screen_requested: bool,
     revision: u64,
@@ -704,6 +705,15 @@ impl Modes {
 
     pub(crate) fn screen_initial(info: &Value, enable_audio: bool, trace: &str, defer_audio: bool) -> Self {
         Self::screen_initial_with_base(info, enable_audio, trace, defer_audio, Self::initial())
+    }
+
+    pub(crate) fn aibox_initial(info: &Value, enable_audio: bool) -> Self {
+        // A partial /info (including an audio-only snapshot) is not a screen grant.
+        let mut base = Self::box_initial();
+        base.resources[0] = Resource::owned(2, ANYTIME, ANYTIME);
+        let mut value = Self::screen_initial_with_base(info, enable_audio, "AIBox", true, base);
+        value.aibox = true;
+        value
     }
 
     pub(crate) fn ccnc_initial(info: &Value, enable_audio: bool) -> Self {
@@ -1217,9 +1227,9 @@ impl Modes {
     pub fn request_ui(&mut self) {
         let before=self.resources[0].clone();
         crate::emit_log(&format!("MODES: requestUI before {}", self.diagnostics()));
-        // ccNC may send requestUI while the camera or parking UI still holds
+        // ccNC and AIBox may send requestUI while the camera or parking UI still holds
         // the screen. Wait for the last return, even for interruptible holds.
-        let accepted = (!self.ccnc || before.borrows.is_empty())
+        let accepted = (!(self.ccnc || self.aibox) || before.borrows.is_empty())
             && self.resources[0].take_by(1, USER_INITIATED, ANYTIME, ANYTIME);
         self.track_screen_change(&before);
         crate::emit_log(&format!("MODES: requestUI local screen claim accepted={accepted} screen={}/{} audio={}/{}; receiver display unconfirmed",

@@ -10,6 +10,39 @@ import org.junit.Test
 import java.lang.reflect.Proxy
 
 class SettingsEngineConfigTest {
+    @Test fun corsairAudioIsOptInAndDoesNotChangeTheGenericProtocolOrOtherProfiles() {
+        val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
+        val original = prefs.get(SettingsStore)
+        try {
+            prefs.set(SettingsStore, Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, _, args -> args[1] })
+            fun config(profile: HeadUnitProfile) = JSONObject(SettingsStore.engineConfigJson(
+                "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity", headUnitProfile = profile,
+                carWithSource = true, systemCarLifeSource = false,
+            ))
+            val originalProfile = HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND
+            assertFalse(SettingsStore.corsairA2dp)
+            assertTrue(originalProfile.dropProfilesBeforeIap2)
+            assertTrue(config(originalProfile).getString("corsair_audio") == "airplay")
+            val bt = originalProfile.withCorsairAudio(true).connectionPolicy()
+            assertFalse(bt.matchesCoordinatorProfile(originalProfile))
+            assertFalse(bt.dropProfilesBeforeIap2)
+            assertTrue(bt.keepCallAudioProfile && bt.dialOnCarBluetoothLink && !bt.allowOutboundIap2)
+            val local = config(bt)
+            assertTrue(local.getString("head_unit_profile") == "generic")
+            assertTrue(local.getString("corsair_audio") == "a2dp")
+            assertTrue(local.getBoolean("skip_bluetooth_handoff"))
+            assertTrue(local.getBoolean("enable_audio") && local.getBoolean("carwith_microphone"))
+            assertFalse(local.getBoolean("independent_navigation_audio"))
+            for (other in listOf(HeadUnitProfiles.GENERIC, HeadUnitProfiles.LINCOLN,
+                HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.AUDI_MHI2Q, HeadUnitProfiles.MOTORCYCLE)) {
+                assertTrue(other.withCorsairAudio(true) === other)
+                assertFalse(config(other).has("corsair_audio"))
+            }
+        } finally {
+            prefs.set(SettingsStore, original)
+        }
+    }
+
     @Test fun id9RecordFirstNeedsBluetoothEvidenceAndRetainsId9Capabilities() {
         val prefs = SettingsStore::class.java.getDeclaredField("prefs").apply { isAccessible = true }
         val original = prefs.get(SettingsStore)
@@ -65,10 +98,16 @@ class SettingsEngineConfigTest {
                     else -> error("Unexpected preference call: ${method.name}")
                 }
             })
-            fun config(gateway: Boolean, system: Boolean) = JSONObject(SettingsStore.engineConfigJson(
+            fun json(gateway: Boolean, system: Boolean, xiaomi: Boolean = false) = JSONObject(SettingsStore.engineConfigJson(
                 "127.0.0.1", 7000, "11:22:33:44:55:66", "/identity",
                 headUnitProfile = HeadUnitProfiles.BMW_ID85, carWithSource = gateway, systemCarLifeSource = system,
-            )).getBoolean("independent_navigation_audio")
+                xiaomiCarWith = xiaomi,
+            ))
+            fun config(gateway: Boolean, system: Boolean) = json(gateway, system).getBoolean("independent_navigation_audio")
+            assertTrue(json(true, false, true).getBoolean("xiaomi_carwith"))
+            assertFalse(json(true, false).has("xiaomi_carwith"))
+            assertFalse(json(true, true, true).has("xiaomi_carwith"))
+            assertFalse(json(false, false, true).has("xiaomi_carwith"))
 
             for ((gateway, system) in listOf(false to false, true to false, true to true)) {
                 enabled = null

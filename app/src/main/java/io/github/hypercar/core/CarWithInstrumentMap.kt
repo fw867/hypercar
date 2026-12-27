@@ -90,14 +90,14 @@ internal object CarWithInstrumentMap {
         if (!isCurrent(binding) || HyperCarRepo.verifyInstrumentMapAccess() !== ticket.access || !isCurrent(binding)) return false
         // Native timeouts cannot cancel a Binder call. A late verifier may veto
         // its frame, but must never retire a binding that discovery has renewed.
-        if (!state.verifyWindow(ticket) { SpikeShell.matchesCarWithBaiduMap(ticket.service, it) }) return false
-        if (ticket.source.xiaomiBaidu && HyperCarRepo.verifyInstrumentMapAccess() !== ticket.access) return false
+        if (!state.verifyWindow(ticket) { SpikeShell.matchesCarWithMapWindow(ticket.service, it) }) return false
+        if (ticket.source.boundXiaomiWindow && HyperCarRepo.verifyInstrumentMapAccess() !== ticket.access) return false
         return isCurrent(binding)
     }
 
     private fun retireIfCurrent(binding: Binding, captureRevision: Long) = synchronized(lifecycle) {
         if (published === binding && state.clearAfterCapture(binding.ticket, captureRevision, revisions.get())) {
-            if (binding.ticket.source.xiaomiBaidu) probes.retire()
+            if (binding.ticket.source.boundXiaomiWindow) probes.retire()
             revisions.incrementAndGet()
             published = null
             foreground.observe(null, null)
@@ -178,7 +178,7 @@ internal object CarWithInstrumentMap {
                     else -> "CarLife+"
                 }
                 val observation = CarWithMapObservation.parse(fields, owner)
-                val source = observation.source
+                val source = observation.source?.takeUnless { it.xiaomiAmap && it.amapWindowToken == null }
                 if (revisions.get() != request || HyperCarRepo.verifyInstrumentMapAccess() !== access) return@execute
                 synchronized(lifecycle) {
                     if (revisions.get() != request || !active || SpikeShell.mapServiceBinder !== binder ||
@@ -208,7 +208,7 @@ internal object CarWithInstrumentMap {
                         val ticket = state.update(source, binder, access)
                         if (published?.ticket !== ticket) {
                             published = Binding(ticket)
-                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null} focused=${observation.focused} waitMs=$waitMs map=${source.mapProvider.name}")
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null || source.boundXiaomiWindow} focused=${observation.focused} waitMs=$waitMs map=${source.mapProvider.name}")
                         }
                     }
                 }

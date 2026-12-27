@@ -73,6 +73,7 @@ class ClusterMapEncoder private constructor(
 
     private class CarWithMap(private val binding: CarWithInstrumentMap.Binding) : MapInput {
         val baidu get() = binding.ticket.source.xiaomiBaidu
+        val xiaomiAmap get() = binding.ticket.source.xiaomiAmap
         fun forEncoder() = CarWithInstrumentMap.forEncoder(binding)?.let(::CarWithMap)
         fun verifyWrite() = CarWithInstrumentMap.verifyWrite(binding)
         override val generation get() = binding.generation
@@ -266,6 +267,8 @@ class ClusterMapEncoder private constructor(
     // Card rebinding can switch between AMap and Baidu without replacing this encoder.
     fun baiduWindowRequired(): Boolean = (card as? CarWithMap)?.baidu == true
 
+    fun isCarWithAmap(): Boolean = (card as? CarWithMap)?.xiaomiAmap == true
+
     fun verifyCardWrite(): Boolean {
         val source = card as? CarWithMap ?: return false
         return source.verifyWrite() && card === source
@@ -329,9 +332,17 @@ class ClusterMapEncoder private constructor(
         val beganAt = SystemClock.elapsedRealtime()
         val inset = ucarInset(source, before.routeActive)
         val plan = layout.capture(source.width, source.height, fullscreenGuidance, before.routeActive, inset) ?: return null
+        val traceAmap = source is CarWithMap && source.xiaomiAmap
+        val start = if (traceAmap) System.nanoTime() else 0L
         val native = source.snapshot(plan)
+        if (traceAmap) performance.amapSnapshot(false, System.nanoTime() - start, native != null)
         val fallback = if (native == null && source.isCurrent()) plan.fallback(source.width, source.height) else null
-        val map = native ?: fallback?.let(source::snapshot) ?: return null
+        val map = native ?: fallback?.let {
+            val retryAt = if (traceAmap) System.nanoTime() else 0L
+            val image = source.snapshot(it)
+            if (traceAmap) performance.amapSnapshot(true, System.nanoTime() - retryAt, image != null)
+            image
+        } ?: return null
         if (mapSample(source)?.revision == before.revision) {
             // Only the legacy capture contains the full display. Never crop the native sample twice.
             val crop = fallback?.visibleCrop(map.width, map.height)?.let {

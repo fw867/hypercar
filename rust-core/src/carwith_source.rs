@@ -936,7 +936,7 @@ mod tests {
             commands.send(crate::screen_session::ScreenCommand::InstallIfOwned {
                 sender, revision: modes.screen_grant_generation(), modes: Arc::new(Mutex::new(modes)), reply,
             }).await.unwrap();
-            assert!(accepted.await.unwrap());
+            assert!(accepted.await.unwrap().is_ok());
             feed.replay();
             if expected == FrameOrigin::Live {
                 feed.receive(CarLifeEvent::VideoFrame { pts_us: pts, data: au });

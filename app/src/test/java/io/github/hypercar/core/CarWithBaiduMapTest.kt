@@ -2,6 +2,9 @@ package io.github.hypercar.core
 
 import io.github.hypercar.spike.xiaomiVisibleMapWindow
 import io.github.hypercar.spike.xiaomiMapDisplay
+import io.github.hypercar.spike.matchesVisibleAmap
+import io.github.hypercar.spike.amapWriteCandidates
+import io.github.hypercar.spike.XiaomiBaiduWindows
 import io.github.hypercar.spike.xiaomiBaiduFocus
 import io.github.hypercar.spike.carWithMapIdentity
 import io.github.hypercar.spike.xiaomiBaiduWindows
@@ -20,6 +23,36 @@ class CarWithBaiduMapTest {
         name = host, width = 2932, height = 800)
     private val launcher = full.copy(id = 13, uniqueId = "virtual:$host,10156,$host,10")
     private val sources = listOf(launcher, full, card)
+
+    @Test fun onlyCarWithAmapUsesTheNewSnapshotPath() {
+        assertTrue(card.xiaomiAmap)
+        assertTrue(full.xiaomiAmap)
+        assertFalse(card.copy(id = 0).xiaomiAmap)
+        assertFalse(card.copy(type = 1).xiaomiAmap)
+        assertFalse(card.copy(ownerPackage = "com.other.host").xiaomiAmap)
+        assertFalse(card.copy(windowToken = "baidu").xiaomiAmap)
+    }
+
+    @Test fun directQueriesNeverReuseThePreviousWindowOnTimeoutOrSwitch() {
+        var reads = 0
+        var forks = 0
+        fun query(fast: Boolean = true) = ShellInstrumentMap.queryWindow(fast, {
+            when (++reads) {
+                1 -> listOf("old")
+                2 -> null
+                3 -> listOf("new")
+                else -> throw SecurityException("binder dumps unavailable")
+            }
+        }, { forks++; listOf("shell") })
+        assertEquals(listOf("old"), query())
+        assertNull(query())
+        assertEquals(listOf("new"), query())
+        assertEquals(0, forks)
+        assertEquals(listOf("shell"), query())
+        assertEquals(listOf("shell"), query(false))
+        assertEquals(4, reads)
+        assertEquals(2, forks)
+    }
 
     private fun title(activity: String, token: String) = "Window{$token u0 com.baidu.BaiduMap/$activity}"
     private fun display(id: Int, focus: String = "null") = """
@@ -82,14 +115,67 @@ class CarWithBaiduMapTest {
         fun choose(lines: String) = xiaomiMapDisplay(sources, focus.lines(), { lines.lines() }) { 10309 }
         assertNull(choose(old + "\n" + window()))
         assertEquals(card, choose(old.replace("isVisible=true", "isVisible=false") + "\n" + window())?.displayOnly())
-        assertEquals(full, choose(old + "\n" + window(visible = false)))
-        assertEquals(full, choose(old + "\n" + window(0)))
+        val bound = full.copy(amapWindowToken = "def")
+        var enumerations = 0
+        fun proof(displays: String, lines: String): Boolean {
+            val dump = XiaomiBaiduWindows(displays.lines(), lines.lines())
+            val candidates = amapWriteCandidates(bound, dump) { enumerations++; sources }
+            return matchesVisibleAmap(bound, candidates, dump)
+        }
+        val fullFocus = display(14, "Window{def u0 $amap}")
+        assertTrue(proof(fullFocus, old))
+        assertTrue(proof(display(14), old))
+        assertEquals(0, enumerations)
+        assertFalse(proof(focus, old))
+        assertFalse(proof(fullFocus, old + "\n" + window()))
+        assertTrue(proof(fullFocus, old + "\n" + window(0)))
+        assertEquals(3, enumerations)
+        assertFalse(proof(fullFocus, old + "\nDUMP TIMEOUT"))
+        assertTrue(proof(fullFocus, old))
+        assertEquals(3, enumerations)
+        assertFalse(proof(fullFocus, old.replace("def", "abc")))
+        assertFalse(proof(fullFocus, old.replace("mDisplayId=14", "mDisplayId=0")))
+        assertFalse(proof(fullFocus, old.replace("isVisible=true", "isVisible=false")))
+        assertEquals(bound, choose(old + "\n" + window(visible = false)))
+        assertEquals(bound, choose(old + "\n" + window(0)))
         assertNull(choose(old + "\nDUMP TIMEOUT"))
-        assertEquals(full, xiaomiMapDisplay(sources, display(14, "Window{def u0 $amap}").lines(),
+        assertEquals(bound, xiaomiMapDisplay(sources, display(14, "Window{def u0 $amap}").lines(),
             { error("ordinary AMap should stay on the fast path") }) { error("unrelated UID lookup") })
         val handset = display(0, title(big, "aaa")) + "\n" + display(14, "Window{def u0 $amap}")
-        assertEquals(full, xiaomiMapDisplay(sources, handset.lines(),
+        assertEquals(bound, xiaomiMapDisplay(sources, handset.lines(),
             { error("handset task must not require a second dump") }) { error("unrelated UID lookup") })
+    }
+
+    @Test fun amapWindowProofSurvivesBinderButNotCardReplacementOrReselection() {
+        fun focused(id: Int, token: String) = display(id,
+            "Window{$token u0 com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity}")
+        fun selectAmap(lines: String) = xiaomiMapDisplay(sources, lines.lines(), { emptyList() }) { null }
+        val first = requireNotNull(selectAmap(focused(12, "abc")))
+        assertEquals(card, first.displayOnly())
+        assertEquals("abc", first.amapWindowToken)
+        assertEquals(first, CarWithMapObservation.parse(first.wire() + "away").source)
+        assertNull(CarWithMapObservation.parse(first.wire()).source)
+        assertNull(CarWithMapIdentity.parse(card.wire() + "amap:"))
+        assertNull(CarWithMapIdentity.parse(card.wire() + "amap:abc:extra"))
+        assertNull(CarWithMapIdentity.parse(first.wire().also { it[4] = "com.oplus.test" }))
+        assertNull(selectAmap(focused(0, "abc")))
+        assertNull(selectAmap(focused(12, "abc") + "\n" + focused(14, "def")))
+        assertNull(selectAmap(focused(12, "abc") + "\nDUMP TIMEOUT"))
+
+        val state = CarWithMapBindingState<Any>()
+        val service = Any()
+        val old = state.update(first, service)
+        assertFalse(state.verifyWindow(old) { it == selectAmap(focused(14, "abc")) })
+        val replacement = requireNotNull(selectAmap(focused(12, "def")))
+        assertFalse(state.verifyWindow(old) { it == replacement })
+        assertFalse(state.verifyWindow(old) { state.update(replacement, service); true })
+        val current = state.update(replacement, service)
+        assertNotEquals(old.generation, current.generation)
+        assertEquals(0L, state.acquireWrite(old))
+        val reopened = requireNotNull(state.forEncoder(current))
+        assertFalse(state.clearAfterCapture(current, 1, 1))
+        assertFalse(state.clearAfterCapture(reopened, 1, 2))
+        assertTrue(state.verifyWindow(reopened) { it == replacement })
     }
 
     @Test fun transientFocusLossDoesNotAnnounceASecondMapEntry() {

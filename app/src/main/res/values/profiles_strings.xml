@@ -46,7 +46,10 @@
     <string name="profile_bmw_id9_pairing_hint">Approve Apple CarPlay on the head unit, then wait for it to connect.</string>
     <string name="profile_wireless_box_label">Wireless CarPlay Box</string>
     <string name="profile_wireless_box_model">Wireless adapter</string>
-    <string name="profile_wireless_box_notes">For wireless adapters with a black screen or unresponsive touch. Uses H.264, real-time audio and the display size reported by the adapter.</string>
+    <string name="profile_wireless_box_notes">For adapters including Luxianxing SmartBox (Angle), masnuo CarPlayBox and Magic-Car-Link-1.00 (JYBOX-60). Uses H.264, real-time audio and the reported display size.</string>
+    <string name="profile_zhiduojing_aibox_label">ZhiduoJing AIBox</string>
+    <string name="profile_zhiduojing_aibox_model">Fourth-generation wireless adapter</string>
+    <string name="profile_zhiduojing_aibox_notes">For the fourth-generation ZhiduoJing adapter. Opens the video connection first and waits for the adapter to release the screen before sending video. For other adapters, try Wireless CarPlay Box first.</string>
     <string name="profile_wireless_box_pairing_hint">Plug the adapter into the CarPlay port, then select the adapter in the Bluetooth device list to pair.</string>
     <string name="profile_generic_label">Generic (0.27)</string>
     <string name="profile_remote_generic_label">Generic profile</string>

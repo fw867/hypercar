@@ -601,6 +601,7 @@ pub(crate) struct FeedbackTrace {
     repeats: u64,
     clock_target: Option<(ClockTarget, u64)>,
     clock: SampleClock,
+    feedback_pair: Option<FeedbackPoint>,
     comparison: Option<(ClockTarget, RtpObservation, RtpObservation)>,
     feedback_sink:Option<(ClockTarget,u64,Weak<RtpPosition>,u64)>,
     previous_samples: Vec<((u64, i64, i64), u32)>,
@@ -622,6 +623,54 @@ struct SampleClock {
     previous: Option<(u32, u64)>,
     origin_ns: u64,
     frames_since_origin: u64,
+}
+
+// A feedback observation can be a cached snapshot. Only compare intervals:
+// the receiver's monotonic epoch has no relationship to the phone's epoch.
+#[derive(Clone, Copy)]
+struct FeedbackPoint {
+    request: u64,
+    received: u64,
+    raw: u64,
+    sample: u32,
+    written: u32,
+}
+
+impl FeedbackPoint {
+    fn compare(self, previous: &mut Option<Self>, rate: u32) -> Option<(String, &'static str)> {
+        if rate == 0 || self.raw == 0 || self.received < self.request { return None; }
+        if previous.is_some_and(|p| self.request <= p.request || self.received <= p.received) { return None; }
+        // A new request may return an older snapshot. Keep the last good anchor
+        // unless the receiver clock has restarted, as in SampleClock below.
+        if previous.is_some_and(|p| self.raw < p.raw && p.raw - self.raw <= 10_000_000_000) { return None; }
+        let Some(old) = *previous else { *previous = Some(self); return None; };
+        let local = self.received - old.received;
+        let raw = self.raw.checked_sub(old.raw);
+        if local > 10_000_000_000 || raw.is_none_or(|delta| delta > 15_000_000_000) {
+            *previous = Some(self);
+            return None;
+        }
+        let raw = raw?;
+        let us = |n: u32, before: u32| i64::from(n.wrapping_sub(before) as i32) * 1_000_000 / i64::from(rate);
+        let sample = us(self.sample, old.sample);
+        let written = us(self.written, old.written);
+        // A receiver can combine a fresh clock with a stale RTP sample. Don't
+        // turn the following good observation into a fictitious clock jump.
+        if sample < 0 || written < 0 { return None; }
+        *previous = Some(self);
+        let local = (local / 1000) as i64;
+        let raw = (raw / 1000) as i64;
+        let phase = sample - raw;
+        let age_shift = local - raw;
+        let sender = written - local;
+        let evidence = if self.raw == old.raw && self.sample == old.sample { "repeat" }
+            else if phase.abs() >= 50_000 { "sample_step" }
+            else if sender.abs() >= 50_000 { "sender_step" }
+            else if age_shift.abs() >= 100_000 { "snapshot_shift" }
+            else { "aligned" };
+        Some((format!(" clockPair={evidence} localDeltaUs={local} rawDeltaUs={raw} sampleVsRawUs={phase} localVsRawUs={age_shift} writtenVsLocalUs={sender}"),
+            evidence))
+    }
 }
 
 impl SampleClock {
@@ -694,6 +743,11 @@ impl FeedbackTrace {
         let matching = matching.filter(|(before, _)| before.buffered_recovery_owned != Some(false));
         self.box_sync = matching.as_ref().and_then(|(before, after)|
             Some((after.box_sync?, before.screen_owned, after.screen_owned)));
+        if !matching.as_ref().zip(self.feedback_sink.as_ref()).is_some_and(|((before, _), (target, generation, position, _))|
+            before.source.target == *target && before.losses == *generation && before.source.position.ptr_eq(position)) {
+            self.feedback_pair = None;
+            self.clock = Default::default();
+        }
         self.feedback_sink=matching.as_ref().map(|(before,_)| (before.source.target,before.losses,before.source.position.clone(),before.mono_ns));
         self.set_clock_target(matching.as_ref().and_then(|(before, _)| {
             before.source.high_accuracy.then_some((before.source.target, before.losses))
@@ -788,6 +842,15 @@ impl FeedbackTrace {
                     if [before_delta, after_delta].contains(&i32::MIN) { return None; }
                     Some((target, sent_before, sent_after, before_delta, after_delta))
                 });
+                let pair = comparison.and_then(|(target, before, after, _, _)| {
+                    if !matches!(target.stream_type, 100 | 102) { return None; }
+                    let stream = unique_stream(streams, target)?;
+                    FeedbackPoint {
+                        request: before.mono_ns, received: after.mono_ns, written: after.written,
+                        raw: stream.get("timestampRawNs")?.as_exact_int()?.try_into().ok()?,
+                        sample: feedback_sample_time(stream)?,
+                    }.compare(&mut self.feedback_pair, target.rate)
+                });
                 layout.push_str("no_audio_stream");
                 for stream in streams {
                     let Some(kind @ 100..=103) = stream.get("type").and_then(Value::as_int) else { continue; };
@@ -847,6 +910,13 @@ impl FeedbackTrace {
                     if let Some((_, before, after, ahead_before, ahead_after)) = comparison.filter(|(target, ..)|
                         kind == target.stream_type && id == Some(target.stream_id)) {
                         layout.push_str(" rtp_comparison");
+                        if let Some((detail, evidence)) = &pair {
+                            row.push_str(detail);
+                            if *evidence != "aligned" {
+                                layout.push(' ');
+                                layout.push_str(evidence);
+                            }
+                        }
                         if let Some((sync, screen_before, screen_after)) = self.box_sync {
                             row.push_str(&format!(" boxSyncRtp={} boxSyncNtpNs={} boxSyncSent={} audioGeneration={} screenPhoneBefore={screen_before:?} screenPhoneAfter={screen_after:?}",
                                 sync.rtp, sync.ntp_ns, sync.sent, sync.generation));
@@ -962,6 +1032,43 @@ fn media_rate_aliases_allow_rounding_but_reject_bad_feedback() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regressing_rtp_with_fresh_clock_does_not_poison_next_comparison() {
+        let anchor = FeedbackPoint { request: 1, received: 10, raw: 100, sample: 96_000, written: 100_000 };
+        for (sample, written) in [(48_000, 148_000), (144_000, 52_000)] {
+            let mut previous = Some(anchor);
+            let stale = FeedbackPoint { request: 1_000_000_001, received: 1_000_000_010,
+                raw: 1_000_000_100, sample, written };
+            assert!(stale.compare(&mut previous, 48_000).is_none());
+            let good = FeedbackPoint { request: 2_000_000_001, received: 2_000_000_010,
+                raw: 2_000_000_100, sample: 192_000, written: 196_000 };
+            assert_eq!(good.compare(&mut previous, 48_000).unwrap().1, "aligned");
+        }
+    }
+
+    #[test]
+    fn clock_pair_separates_receiver_snapshot_age_from_a_sender_gap() {
+        let mut previous = None;
+        let initial = FeedbackPoint { request: 1, received: 10_000_000, raw: 1_000_000_000,
+            sample: u32::MAX - 500, written: u32::MAX - 200 };
+        assert!(initial.compare(&mut previous, 48_000).is_none());
+        let later = FeedbackPoint { request: 1_000_000_001, received: 1_010_000_000, raw: 3_008_000_000,
+            sample: initial.sample.wrapping_add(96_384), written: initial.written.wrapping_add(48_000) };
+        let (text, evidence) = later.compare(&mut previous, 48_000).unwrap();
+        assert_eq!(evidence, "snapshot_shift");
+        assert!(text.contains("sampleVsRawUs=0"));
+        assert!(initial.compare(&mut previous, 48_000).is_none());
+        let repeat = FeedbackPoint { request: later.request + 1, received: later.received + 1, ..later };
+        assert!(repeat.compare(&mut previous, 48_000).unwrap().0.contains("repeat"));
+        let stale = FeedbackPoint { request: later.request + 2, received: later.received + 2, ..initial };
+        assert!(stale.compare(&mut previous, 48_000).is_none());
+        assert_eq!(previous.unwrap().raw, later.raw);
+        let gap = FeedbackPoint { request: 2_000_000_001, received: 2_010_000_000, raw: 4_008_000_000,
+            sample: later.sample + 48_000, written: later.written + 36_000 };
+        assert!(gap.compare(&mut previous, 48_000).unwrap().0.contains("sender_step"));
+        assert!(gap.compare(&mut None, 0).is_none());
+    }
 
     #[test]
     fn receiver_compat_sample_time_accepts_integral_real_only_in_rtp_range() {

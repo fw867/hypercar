@@ -56,7 +56,8 @@ Choose a profile and target device under **Settings → My head unit**. The 19 b
 | **Cadillac (generic)** | 2024 CT4 (GM / Cinemo) | Keeps Bluetooth calling and media connected. The phone initiates iAP2. Start the connection in HyperCar before adding a device on the head unit. |
 | **Lantonda T113** | **First choice for aftermarket Linux head units**, including NFCK | Pair in Android Bluetooth settings first, then select the target device in HyperCar. Supports ColorOS Car+. |
 | **Generic (0.27)** | Receivers without a dedicated profile | Uses mDNS first and tries port 7000 if discovery finds no endpoint. |
-| **Wireless CarPlay Box** | Wireless adapters | Select this profile under General and pair with the adapter over Bluetooth. Uses H.264 and real-time audio. Compatibility varies by adapter and firmware. |
+| **Wireless CarPlay Box** | Luxianxing SmartBox (Angle), masnuo CarPlayBox, Magic-Car-Link-1.00 (JYBOX-60) | Select this profile under General and pair with the adapter over Bluetooth. Uses H.264 and real-time audio. Compatibility varies by adapter and firmware. |
+| **ZhiduoJing AIBox** | Fourth-generation wireless adapter | Select separately under General. Opens the video connection early and waits for screen ownership before sending video. Vehicle validation is pending. |
 | **Generic motorcycle** | AlienRider M2PRO | **Tested and working.** Uses H.264 and keeps audio off the head unit. CarWith prefers native Bluetooth headset output and can fall back to local playback through the headset. |
 | **WinPlay** | WinPlay and DiPlay | Negotiates video, touch, and secondary screens from the receiver's capabilities. |
 

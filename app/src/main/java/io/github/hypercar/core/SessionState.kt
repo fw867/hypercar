@@ -50,6 +50,8 @@ data class ReceiverPairingRecovery(val attempt: Long, val receiver: String?, val
     }
 }
 
+enum class HomeStartIssue { RETRYING, SHELL, DISPLAY }
+
 /** UI 快照：Repo 每次变更推送给 Compose。 */
 data class SessionSnapshot(
     /** Connection attempt rendered by the UI; stop actions must target this exact attempt. */
@@ -82,6 +84,7 @@ data class SessionSnapshot(
     private val carLifeVideoAttempt: Long? = null,
     private val joviProbe: JoviProbe? = null,
     private val joviWaiting: Boolean = false,
+    private val homeStartNotice: HomeStartNotice? = null,
     /** 最新一行的序号。清空或环形淘汰时不复用，重复文本也能独立定位。 */
     val lastLogId: Long = 0L,
     private val logClearId: Long = 0L,
@@ -125,6 +128,16 @@ data class SessionSnapshot(
         if (joviProbe === probe) copy(joviProbe = null, joviWaiting = false) else this
 
     internal val showJoviHelp get() = joviWaiting && joviProbe != null && matches(joviProbe)
+
+    class HomeStartNotice internal constructor(val attempt: Long, val connection: LinkState.Connected, val issue: HomeStartIssue)
+
+    internal fun withHomeStartIssue(attempt: Long, connection: LinkState.Connected, issue: HomeStartIssue?) =
+        if (attempt != connectionAttemptId || link !== connection) this
+        else copy(homeStartNotice = issue?.let { HomeStartNotice(attempt, connection, it) })
+
+    internal val homeStartIssue get() = homeStartNotice?.takeIf {
+        it.attempt == connectionAttemptId && it.connection === link
+    }?.issue
 
     internal val showCarLifeHelp: Boolean get() =
         carLifeRefusedAttempt == connectionAttemptId && link is LinkState.Connected &&
@@ -187,5 +200,5 @@ data class SessionSnapshot(
         }
 
     internal fun clearVideoAssessment() = copy(videoSourceStatus = null, receiverVideoTarget = null,
-        joviProbe = null, joviWaiting = false)
+        joviProbe = null, joviWaiting = false, homeStartNotice = null)
 }

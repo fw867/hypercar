@@ -22,7 +22,7 @@ class RemoteProfilesTest {
             assertTrue(id, selection.remote)
             assertEquals(id, brand, selection.profile?.listing?.brandId)
         }
-        assertEquals(setOf("bmw_id6", "bmw_id85", "bmw_id9", "wireless_carplay_box"),
+        assertEquals(setOf("bmw_id6", "bmw_id85", "bmw_id9", "wireless_carplay_box", "zhiduojing_aibox"),
             effective.profiles.filter { it.usesBmwCtrlRecovery }.map { it.id }.toSet())
     }
 
@@ -323,9 +323,14 @@ class RemoteProfilesTest {
         assertEquals(10789, remote.getValue(HeadUnitProfiles.LANTONDA_T113_ID).minVersionCode)
         assertEquals(10788, remote.getValue("citroen_visteon").minVersionCode)
         assertEquals(10788, remote.getValue("wireless_carplay_box").minVersionCode)
+        val aibox = HeadUnitProfiles.ZHIDUOJING_AIBOX_ID
+        assertEquals(10831, remote.getValue(aibox).minVersionCode)
         assertEquals(10790, remote.getValue(HeadUnitProfiles.AUDI_HCP3_ID).minVersionCode)
         val old = HeadUnitProfiles.builtin.filterNot { it.id == HeadUnitProfiles.AUDI_HCP3_ID }
         val snapshot = RemoteProfiles.parseSnapshot(config)
+        val withoutAibox = HeadUnitProfiles.builtin.filterNot { it.id == aibox }
+        assertNull(RemoteProfiles.mergeCatalog(withoutAibox, snapshot, 10830).select(aibox).profile)
+        assertEquals(aibox, RemoteProfiles.mergeCatalog(withoutAibox, snapshot, 10831).select(aibox).profile?.protocolProfileId)
         val corsair = HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID
         val previous = HeadUnitProfiles.builtin.filterNot { it.id == corsair }
         for (version in listOf(10801, 10809, 10810)) {

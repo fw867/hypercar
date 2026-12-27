@@ -31,6 +31,10 @@ internal class ClusterMapPerformance {
     }
 
     private val capture = Stage()
+    private var amapNative: Stage? = null
+    private var amapFallback: Stage? = null
+    private var amapMisses = 0
+    private var amapSlow = 0
     private val mapWait = Stage()
     private val compose = Stage()
     private val codec = Stage()
@@ -62,6 +66,13 @@ internal class ClusterMapPerformance {
         capture.add(elapsedNs)
     }
     fun mapWait(elapsedNs: Long) = mapWait.add(elapsedNs)
+    fun amapSnapshot(fallback: Boolean, elapsed: Long, produced: Boolean) {
+        val stage = if (fallback) amapFallback ?: Stage().also { amapFallback = it }
+            else amapNative ?: Stage().also { amapNative = it }
+        stage.add(elapsed)
+        if (!produced) amapMisses++
+        if (elapsed >= 200_000_000L) amapSlow++
+    }
     fun compose(elapsedNs: Long) = compose.add(elapsedNs)
     fun codec(elapsedNs: Long) = codec.add(elapsedNs)
     fun uploaded(bytes: Long) {
@@ -86,10 +97,16 @@ internal class ClusterMapPerformance {
             canvas -> "canvas"
             else -> "none"
         }
+        val native = amapNative?.report() ?: "-"
+        val fallback = amapFallback?.report() ?: "-"
         val report = "$source mode=$mode active_ms=$elapsed frames=$frames dropped=$dropped fps=${tenths / 10}.${tenths % 10} " +
             "overlay_bytes=$overlayBytes stats=avg/p95/max " +
             "capture_us=${capture.report()} map_wait_us=${mapWait.report()} " +
-            "compose_us=${compose.report()} codec_wait_us=${codec.report()}"
+            "compose_us=${compose.report()} codec_wait_us=${codec.report()}" +
+            if (native != "-" || fallback != "-") " xiaomi_amap_native_us=$native fallback_us=$fallback " +
+                "snapshot_misses=$amapMisses snapshot_ge200ms=$amapSlow" else ""
+        amapMisses = 0
+        amapSlow = 0
         startedAt = nowMs
         frames = 0
         dropped = 0

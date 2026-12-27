@@ -9,6 +9,7 @@ internal class EngineCallbackGate {
     @Volatile private var owner = 0L
     // Separate from deliver(): some general callbacks wait for work on the music thread.
     private val audioLock = Any()
+    private var nativeMedia = false
     private val activeProjection = MutableStateFlow<Long?>(null)
     val projectionOwner = activeProjection.asStateFlow()
     private var projectionPermitted = false
@@ -26,14 +27,24 @@ internal class EngineCallbackGate {
         headset = null
     }
     @Volatile private var take: AudioTake? = null
-    @Synchronized fun begin(): Long = synchronized(audioLock) {
+    fun nativeMediaActive(): Boolean = synchronized(audioLock) {
+        nativeMedia && activeProjection.value == owner && owner != 0L
+    }
+
+    @Synchronized fun begin(nativeMedia: Boolean = false): Long = synchronized(audioLock) {
         take = null
         clearProjection()
+        this.nativeMedia = nativeMedia
         projectionPermitted = true
         (++serial).also { owner = it }
     }
     @Synchronized fun current(): Long = owner
     fun diagnosticOwner(): Long = owner
+    @Synchronized fun retireIfCurrent(expected: Long, onRetired: () -> Unit) {
+        if (!isCurrent(expected)) return
+        retire()
+        onRetired()
+    }
     @Synchronized fun retire() = synchronized(audioLock) {
         take = null
         projectionPermitted = false

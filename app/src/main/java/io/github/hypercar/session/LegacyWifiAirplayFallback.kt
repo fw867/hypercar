@@ -225,7 +225,7 @@ internal class LegacyWifiAirplayFallback<N : Any> {
 
         companion object {
             fun forProfile(profileId: String, hostsKnown: Boolean) = when {
-                profileId == HeadUnitProfiles.WIRELESS_BOX_ID -> WIRELESS_BOX
+                HeadUnitProfiles.isWirelessAdapter(profileId) -> WIRELESS_BOX
                 profileId == HeadUnitProfiles.BMW_ID85.id && !hostsKnown -> MISSING_HOTSPOT_HOSTS
                 else -> HOTSPOT_ONLY
             }

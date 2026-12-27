@@ -137,6 +137,10 @@ pub(crate) struct AacRecovery {
     pub stages: AacRestartStages,
     pub catch_ups: u32,
     pub probes: u32,
+    pub early_probes: u32,
+    pub early_drained: u32,
+    pub early_errors: u32,
+    pub early_span: Option<crate::audio_pacing::StageSpan>,
     pub probe_span: Option<crate::audio_pacing::StageSpan>,
     pub drained: u32,
     pub drain_errors: u32,
@@ -146,6 +150,16 @@ pub(crate) struct AacRecovery {
     pub trimmed_frames: u64,
     pub saturated_frames: u64,
     pub reset_frames: u64,
+}
+
+impl AacRecovery {
+    pub(crate) fn observe_spans(&self, encode: crate::audio_pacing::StageSpan,
+        mut observe: impl FnMut(crate::audio_pacing::StageSpan)) {
+        if let Some(span) = self.early_span { observe(span); }
+        if let Some(span) = self.probe_span { observe(span); }
+        // A drain that returned AUs is the call represented by encode, not an extra encode.
+        if self.drained == 0 && self.early_drained == 0 { observe(encode); }
+    }
 }
 
 pub(crate) struct CodecObservation {
@@ -257,6 +271,9 @@ impl AacLevelWindow {
             self.max_probe_us = self.max_probe_us.max(span.duration_ns() / 1000);
         }
         self.recovery.probes += r.probes;
+        self.recovery.early_probes += r.early_probes;
+        self.recovery.early_drained += r.early_drained;
+        self.recovery.early_errors += r.early_errors;
         self.recovery.drained += r.drained;
         self.recovery.drain_errors += r.drain_errors;
         self.recovery.max_depth = self.recovery.max_depth.max(r.max_depth);
@@ -266,7 +283,7 @@ impl AacLevelWindow {
         self.recovery.saturated_frames += r.saturated_frames;
         self.recovery.reset_frames += r.reset_frames;
         // A successful pre-reset read publishes its own output, without encoding new PCM.
-        if r.drained == 0 {
+        if r.drained == 0 && r.early_drained == 0 {
             let elapsed_us = elapsed_ns / 1000;
             if !observation.restart {
                 self.max_call_us = self.max_call_us.max(elapsed_us);
@@ -287,6 +304,7 @@ impl AacLevelWindow {
         format!(concat!("generation={} {} completedCodecCalls={} producedAu={} producedBytes={} codecErrors={} queueRecoveryRestarts={} maxNormalCallUs={} maxRecoveryCallUs={} ",
             "rtpGapEvents={} rtpGapFrames={} rtpGapMaxFrames={} expiredRecoveryFrames={} expiredLiveFrames={} ",
             "preResetProbes={} preResetDrainedAu={} preResetErrors={} preResetMaxUs={} staleMaxDepthAu={} staleMaxOverdueUs={} ",
+            "earlyProbes={} earlyDrainedAu={} earlyErrors={} ",
             "expiredInputFrames={} resetDiscardedFrames={} expiredTrimFrames={} recoveryFullFrames={} ",
             "catchUpAttempts={} peakRecoveryReleaseUs={} peakRecoveryCreateUs={} peakRecoveryFirstEncodeUs={}"), generation,
             window.input.take_report("codecInput"), window.calls, window.units, window.bytes, window.errors, window.restarts,
@@ -294,6 +312,7 @@ impl AacLevelWindow {
             window.expired_recovery_frames, window.expired_live_frames,
             window.recovery.probes, window.recovery.drained, window.recovery.drain_errors, window.max_probe_us,
             window.recovery.max_depth, window.recovery.max_overdue_us,
+            window.recovery.early_probes, window.recovery.early_drained, window.recovery.early_errors,
             window.recovery.expired_input_frames, window.recovery.reset_frames,
             window.recovery.trimmed_frames, window.recovery.saturated_frames,
             window.recovery.catch_ups, window.recovery.stages.release_us, window.recovery.stages.create_us,
@@ -387,6 +406,21 @@ mod tests {
             levels.select_ownership(ownership, paused);
             assert!(levels.take_report().contains("mediaSamples=0"));
             levels.media.observe([10_000]);
+        }
+    }
+
+    #[test]
+    fn successful_aac_drain_is_charged_once_and_empty_probes_still_count() {
+        use crate::audio_pacing::StageSpan;
+        for (early_drained, drained, expected) in [(1, 0, 2), (0, 2, 5), (0, 0, 12)] {
+            let recovery = AacRecovery {
+                early_span: Some(StageSpan::from_end(2, 2, 1)),
+                probe_span: (early_drained == 0).then(|| StageSpan::from_end(5, 3, 1)),
+                early_drained, drained, ..Default::default()
+            };
+            let mut total = 0;
+            recovery.observe_spans(StageSpan::from_end(12, 7, 1), |span| total += span.duration_ns());
+            assert_eq!(total, expected);
         }
     }
 

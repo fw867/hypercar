@@ -94,7 +94,7 @@ data class HeadUnitProfile(
     /** MBUX-only authenticated screen-before-RECORD bootstrap. */
     val mbuxScreenBootstrap: Boolean = false,
 
-    /** Resource/HID/screen bootstrap before RECORD, shared by IDC23 and wireless adapters. */
+    /** IDC23 and adapter session format. The native profile determines RECORD and type 110 order. */
     val id9ScreenBootstrap: Boolean = false,
 
     /** NBT Evo only: negotiate audio before the single successful RECORD. */
@@ -116,7 +116,16 @@ data class HeadUnitProfile(
     val translations: Map<String, HeadUnitTranslation> = emptyMap(),
     internal val compatibilityCaffTarget: String? = null,
     internal val hcp3Trial: Hcp3Trial = Hcp3Trial.AUTO,
+    // Local, per-connection choice. Never read from the remote profile catalog.
+    internal val corsairA2dp: Boolean = false,
 ) {
+    internal val useCorsairA2dp: Boolean get() = id == HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID && corsairA2dp
+
+    internal fun withCorsairAudio(enabled: Boolean): HeadUnitProfile =
+        if (id == HeadUnitProfiles.LINCOLN_ZEPHYR_INBOUND_ID && enabled)
+            copy(corsairA2dp = true, dropProfilesBeforeIap2 = false, keepCallAudioProfile = true)
+        else this
+
     internal val preserveAudioAfterRfcomm: Boolean get() =
         id == HeadUnitProfiles.AUDI_HCP3_ID && hcp3Trial != Hcp3Trial.NO_EA
 
@@ -160,7 +169,7 @@ data class HeadUnitProfile(
         HeadUnitProfiles.AUDI_HCP3_ID -> copy(openEaSessions = false, sendCarPlayAvailability = true,
             dropProfilesBeforeIap2 = true, compatibilityCaffTarget = null, nbtAudioFirst = false,
             mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
-        HeadUnitProfiles.WIRELESS_BOX_ID -> copy(id9ScreenBootstrap = true, mbuxScreenBootstrap = false,
+        HeadUnitProfiles.WIRELESS_BOX_ID, HeadUnitProfiles.ZHIDUOJING_AIBOX_ID -> copy(id9ScreenBootstrap = true, mbuxScreenBootstrap = false,
             nbtAudioFirst = false, useScreenResourceLifecycle = true, requireAirplayActivation = true)
         // ID6 uses the targeted, one-shot BMW probe instead of the general outbound loop.
         "bmw_id6" -> copy(nbtAudioFirst = true, mbuxScreenBootstrap = false,
@@ -221,7 +230,7 @@ data class HeadUnitProfile(
     /** #340 also receives a fresh ctrl invite on the retained, verified hotspot without Bluetooth. */
     internal val usesBmwCtrlRecovery: Boolean get() = when (id) {
         HeadUnitProfiles.BMW_ID6.id, HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.BMW_ID9.id,
-        HeadUnitProfiles.WIRELESS_BOX_ID -> true
+        HeadUnitProfiles.WIRELESS_BOX_ID, HeadUnitProfiles.ZHIDUOJING_AIBOX_ID -> true
         else -> false
     }
 
@@ -239,6 +248,8 @@ object HeadUnitProfiles {
     internal const val AUDI_MHI2Q_ID = "audi_mhi2q"
     internal const val AUDI_HCP3_ID = "audi_hcp3"
     internal const val WIRELESS_BOX_ID = "wireless_carplay_box"
+    internal const val ZHIDUOJING_AIBOX_ID = "zhiduojing_aibox"
+    internal fun isWirelessAdapter(id: String?) = id == WIRELESS_BOX_ID || id == ZHIDUOJING_AIBOX_ID
     internal const val MOTORCYCLE_ID = "motorcycle_generic"
     internal const val CITROEN_VISTEON_ID = "citroen_visteon"
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
@@ -311,7 +322,7 @@ object HeadUnitProfiles {
         model = "无线转接盒",
         listing = HeadUnitListing(category = HeadUnitCategory.GENERAL,
             aliases = listOf("无线盒子", "CarPlayBox", "Wireless CarPlay Box")),
-        notes = "适用于连接后黑屏或触摸无响应的无线转接盒。使用 H.264 和实时音频，按盒子上报的屏幕尺寸适配。",
+        notes = "适配路先行 SmartBox（Angle）、masnuo CarPlayBox、Magic-Car-Link-1.00（JYBOX-60）等无线转接盒。使用 H.264 和实时音频，按盒子上报的屏幕尺寸适配。",
         verified = false,
         sendCarPlayAvailability = true,
         openEaSessions = true,
@@ -322,6 +333,16 @@ object HeadUnitProfiles {
         id9ScreenBootstrap = true,
         fallbackAirplayPorts = listOf(7000),
         pairingHint = "将盒子接入车机的 CarPlay 接口，再选择盒子的蓝牙设备进行配对。",
+    )
+
+    // Share discovery and audio policy, but keep a separate pairing key and native startup path.
+    val ZHIDUOJING_AIBOX = WIRELESS_BOX.copy(
+        id = ZHIDUOJING_AIBOX_ID,
+        label = "智多鲸 AIBox",
+        model = "第四代无线转接盒",
+        listing = HeadUnitListing(category = HeadUnitCategory.GENERAL,
+            aliases = listOf("智多鲸", "AIBox", "AIBox-BT", "ZhiduoJing")),
+        notes = "适用于智多鲸第四代无线转接盒。先建立视频连接，盒子归还主屏后再发送画面。其它盒子请优先使用通用无线转接盒档案。",
     )
 
     /** IDC23 uses its own handshake and screen setup order. */
@@ -683,7 +704,7 @@ object HeadUnitProfiles {
 
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
-        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, MOTORCYCLE, WINPLAY, AUDI_MHI2Q, AUDI_MIB3, AUDI_HCP3, VOLKSWAGEN,
+        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, WIRELESS_BOX, ZHIDUOJING_AIBOX, MOTORCYCLE, WINPLAY, AUDI_MHI2Q, AUDI_MIB3, AUDI_HCP3, VOLKSWAGEN,
             CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, LINCOLN_ZEPHYR_INBOUND, HONDA_HFT1,
             HYUNDAI_CCNC, GM_CADILLAC, CHERY_H3, LANTONDA_T113)
 

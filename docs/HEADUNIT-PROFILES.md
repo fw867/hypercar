@@ -15,6 +15,7 @@
 | bmw_id9 | false | true | true | 支持 IPv6，主屏、HID、视频 TCP 在 RECORD 前就绪 |
 | generic | true | true | false | 优先通过 mDNS 找端点，找不到时尝试 7000 端口 |
 | wireless_carplay_box | false | true | true | [#340](https://github.com/fw867/hypercar/issues/340)、[#361](https://github.com/fw867/hypercar/issues/361)、[#367](https://github.com/fw867/hypercar/issues/367) 无线转接盒。先按约束仲裁主屏，再发一次归属声明。已获授权时先建立视频 TCP，再发 RECORD。未获授权时先启用控制和音频，待车机归还后建立视频连接，复用原 RECORD。视频 TCP 和 RECORD 均就绪后，仅通过控制通道初始化盒子声明的主屏 HID UUID 0、1、2。保留盒子初始主音频归属，收到有效音乐 PCM 后申请，失败时按播放状态有限重试。H.264 仅经 `VideoConfig`（`avcC`）传递 SPS/PPS，IDR 帧内不再前缀内联 SPS/PPS（保证首 NAL 为 `0x65`，兼容盒子固件首 NAL 检测触发显示切换与触摸上报），保留单调时间戳和实时音频。 |
+| zhiduojing_aibox | false | true | true | [#531](https://github.com/fw867/hypercar/issues/531) 智多鲸第四代 AIBox，手动选择。沿用无线盒子的认证、H.264、实时音频和 HID 0/1/2。先发 RECORD，再用实时归属发送 modesChanged，确认成功后建立 type 110 和 TCP。盒子持有主屏时仅保活，不用 ACK 代替主屏授权。归还后复用已连接的 TCP，初始化 HID，发送 VideoConfig 和实时 IDR。 |
 | motorcycle_generic | false | false | true | 沿用 BMW 连接流程，默认跳过 `disableBluetooth`。仅已核实的 M2PRO 在车机初始独占主屏且接管/借用均为 Never 时（[#388](https://github.com/fw867/hypercar/issues/388) 实验 A），不再预建 type 110；在初始主屏决策（`WAIT_OWNERSHIP`）后直接发起一次 `disableBluetooth`（仅等写出，不阻塞应答），待车机下发 `Untake` 后仅执行单次 `SCREEN_SETUP type=110`（零拆流重建）并写出配置与实时 IDR。其它初始授权顺序保留首帧后交接，每轮最多发送一次。CarWith 关闭 AirPlay 音频时优先保留手机蓝牙耳机原生播放，回放 PCM 前检查 AudioTrack 实际输出设备。 |
 | winplay | false | true | false | 校验 deviceID，优先使用 mDNS 公告端口 |
 | audi_mib3 | true | true | false | mDNS 优先，兼容晚到的端点 |
@@ -90,6 +91,10 @@ CarLetter 接收端的音频处理见[音频](AUDIO.md)。
 入网可复用系统已连的同名热点，或使用系统局域网请求取得的句柄。Shizuku 可补查系统隐藏的 SSID。没有 Shizuku 时，如果已授予精确位置且系统位置已开启，HyperCar 还会通过系统网络回调核对当前唯一 Wi-Fi 句柄与本轮蓝牙公布的 SSID。收到地址并确认本轮凭据仍有效后才绑定。 [Android 网络回调说明](https://developer.android.com/reference/android/net/ConnectivityManager.NetworkCallback#FLAG_INCLUDE_LOCATION_INFO)
 
 林肯 Corsair（SYNC+ / 德赛西威，`lincoln_zephyr_inbound`）握手仍按 `generic`。它保留蓝牙、打开 `keepCallAudioProfile` 与 `dialOnCarBluetoothLink`：车机蓝牙连上时只断媒体音频，接打电话与方向盘按键走系统原生蓝牙（无需 Shizuku）；手机先等 8 秒让车机自己连入，仍不连入才敲一次门（每次连上最多 3 次），会话已在途时不再敲。2026-12-15 实车连续三轮点火后自动连入；12-18 复测确认车机只在开机时自己发起 CarPlay，其余时候需在车机上点一次 Apple CarPlay。车机在 0x1D01 与 mDNS 里自报型号 `Lincoln Zephyr`，实车是 Corsair，档案 id 沿用车机自报型号。加多宝苏曦适配。
+
+仅在 Corsair 独立档案下，本轮配对验签成功、SETUP 启用 `iAPChannel`，且本轮 `/info` 的林肯型号、主屏和仪表屏 UUID、触控和旋钮 HID 均匹配时，才尝试 type 130。特征不足时沿用 RTSP。车机明确拒绝建流，或确认已释放本次申请的流后，可以安全回退。分配状态不明时停止重试。诊断可查 `CORSAIR:`、`IAP-TUNNEL:` 和 `WIFI-IAP#`。
+
+默认使用 AirPlay 媒体音频。投屏正常但无声时，先断开投屏，在「设置 → 我的车机」的 Corsair 档案下打开「蓝牙媒体音频（A2DP）兜底」，连接车机蓝牙媒体、在车机选择蓝牙音源，再重新投屏。此时保留 HFP 和 A2DP，暂停 AirPlay 主媒体和独立导航声道。自绘使用系统原生输出。CarWith、Car+ 和系统 CarLife+ 只有在确认对应音轨已被重定向、目标为本轮车机时才通过 AudioTrack 补播。系统隐藏路由且无法复核时会放弃补播。可对比 `AUDIO-RTP-LEVEL` 与 `CORSAIR: A2DP` 日志，发送电平不能证明车机实际发声。
 
 ## 奔驰 MBUX
 

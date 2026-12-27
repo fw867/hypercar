@@ -23,17 +23,23 @@ internal object HeadsetPlayback {
     private val uid by lazy { player.getMethod("getClientUid") }
     private val outputs by lazy { player.methods.firstOrNull { it.name == "getAudioDeviceInfos" && it.parameterCount == 0 } }
 
-    private fun onlySubmix(config: android.media.AudioPlaybackConfiguration): Boolean {
-        val getter = outputs ?: return config.audioDeviceInfo?.type == Device.TYPE_REMOTE_SUBMIX
+    fun singleOutputSufficient(strict: Boolean, sdk: Int) = !strict || sdk < 36
+
+    fun onlySubmix(config: android.media.AudioPlaybackConfiguration, strict: Boolean): Boolean {
+        val getter = outputs ?: return singleOutputSufficient(strict, Build.VERSION.SDK_INT) &&
+            config.audioDeviceInfo?.type == Device.TYPE_REMOTE_SUBMIX
         val devices = when (val result = getter.invoke(config)) {
             is List<*> -> result
             is Array<*> -> result.asList()
             else -> return false
         }
-        return devices.isNotEmpty() && devices.all { (it as? Device)?.type == Device.TYPE_REMOTE_SUBMIX }
+        return allSubmix(devices) { (it as? Device)?.type }
     }
 
-    fun divertedCounts(manager: AudioManager, appUid: Int): IntArray {
+    internal inline fun <T> allSubmix(devices: List<T>, type: (T) -> Int?): Boolean =
+        devices.isNotEmpty() && devices.all { type(it) == Device.TYPE_REMOTE_SUBMIX }
+
+    fun divertedCounts(manager: AudioManager, appUid: Int, strict: Boolean): IntArray {
         val counts = IntArray(2)
         for (config in manager.activePlaybackConfigurations) {
             if (active.invoke(config) != true) continue
@@ -42,7 +48,7 @@ internal object HeadsetPlayback {
             val owner = uid.invoke(config) as Int
             if (owner == appUid) continue
             val lane = if (speech) 1 else 0
-            if (owner < 0 || !onlySubmix(config)) counts[lane] = -1
+            if (owner < 0 || !onlySubmix(config, strict)) counts[lane] = -1
             else if (counts[lane] >= 0) counts[lane]++
         }
         return counts
@@ -92,10 +98,17 @@ internal class HeadsetProof {
         return Sample(null, deadline)
     }
 
-    fun complete(request: Request, revision: Int, now: Long, counts: IntArray?): Boolean {
+    // A track release can enqueue a newer route before a deferred Binder call starts.
+    fun admit(request: Request, revision: Int, now: Long): Boolean {
         if (running !== request) return false
+        if (!request.retired && request.revision == revision && now - request.started < TIMEOUT_MS) return true
         running = null
-        if (request.retired || request.revision != revision || now - request.started >= TIMEOUT_MS) return false
+        return false
+    }
+
+    fun complete(request: Request, revision: Int, now: Long, counts: IntArray?): Boolean {
+        if (!admit(request, revision, now)) return false
+        running = null
         completed = request
         result = counts
         return true
@@ -103,18 +116,37 @@ internal class HeadsetProof {
 }
 
 /** An attached headset alone doesn't tell us whether CarWith diverted playback. */
-internal class M2ProHeadset(private val receiver: String?, private val log: (String) -> Unit = {}) {
+internal class M2ProHeadset(
+    private val receiver: String?,
+    private val log: (String) -> Unit = {},
+    private val corsairCurrent: (() -> Boolean)? = null,
+) {
+    private val label = if (corsairCurrent == null) "M2PRO: headset" else "CORSAIR: A2DP"
+    val isCorsair get() = corsairCurrent != null
+    private val routedDevices by lazy {
+        runCatching { AudioTrack::class.java.getMethod("getRoutedDevices") }.getOrNull()
+    }
+
+    // With simultaneous outputs, routedDevice can identify the car and omit a speaker.
+    fun actualOutput(output: android.media.AudioRouting): Device? {
+        if (!isCorsair || Build.VERSION.SDK_INT < 36) return output.routedDevice
+        return runCatching { (routedDevices?.invoke(output) as? List<*>)?.singleOrNull() as? Device }.getOrNull()
+    }
+    private val carAddress = io.github.hypercar.net.CarNetworkReuse.mac(receiver)
+        ?.takeUnless { it == "ff:ff:ff:ff:ff:ff" }
     data class Routes(val media: Int? = null, val tts: Int? = null,
                       val nativeMedia: Boolean = false, val nativeTts: Boolean = false,
-                      val holdMedia: Boolean = false, val holdTts: Boolean = false)
+                      val holdMedia: Boolean = false, val holdTts: Boolean = false,
+                      val detail: String? = null)
 
     fun report(routes: Routes) {
         fun lane(id: Int?, native: Boolean) = if (native) "native" else if (id != null) "candidate" else "none"
-        log("M2PRO: headset media=${lane(routes.media, routes.nativeMedia)} tts=${lane(routes.tts, routes.nativeTts)}")
+        val detail = routes.detail?.let { " $it" }.orEmpty()
+        log("$label media=${lane(routes.media, routes.nativeMedia)} tts=${lane(routes.tts, routes.nativeTts)}$detail")
     }
 
     fun reportTrack(tts: Boolean, confirmed: Boolean) {
-        log("M2PRO: headset AudioTrack tts=$tts routedToHeadset=$confirmed")
+        log("$label AudioTrack tts=$tts routedToHeadset=$confirmed")
     }
 
     class SystemAudio(val volume: Int?, val max: Int?, val muted: Boolean?, val active: Boolean?, val mode: Int?)
@@ -122,7 +154,7 @@ internal class M2ProHeadset(private val receiver: String?, private val log: (Str
     fun reportSystem(source: Binding, ageMs: Long, state: SystemAudio) {
         if (source !== binding || !watching(source.watch) || ageMs !in 0L..1_000L) return
         // isMusicActive is system-wide. It cannot tell us who holds audio focus.
-        log("M2PRO: headset system volume=${state.volume ?: "unknown"}/${state.max ?: "unknown"} " +
+        log("$label system volume=${state.volume ?: "unknown"}/${state.max ?: "unknown"} " +
             "muted=${state.muted ?: "unknown"} musicActive=${state.active ?: "unknown"} " +
             "mode=${state.mode ?: "unknown"} focus=unknown")
     }
@@ -150,7 +182,7 @@ internal class M2ProHeadset(private val receiver: String?, private val log: (Str
                 "${key}MatchedBlocks=${level.matchedBlocks}/${level.activeBlocks} " +
                 "${key}RepeatMs=${level.longestRun * 20} ${key}LagMs=${level.lagBlocks * 20}"
         }
-        log("M2PRO: headset lane=${if (tts) "TTS" else "MEDIA"} route=$device track=$track " +
+        log("$label lane=${if (tts) "TTS" else "MEDIA"} route=$device track=$track " +
             "windowMs=${window.windowMs} inputStage=dequeued " +
             "${describe("input", window.input)} ${describe("written", window.written)}" +
             (playback?.run {
@@ -163,11 +195,14 @@ internal class M2ProHeadset(private val receiver: String?, private val log: (Str
         type == Device.TYPE_BLUETOOTH_A2DP || type == Device.TYPE_BLE_HEADSET || type == Device.TYPE_HEARING_AID
 
     fun eligible(type: Int, address: String, name: String): Boolean =
-        headsetType(type) &&
+        if (corsairCurrent != null) type == Device.TYPE_BLUETOOTH_A2DP &&
+            carAddress != null && carAddress.equals(address, true) && corsairCurrent()
+        else headsetType(type) &&
             (receiver.isNullOrBlank() || !receiver.equals(address, ignoreCase = true)) &&
             !ReceiverCompatibility.useM2ProHandoff(HeadUnitProfiles.MOTORCYCLE_ID, name)
 
     fun fallback(ids: Set<Int>, preferred: Int?, native: Set<Int?>): Int? {
+        if (corsairCurrent != null) return ids.singleOrNull()?.takeIf { native.isEmpty() && corsairCurrent() }
         if (native.any { it == null || it in ids }) return null
         return preferred?.takeIf { it in ids } ?: ids.singleOrNull()
     }
@@ -243,12 +278,24 @@ internal class M2ProHeadset(private val receiver: String?, private val log: (Str
     fun awaitingRoute(accepted: Boolean, routed: Int?, hasAudio: Boolean, elapsedMs: Long): Boolean =
         accepted && routed == null && !hasAudio && elapsedMs < 150
 
-    fun canWrite(target: Int, accepted: Boolean, routed: Int?, type: Int?): Boolean =
-        accepted && routed == target && headsetType(type)
+    fun canWrite(target: Int, accepted: Boolean, routed: Int?, type: Int?, address: String? = null): Boolean =
+        accepted && routed == target && headsetType(type) &&
+            (corsairCurrent == null || type != null && address != null && eligible(type, address, ""))
+
+    // A recycled audio port ID alone cannot establish that this is still our car.
+    fun canWrite(target: Int, accepted: Boolean, device: Device?): Boolean =
+        device != null && canWrite(target, accepted, device.id, device.type,
+            if (corsairCurrent == null) null else device.address)
 
     fun routes(manager: AudioManager, devices: Array<Device>, diverted: () -> HeadsetProof.Sample): Routes {
+        if (isCorsair && manager.mode != AudioManager.MODE_NORMAL) {
+            return select(emptySet(), null, emptySet(), emptySet()).copy(detail = "call_or_communication")
+        }
         val ids = devices.filter { eligible(it.type, it.address, it.productName.toString()) }.map { it.id }.toSet()
-        if (ids.isEmpty()) return select(ids, null, emptySet(), emptySet())
+        if (ids.isEmpty()) {
+            val none = select(ids, null, emptySet(), emptySet())
+            return if (corsairCurrent == null) none else none.copy(detail = "target=unavailable")
+        }
         val preferred = if (ids.size > 1 && Build.VERSION.SDK_INT >= 33) {
             val attrs = Attr.Builder().setUsage(Attr.USAGE_MEDIA).build()
             manager.getAudioDevicesForAttributes(attrs).map { it.id }.singleOrNull { it in ids }
@@ -267,17 +314,32 @@ internal class M2ProHeadset(private val receiver: String?, private val log: (Str
             val device = player.audioDeviceInfo
             // A physical output outside the latest headset snapshot can still be
             // playing during handoff. Only a virtual submix proves diversion.
-            if (device?.type == Device.TYPE_REMOTE_SUBMIX) continue
+            if (device?.type == Device.TYPE_REMOTE_SUBMIX && (!isCorsair || HeadsetPlayback.onlySubmix(player, strict = true))) continue
             if (device != null) physical[lane] = true
             (if (speech) tts else media).add(device?.id?.takeIf { it in ids })
         }
-        return resolve(ids, preferred, media, tts, players, physical, diverted)
+        val routes = resolve(ids, preferred, media, tts, players, physical, diverted)
+        if (corsairCurrent == null) return routes
+        fun reason(lane: Int, hold: Boolean, candidate: Int?) = when {
+            players[lane] == 0 -> "no_player"
+            physical[lane] -> "physical"
+            hold -> "checking"
+            candidate != null -> "submix"
+            else -> "unconfirmed"
+        }
+        return routes.copy(detail = "mediaRoute=${reason(0, routes.holdMedia, routes.media)} " +
+            "ttsRoute=${reason(1, routes.holdTts, routes.tts)}")
     }
 
     fun resolve(ids: Set<Int>, preferred: Int?, media: MutableSet<Int?>, tts: MutableSet<Int?>,
                 players: IntArray, physical: BooleanArray, diverted: () -> HeadsetProof.Sample): Routes {
         val verifyMedia = !physical[0] && null in media
         val verifyTts = !physical[1] && null in tts
+        // A missing playback snapshot is not evidence of a diverted stream.
+        if (corsairCurrent != null) {
+            if (players[0] == 0) media.add(null)
+            if (players[1] == 0) tts.add(null)
+        }
         if (!verifyMedia && !verifyTts) return select(ids, preferred, media, tts)
         val proof = diverted()
         // Keep the bounded input queue while waiting, but never write an unverified lane.

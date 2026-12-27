@@ -457,6 +457,11 @@
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>
     <string name="phone_open_jovi_wireless">"打开 Jovi 无线连接页"</string>
     <string name="phone_jovi_bluetooth_help">"在 Jovi 中选择「百度 CarLife+ Wi-Fi Direct」。如果「开始连接」是灰色，请开启 Wi-Fi，先连接车机蓝牙，确认 Jovi 显示已连接。仅配对可能不够。"</string>
+    <string name="phone_home_retrying">车机已连接，正在重试启动自绘桌面</string>
+    <string name="phone_home_retry_detail">正在等待 Shizuku 服务或重新创建虚拟屏，请保持连接。</string>
+    <string name="phone_home_unavailable">车机已连接，自绘桌面未启动</string>
+    <string name="phone_home_shell_detail">未能连接 Shizuku 服务。请检查服务和 HyperCar 授权，必要时重启 Shizuku，再重新连接车机。</string>
+    <string name="phone_home_display_detail">虚拟屏或桌面启动失败。请重新连接车机，若仍无画面，请在诊断页导出完整日志。</string>
     <string name="phone_jovi_waiting_desktop">"已收到视频，尚未确认 Jovi 车机桌面"</string>
     <string name="phone_jovi_check_desktop">"如果车机仍停在协议提示页，请在手机上打开 Jovi 智能车载，检查首次使用提示和连接状态。"</string>
     <string name="phone_jovi_wireless_instructions">"在 Jovi 智能车载中选择「百度 CarLife+ Wi-Fi Direct」，再点「开始连接」。"</string>
@@ -550,4 +555,7 @@
     <string name="phone_instrument_standard">标准</string>
     <string name="phone_instrument_lyrics">歌词</string>
     <string name="phone_instrument_mixed">混合</string>
+    <string name="phone_corsair_a2dp">蓝牙媒体音频（A2DP）兜底</string>
+    <string name="phone_corsair_a2dp_active">保留蓝牙通话和媒体连接。仍优先等待车机连入 8 秒，未连入时再尝试主动连接。</string>
+    <string name="phone_corsair_a2dp_hint">仅在冒险家投屏无声时尝试。请先连上车机蓝牙媒体并在车机选择蓝牙音源，再重新投屏。开启后音乐和导航改走蓝牙，暂停使用 AirPlay 媒体和导航独立声道，通话设置不变。</string>
 </resources>

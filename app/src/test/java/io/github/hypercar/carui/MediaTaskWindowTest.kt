@@ -1534,6 +1534,40 @@ class MediaTaskWindowTest {
         assertNull(MediaTaskWindow.visibleTask(stacks, 9, "com.ss.android.ugc.aweme"))
     }
 
+    @Test fun powerLostDuringFinalVisibilityReadOnlyRechecksTheOriginalTask() = runTest {
+        val stacks = """
+            RootTask id=42 bounds=[0,0][450,690] displayId=18 userId=0
+              taskId=42: com.luna.music/.Main bounds=[0,0][450,690] userId=0 visible=true
+        """.trimIndent()
+        var prepared = 0
+        var restored = 0
+        var off = false
+        var reads = 0
+        assertTrue(MediaTaskWindow.confirmLaunch(18, "com.luna.music", { true }, readStacks = {
+            if (++reads == 2) {
+                off = true
+                null
+            } else stacks
+        }, recoverPower = {
+            if (off) { off = false; restored++; true } else false
+        }) { prepared++ })
+        assertEquals(3, reads)
+        assertEquals(1, restored)
+        assertEquals(1, prepared)
+    }
+
+    @Test fun retiredPowerProbeCannotPrepareANewPaneOrExtendPollingIndefinitely() = runTest {
+        var current = true
+        assertFalse(MediaTaskWindow.confirmLaunch(18, "com.luna.music", { current },
+            readStacks = { error("retired") }, recoverPower = { current = false; true }
+        ) { error("prepared a retired window") })
+        var reads = 0
+        assertFalse(MediaTaskWindow.confirmLaunch(18, "com.luna.music", { true },
+            readStacks = { reads++; null }, recoverPower = { true }
+        ) { error("no visible window") })
+        assertEquals(6, reads)
+    }
+
     @Test fun slowPlayerAndSplashGapOnlyPrepareTheOriginalDisplayOnce() = runTest {
         val stacks = """
             RootTask id=42 bounds=[0,0][450,690] displayId=8 userId=0

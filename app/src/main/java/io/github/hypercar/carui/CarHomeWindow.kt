@@ -28,9 +28,11 @@ import androidx.compose.ui.unit.dp
 import io.github.hypercar.session.HyperCarRepo
 
 internal val LocalDockFocusVisible = compositionLocalOf { false }
+internal val LocalMediaHome = compositionLocalOf<CarHomeWindow?> { null }
 
 /** The same home content and input handling for an Activity or an app-owned Presentation. */
 internal class CarHomeWindow(val context: Context, private val window: Window?, val displayId: Int) {
+    val projectionGeneration = CarUiCaster.projectionGeneration
     private var downTime = 0L
     private var touchLogs = 0
     private var showDockFocus by mutableStateOf(false)
@@ -68,7 +70,8 @@ internal class CarHomeWindow(val context: Context, private val window: Window?, 
         }
         setContent {
             ProvideCarStringResources {
-                CompositionLocalProvider(LocalDockFocusVisible provides showDockFocus) {
+                CompositionLocalProvider(LocalDockFocusVisible provides showDockFocus,
+                    LocalMediaHome provides this@CarHomeWindow) {
                     CarHomeScreen {
                         CarSpeechPanel(Modifier.align(Alignment.TopCenter).fillMaxWidth(0.54f).padding(top = 16.dp))
                         CarHomeCallPopup(this@CarHomeWindow, Modifier.fillMaxSize())

@@ -36,7 +36,7 @@ internal object ShellInstrumentMap {
             topForHeight = { cropTop }, leftForWidth = { cropLeft }) ?: return null
         // A zero-length reply explicitly retires the requested CarLife+ window. A null
         // reply is just a missed frame (e.g. no pixels yet) and keeps the binding.
-        val trackedWindow = source?.windowToken != null
+        val trackedWindow = source?.windowToken != null || source?.amapWindowToken != null
         if (!bound()) return if (trackedWindow) intArrayOf() else null
         if (pixels.size != plan.byteCount) return null
         if (!provider.supportsInstrumentMap || source != null && provider != source.mapProvider) return null
@@ -46,10 +46,14 @@ internal object ShellInstrumentMap {
         // Shared UIDs cannot distinguish other packages' layers.
         if (uid < android.os.Process.FIRST_APPLICATION_UID || pm.getPackagesForUid(uid)?.singleOrNull() != pkg) return null
         val user = UserHandle::class.java.getMethod("getUserId", Int::class.javaPrimitiveType).invoke(null, uid) as Int
+        // Only the native crop uses the fast path. The existing full-source
+        // fallback starts a separate, fully checked capture via dumpsys, so a
+        // ROM with persistently oversized Binder dumps can still supply pixels.
+        val direct = fillBackground && source?.xiaomiAmap == true
         var lostWindow = false
         val result = readInstrumentMap(uid, user,
             window = {
-                mapWindow(context, id, source, provider, uid) { lostWindow = true }?.takeIf {
+                mapWindow(context, id, source, provider, uid, direct) { lostWindow = true }?.takeIf {
                     bound().also { current -> if (trackedWindow && !current) lostWindow = true }
                 }
             },
@@ -68,28 +72,43 @@ internal object ShellInstrumentMap {
     }
 
     private fun mapWindow(context: Context, id: Int, source: CarWithMapIdentity?, provider: MapProvider, uid: Int,
-        onWindowLost: () -> Unit): io.github.hypercar.carui.InstrumentMapWindow? {
+        direct: Boolean, onWindowLost: () -> Unit): io.github.hypercar.carui.InstrumentMapWindow? {
         if (source?.xiaomiBaidu == true) return ShellCarWithMap.currentBaiduWindow(context, source, onWindowLost)
-        val displays = windowDump("displays") ?: return null
+        if (source?.xiaomiAmap == true && source.amapWindowToken == null) return null
+        val displays = windowDump("displays", direct) ?: return null
         if (source == null) return dedicatedMapWindow(displays, id, provider, uid) { windowDump("windows") }
-        if (source.windowToken != null || source.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES ||
+        val current = if (source.windowToken != null || source.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES ||
                 source.ownerPackage == CarWithSourceProvider.Xiaomi.packageName && hasBaiduCarTask(displays)) {
             if (source.id != id) return null
-            return ShellCarWithMap.currentSystemWindow(context, source, displays, onWindowLost)
+            ShellCarWithMap.currentSystemWindow(context, source, displays, direct, onWindowLost)
+        } else instrumentMapWindow(displays.asSequence(), id, provider) {
+            windowDump("windows", direct)?.let { visibleInstrumentMapWindow(it, id) }
         }
-        return instrumentMapWindow(displays.asSequence(), id, provider) {
-            windowDump("windows")?.let { visibleInstrumentMapWindow(it, id) }
+        if (current != null && source.amapWindowToken != null && current.token != source.amapWindowToken) {
+            onWindowLost()
+            return null
         }
+        return current
     }
 
-    internal fun windowDump(section: String, baidu: Boolean = false): List<String>? {
-        if (baidu) {
+    internal fun windowDump(section: String, direct: Boolean = false): List<String>? =
+        queryWindow(direct, { binderWindowDump(section) }, { shellWindowDump(section) })
+
+    // A timeout or an oversized dump invalidates this observation. Never fill in
+    // missing lines from another snapshot, or wait for a shell retry on timeout.
+    internal inline fun queryWindow(direct: Boolean, binder: () -> List<String>?,
+                                    shell: () -> List<String>?): List<String>? {
+        if (direct) {
             try {
-                return baiduWindowDump(section)
+                return binder()
             } catch (_: Exception) {
                 // Keep the existing shell path on systems without direct service dumps.
             }
         }
+        return shell()
+    }
+
+    private fun shellWindowDump(section: String): List<String>? {
         val process = ProcessBuilder("/system/bin/timeout", "2", "/system/bin/dumpsys", "-t", "1", "window", section)
             .redirectErrorStream(true).start()
         return try {
@@ -101,9 +120,8 @@ internal object ShellInstrumentMap {
     private fun windowService() = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
         .invoke(null, "window") as IBinder
 
-    // Baidu checks fresh windows before/after capture and before sending. Read
-    // the same WMS dump without forking for each check. Never parse a partial dump.
-    internal fun baiduWindowDump(section: String, deadline: Long = SystemClock.elapsedRealtime() + 120L): List<String>? {
+    // Keep independent pre/post capture snapshots without forking dumpsys per check.
+    internal fun binderWindowDump(section: String, deadline: Long = SystemClock.elapsedRealtime() + 120L): List<String>? {
         val service = windowService()
         val (reader, writer) = ParcelFileDescriptor.createPipe()
         reader.use {

@@ -8,17 +8,17 @@ object SpikeDisplay {
     internal const val HOME_RECOVERY = "hypercar_home_recovery"
     internal data class LaunchResult(val ok: Boolean, val detail: String, val unconfirmed: Boolean = false)
 
-    suspend fun amStartComponentOnDisplay(
+    internal suspend fun amStartComponentOnDisplay(
         displayId: Int,
         component: String,
         clearTask: Boolean = false,
         recovery: Long? = null,
         canStart: () -> Boolean = { true },
-    ): String {
+    ): LaunchResult {
         val flag = if (clearTask) "--activity-clear-task " else ""
         val extra = recovery?.let { " --el $HOME_RECOVERY $it" }.orEmpty()
         val command = "am start $flag-n ${shellQuote(component)} --display $displayId$extra"
-        return amStart(command, canStart).detail
+        return amStart(command, canStart)
     }
 
     internal fun launcherCommand(

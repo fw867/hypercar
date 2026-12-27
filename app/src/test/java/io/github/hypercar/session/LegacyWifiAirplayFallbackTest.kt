@@ -36,7 +36,11 @@ class LegacyWifiAirplayFallbackTest {
             assertEquals(5000, select(profile, setOf(peer))?.airPlayPort)
         }
         val box = HeadUnitProfiles.WIRELESS_BOX_ID
+        val aibox = HeadUnitProfiles.ZHIDUOJING_AIBOX_ID
         for (hosts in listOf(known, emptySet())) {
+            assertEquals(5000, select(aibox, hosts)?.airPlayPort)
+            assertNull(select(aibox, hosts, service.copy(directResponder = null)))
+            assertNull(select(aibox, hosts, service.copy(directResponder = "192.168.50.3")))
             val chosen = checkNotNull(select(box, hosts))
             assertEquals(listOf(peer), chosen.ipAddresses)
             assertEquals(5000, chosen.airPlayPort)

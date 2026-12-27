@@ -68,6 +68,12 @@ object CarAudioCapture {
 
     @Synchronized
     fun start(context: Context, externalSink: ((ShortArray, Int, Int, Long) -> Unit)? = null) {
+        if (externalSink == null && HyperCarRepo.corsairNativeAudio()) {
+            stop()
+            HyperCarRepo.log("CORSAIR: native music/navigation route, projection capture disabled")
+            MusicBridge.onCarAudioReady()
+            return
+        }
         wanted = true
         pump?.let {
             if (it.externalSink !== externalSink) {
