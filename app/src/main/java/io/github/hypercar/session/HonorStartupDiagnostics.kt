@@ -1,0 +1,130 @@
+package io.github.hypercar.session
+
+import android.content.Context
+import io.github.hypercar.carui.forDisplayLines
+import io.github.hypercar.core.RustCoreBridge
+import io.github.hypercar.core.SessionSnapshot
+import io.github.hypercar.shizuku.ExecResult
+import io.github.hypercar.shizuku.ShizukuTools
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** A decoded sync picture may still be the system splash. Never use FPS or pixel stability as evidence. */
+internal object HonorStartupDiagnostics {
+    private const val ENGINE = HonorCarLifeShortcut.ENGINE
+    private val host = honorCarLifePage.packageName
+    private val packages = setOf(ENGINE, host)
+    private val component = Regex("""\bu\d+ ([\w.]+)/([\w.]+)(?:[ }]|$)""")
+    private val window = Regex("""^Window\{([a-fA-F0-9]+) u\d+ (.+)}$""")
+    private val displayId = Regex("""\bdisplayId (\d+)\b""")
+    private val uniqueId = Regex("""\buniqueId "([^"]+)"""")
+    private val command = """
+        cmdOwner() { awk '$2 ~ /:1C48$/ && $4 == "01" {print tag, $8, $10}' tag="$1" /proc/net/tcp /proc/net/tcp6; }
+        cmdOwner before
+        dumpsys -t 2 display | grep -E 'DUMP TIMEOUT|^[[:space:]]*m(DisplayId|IsEnabled|IsInTransition|HasContent)=|mBaseDisplayInfo=.*(com[.]baidu[.]carlife[.]honor|com[.]hihonor[.]auto)'
+        dumpsys -t 2 window displays | grep -E 'DUMP TIMEOUT|Display: mDisplayId=|mCurrentFocus=|mFocusedApp=|mObscuringWindow='
+        cmdOwner after
+    """.trimIndent()
+
+    data class Sample(val socket: Long, val display: Int, val identity: String, val windowId: String,
+                      val kind: String, val activity: String?)
+
+    fun parse(result: ExecResult, engineUid: Int, hostUid: Int?, reason: (String) -> Unit = {}): Sample? {
+        fun skip(why: String): Sample? { reason(why); return null }
+        if (!result.ok || result.err.isNotBlank() || "DUMP TIMEOUT" in result.out) return skip("query_failed")
+        val lines = result.out.lines().map(String::trim)
+        fun socket(tag: String) = lines.singleOrNull { it.startsWith("$tag ") }
+            ?.substringAfter("$tag $engineUid ", "")?.toLongOrNull()?.takeIf { it > 0 }
+        val inode = socket("before") ?: return skip("no_engine_socket")
+        if (socket("after") != inode) return skip("socket_changed")
+        val info = lines.singleOrNull { it.startsWith("mBaseDisplayInfo=DisplayInfo{") &&
+            "type VIRTUAL" in it && ("owner $ENGINE " in it || "owner $host " in it) } ?: return skip("ambiguous_display")
+        if ("owner $ENGINE (uid $engineUid)" !in info &&
+            (hostUid == null || "owner $host (uid $hostUid)" !in info)) return skip("owner_mismatch")
+        val id = displayId.find(info)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 } ?: return skip("invalid_display")
+        val identity = uniqueId.find(info)?.groupValues?.get(1) ?: return skip("missing_identity")
+        val before = lines.subList(0, lines.indexOf(info))
+        val fields = before.takeLastWhile { !it.startsWith("mDisplayId=") }
+        fun state(key: String) = fields.singleOrNull { it.startsWith("$key=") }?.substringAfter('=')
+        if (before.lastOrNull { it.startsWith("mDisplayId=") } != "mDisplayId=$id" ||
+            "state ON," !in info || state("mIsEnabled") != "true" || state("mIsInTransition") != "false" ||
+            state("mHasContent") != "true") return skip("display_not_ready")
+
+        val windows = mutableListOf<String>()
+        if (!forDisplayLines(lines.asSequence(), id) { windows.add(it.trim()) }) return skip("window_timeout")
+        fun field(key: String) = windows.singleOrNull { it.startsWith("$key=") }?.substringAfter('=')
+        val opaque = field("mObscuringWindow") ?: return skip("unknown_window")
+        val focus = field("mCurrentFocus") ?: return skip("unknown_focus")
+        if (focus != "null" && focus != opaque) return skip("focus_changed")
+        val (windowId, title) = window.matchEntire(opaque)?.destructured ?: return skip("no_opaque_window")
+        val app = field("mFocusedApp") ?: return skip("unknown_app")
+        val activity = component.find(app)?.groupValues?.takeIf { (_, pkg, name) ->
+            app.startsWith("ActivityRecord{") && pkg in packages && (name.startsWith('.') || name.startsWith("$pkg."))
+        }
+        val kind = if (title.startsWith("Splash Screen ")) {
+            val pkg = title.removePrefix("Splash Screen ")
+            if (pkg !in packages || app != "null" && activity?.get(1) != pkg) return skip("other_app")
+            "system_splash"
+        } else {
+            val (_, pkg, name) = activity ?: return skip("other_app")
+            if (title != "$pkg/$name") return skip("activity_changed")
+            val simpleName = name.substringAfterLast('.')
+            if (simpleName != "SplashActivity" && simpleName != "SplashScreenActivity")
+                return skip("desktop activity=${simpleName.take(64)}")
+            "splash_activity"
+        }
+        return Sample(inode, id, identity, windowId, kind, activity?.get(0))
+    }
+
+    @Suppress("DEPRECATION")
+    suspend fun observe(context: Context, attempt: Long, snapshots: StateFlow<SessionSnapshot>,
+                        current: () -> Boolean, log: (String) -> Unit) {
+        fun report(detail: String) {
+            if (current()) log("CARLIFE-HONOR: attempt=$attempt $detail")
+        }
+        // Collect only during startup. A subsequent app launch must never trigger recovery.
+        withTimeoutOrNull(25_000) { snapshots.first { it.hasProjectedVideo(attempt) && it.pipeline.screenOwned == true } }
+            ?: return report("startup=unknown reason=no_owned_video")
+        val grant = ShizukuTools.currentGrant ?: return report("startup=unknown reason=no_shizuku")
+        val engineUid = context.packageManager.getApplicationInfo(ENGINE, 0).uid
+        val hostUid = runCatching { context.packageManager.getApplicationInfo(host, 0).uid }.getOrNull()
+        withTimeoutOrNull(13_000) {
+            monitor(attempt, { snapshots.value }, { current() && grant === ShizukuTools.currentGrant },
+                { RustCoreBridge.nativeHonorSplash(attempt, it) }, ::report) { valid ->
+                val result = ShizukuTools.exec(command, 5_000, valid)
+                parse(result, engineUid, hostUid) { if (valid()) report("startup=unknown reason=$it") }
+            }
+        } ?: report("startup=unknown reason=deadline")
+    }
+
+    internal suspend fun monitor(
+        attempt: Long, snapshot: () -> SessionSnapshot, current: () -> Boolean,
+        ticket: (Long) -> Long, report: (String) -> Unit, read: suspend (() -> Boolean) -> Sample?,
+    ) {
+        val start = snapshot()
+        if (!current() || !start.hasProjectedVideo(attempt) || start.pipeline.screenOwned != true) return
+        val round = ticket(0).takeIf { it > 0 } ?: return
+        fun valid(): Boolean {
+            val now = snapshot()
+            return current() && now.link === start.link && now.pipeline.generation == start.pipeline.generation &&
+                now.hasProjectedVideo(attempt) && now.pipeline.screenOwned == true && ticket(0) == round
+        }
+        var first: Sample? = null
+        repeat(3) { index ->
+            delay(if (index == 0) 1_000L else 3_000L)
+            if (!valid()) return
+            val sample = read(::valid)
+            currentCoroutineContext().ensureActive()
+            if (!valid()) return
+            if (sample == null) return report("startup=no_confirmed_splash sample=${index+1} retry=false")
+            if (index > 0 && first != sample) return report("startup=window_changed retry=false")
+            first = sample
+            report("startup=${sample.kind} display=${sample.display} sample=${index+1}")
+        }
+        if (valid()) report("startup=persistent_splash local_channel_retry=${ticket(round) == round}")
+    }
+}

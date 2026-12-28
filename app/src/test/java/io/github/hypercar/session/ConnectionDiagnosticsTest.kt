@@ -523,6 +523,71 @@ class ConnectionDiagnosticsTest {
         assertTrue(capped.contains("keyframe_request conn=44 request=2"))
     }
 
+    @Test fun id9EofCorrelatesOnlyCurrentSourceRoundAndSetup() {
+        fun report(profile: String): String {
+            val journal = ConnectionDiagnostics { 1_000L }
+            val id = journal.begin("reconnect", "$profile remote=false activation=true outbound=true profileGuard=false")
+            journal.engineStarted(id, 10, null, 1_000, 5_000)
+            fun event(at: Int, detail: String, engine: Long = 10) =
+                journal.mediaEvent(id, engine, "MEDIA-TIMELINE: $at $detail")
+            event(1001, "source_channels_ready source_attempt=$id round=1")
+            event(1002, "source_video_sync source_attempt=$id round=1")
+            event(1003, "source_channels_ready source_attempt=$id round=2")
+            event(1004, "source_video_sync source_attempt=${id+1} round=2")
+            event(1010, "media_setup_offer RTSP#7 type=103")
+            event(1015, "media_setup_ready RTSP#7 type=103", 11)
+            event(1027, "control_read_end RTSP#7 reason=eof")
+            event(1030, "source_video_sync source_attempt=$id round=2")
+            return journal.report().single()
+        }
+        val summary = report("bmw_id9")
+        assertTrue(summary, summary.contains("id9_disconnect=[round=2 sync=false setup=unconfirmed offer_to_end=17ms"))
+        assertFalse(report("bmw_id85").contains("id9_disconnect="))
+        assertFalse(report("bmw_id9_other").contains("id9_disconnect="))
+    }
+
+    @Test fun id9LateReadyCannotConfirmOrDisplaceTheCurrentFormat() {
+        fun summary(confirmed: Boolean): String {
+            val journal = ConnectionDiagnostics { 1_000L }
+            val id = journal.begin("manual", "bmw_id9")
+            journal.engineStarted(id, 12, null, 1_000, 5_000)
+            fun event(at: Long, detail: String) =
+                journal.mediaEvent(id, 12, "MEDIA-TIMELINE: $at $detail")
+            event(1001, "media_setup_offer RTSP#5 type=100 codec=Pcm controlPortPresent=false")
+            event(1002, "media_setup_offer RTSP#5 type=103 codec=Aac controlPortPresent=false")
+            if (confirmed) event(1003, "media_setup_ready RTSP#5 type=103 codec=Aac controlPortPresent=true")
+            event(1004, "media_setup_ready RTSP#5 type=100 codec=Pcm controlPortPresent=true")
+            if (confirmed) event(1005, "media_setup_ready RTSP#4 type=103 codec=Aac controlPortPresent=true")
+            event(1006, "control_read_end RTSP#5 reason=peer_eof")
+            return journal.mediaSummaries().values.single()
+        }
+        assertTrue("setup=unconfirmed offer_to_end=4ms" in summary(false))
+        assertTrue("setup=ready offer_to_end=4ms" in summary(true))
+    }
+
+    @Test fun id9ClosesWithTheLastOfferForTheSameTransportAndAStablePipelineSample() {
+        val journal = ConnectionDiagnostics { 1_000L }
+        val id = journal.begin("manual", "bmw_id9 remote=false")
+        journal.engineStarted(id, 12, null, 1_000, 5_000)
+        fun event(at: Long, detail: String) = journal.mediaEvent(id, 12,
+            "MEDIA-TIMELINE: $at $detail", io.github.hypercar.core.PipelineDiagnostics(recordAccepted = true,
+                wifiIap2 = "READY_TRANSPORT", writtenFrames = 19))
+        event(1001, "source_channels_ready source_attempt=$id round=3")
+        event(1002, "source_video_sync source_attempt=$id round=3")
+        event(1003, "media_setup_offer RTSP#5 type=100")
+        event(1020, "media_setup_offer RTSP#5 type=103")
+        event(1021, "media_setup_ready RTSP#5 type=103")
+        event(1022, "control_read_end RTSP#5 reason=peer_eof")
+        event(1020, "control_read_end RTSP#6 reason=stale")
+        val text = journal.mediaSummaries().values.single()
+        assertTrue(text, "round=3 sync=true setup=ready offer_to_end=2ms" in text)
+        assertTrue(text, "record=true wifi_iap2=READY_TRANSPORT video_written=19" in text)
+        assertTrue(text, "media_setup_offer RTSP#5 type=100" in text)
+        journal.engineStarted(id, 13, null, 1_030, 5_030)
+        assertFalse(event(1031, "control_read_end RTSP#5 reason=peer_eof"))
+        assertFalse(journal.report().single().contains("id9_disconnect"))
+    }
+
     @Test fun mediaSummaryKeepsFirstFrameTouchAndFeedbackFailuresWhenRecentEntriesRollOver() {
         val journal = ConnectionDiagnostics { 1_000L }
         val first = journal.begin("manual", "bmw_id9")

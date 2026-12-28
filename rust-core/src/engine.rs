@@ -3605,7 +3605,10 @@ mod audio_intent_tests {
             let eligible = |claim, at| claim_current(claim, at, &fence, &input);
             assert!(!resume.observe_transport(FrameOrigin::Live, 7, 2));
             assert!(resume.observe_transport(FrameOrigin::Live, 7, 1));
-            let first = (resume.claim(&modes, &generation).unwrap(), std::time::Instant::now());
+            // Android's monotonic clock can return the same tick for pause and resume.
+            // Model a strictly later resume, while retaining the equal-time rejection below.
+            let first = (resume.claim(&modes, &generation).unwrap(),
+                std::time::Instant::now() + Duration::from_nanos(1));
             assert!(!resume.observe_transport(FrameOrigin::Live, 7, 1));
             assert_eq!(fresh_audio_claim(first, &mut rx, &generation, eligible), Some(first));
             if let Some((lane, playback)) = boundary {
@@ -3617,7 +3620,7 @@ mod audio_intent_tests {
             let second = resume.claim(&modes, &generation).unwrap();
             assert_ne!(first.0, second);
             assert!(!eligible(first.0, first.1));
-            let now = std::time::Instant::now();
+            let now = std::time::Instant::now() + Duration::from_nanos(1);
             assert!(eligible(second, now));
             input.playback_boundary(now);
             assert!(!eligible(second, now));

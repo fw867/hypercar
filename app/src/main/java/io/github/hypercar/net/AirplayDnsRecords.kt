@@ -8,6 +8,7 @@ import java.net.InetAddress
 /** Query-local cache; a malformed datagram never publishes partial records. No DNS lookups. */
 internal class AirplayDnsRecords(
     private val preserveDirectIpv4: Boolean = false,
+    private val verifyByFamily: Boolean = false,
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?, val targetHost: String = "",
@@ -19,9 +20,11 @@ internal class AirplayDnsRecords(
     private data class Record(
         val owner: List<String>, val type: Int, val value: String, val target: List<String>?,
         val expires: Long, val flush: Boolean, val received: Long, val goodbye: Boolean, val peer: String?,
-        val priorIpv4: Record? = null,
+        val priorFamily: Record? = null,
     ) {
-        fun directSource(time: Long): String? = priorIpv4?.takeIf { it.expires > time }?.peer ?: peer
+        fun directSource(time: Long, ipv6: Boolean): String? =
+            peer?.takeIf { (':' in it) == ipv6 } ?:
+                priorFamily?.takeIf { it.expires > time && it.peer?.contains(':') == ipv6 }?.peer
 
         fun matches(other: Record): Boolean =
             owner == other.owner && type == other.type && value == other.value && target == other.target
@@ -66,6 +69,7 @@ internal class AirplayDnsRecords(
         val decoded = mutableListOf<Record>()
         runCatching {
             require(u16(2) and 0x800f == 0x8000)
+            if (verifyByFamily) require(u16(2) and 0x7a00 == 0) // standard, untruncated response
             var pos = 12
             repeat(u16(4)) { val (_, end) = name(pos); pos = end + 4; require(pos <= length) }
             val count = u16(6) + u16(8) + u16(10)
@@ -82,14 +86,15 @@ internal class AirplayDnsRecords(
                 val value = when (type) {
                     12 -> if (owner == SERVICE_LABELS) {
                         val (instance, nameEnd) = name(start)
-                        require(nameEnd <= pos)
+                        require(if (verifyByFamily) nameEnd == pos else nameEnd <= pos)
                         target = instance
                         ""
                     } else null
                     33 -> if (isInstance) {
                         require(size >= 7)
                         val port = u16(start + 4); require(port in 1..65535)
-                        val (host, nameEnd) = name(start + 6); require(nameEnd <= pos)
+                        val (host, nameEnd) = name(start + 6)
+                        require(if (verifyByFamily) nameEnd == pos && host.isNotEmpty() else nameEnd <= pos)
                         target = host
                         port.toString()
                     } else null
@@ -125,8 +130,13 @@ internal class AirplayDnsRecords(
                 .map { it.owner to it.type }.toSet()
             for (i in cache.indices) {
                 val old = cache[i]
-                if ((old.owner to old.type) in flushSets && time - old.received >= 1000)
-                    cache[i] = old.copy(expires = minOf(old.expires, time + 1000))
+                if ((old.owner to old.type) in flushSets && time - old.received >= 1000) {
+                    // A replacement in this RRset retires both observations. An exact
+                    // refresh changes only the announcing family's lifetime.
+                    if (verifyByFamily && decoded.any { !it.goodbye && it.matches(old) }) continue
+                    cache[i] = old.copy(expires = minOf(old.expires, time + 1000),
+                        priorFamily = if (verifyByFamily) null else old.priorFamily)
+                }
             }
             decoded.forEach { record ->
                 if (record.type == 12) browsedInstances += requireNotNull(record.target)
@@ -146,21 +156,29 @@ internal class AirplayDnsRecords(
                     }
                     if (!matched && record.type == 12) cache += record.copy(expires = time + 1000)
                 } else {
-                    // An identical IPv6 announcement cannot refresh or erase the sender
-                    // proof obtained over IPv4. Keep at most one live original, never a chain.
-                    val prior = if (preserveDirectIpv4 && record.peer?.contains(':') == true) {
+                    // A duplicate on the other family cannot extend the original sender's TTL.
+                    // Retain at most one opposite-family observation, never a chain.
+                    val ipv6 = record.peer?.contains(':')
+                    val prior = if (ipv6 != null && (verifyByFamily || preserveDirectIpv4 && ipv6)) {
                         cache.firstOrNull { it.matches(record) && !it.goodbye }?.let { old ->
-                            old.priorIpv4 ?: old.takeIf { it.peer?.contains(':') == false }
+                            if (old.peer?.contains(':') == !ipv6) old.copy(priorFamily = null)
+                            else old.priorFamily?.takeIf { it.expires > time }
                         }
                     } else null
                     cache.removeAll { it.matches(record) }
-                    cache += if (prior != null) record.copy(priorIpv4 = prior) else record
+                    cache += if (prior != null) record.copy(priorFamily = prior) else record
                 }
             }
         }
     }
 
     private fun prune(time: Long = now()) {
+        // A shorter duplicate must not withdraw a still-live observation on the other family.
+        if (verifyByFamily) for (i in cache.indices) {
+            val record = cache[i]
+            val prior = record.priorFamily ?: continue
+            if (!record.goodbye && record.expires <= time && prior.expires > time) cache[i] = prior
+        }
         val expiredInstances = cache.filter { it.type == 12 && it.expires <= time }
             .associate { requireNotNull(it.target) to if (it.goodbye) it.received else it.expires }
         // SRV/TXT from the old listing must not be reused for a new PTR.
@@ -193,12 +211,13 @@ internal class AirplayDnsRecords(
         val time = now()
         prune(time)
         val listed = cache.filter { it.type == 12 && !it.goodbye }.mapNotNull { it.target }.toSet()
-        cache.filter { it.type == 33 && (it.owner !in browsedInstances || it.owner in listed) }
+        cache.filter { it.type == 33 && (!verifyByFamily || !it.goodbye) && (it.owner !in browsedInstances || it.owner in listed) }
             .groupBy { it.owner }.values.map { it.last() }.forEach { service ->
             val port = service.value.toInt()
             val host = requireNotNull(service.target)
             val model = cache.lastOrNull { it.owner == service.owner && it.type == 16 }?.value?.ifEmpty { null }
-            val records = cache.filter { it.owner == host && (it.type == 1 || it.type == 28) }
+            val records = cache.filter { it.owner == host && (it.type == 1 || it.type == 28) &&
+                (!verifyByFamily || !it.goodbye) }
             val candidates = records.map { it.value }.distinct()
             // Ordinary discovery can combine responders. Cross-family handoff needs a live,
             // unambiguous PTR/SRV and both address records from the advertised receiver itself.
@@ -211,22 +230,30 @@ internal class AirplayDnsRecords(
                         addresses.any { EndpointScope.sameAddressOnNetwork(it, peer) }
                 }.orEmpty()
             } else emptyList()
-            // A box can list its gateway before its own A record. Prefer only the
-            // address that proves the entire live PTR → SRV → A chain itself.
-            val sender = service.directSource(time)
-            val directAddress = if (sender != null && (!preserveDirectIpv4 || uniqueService) &&
-                !service.goodbye && cache.any {
-                    it.type == 12 && !it.goodbye && it.target == service.owner && it.directSource(time) == sender
-                }) records.firstOrNull {
-                    !it.goodbye && it.type == 1 && it.value == sender && it.directSource(time) == sender
-                } else null
-            val ordered = if (preserveDirectIpv4 && directAddress != null && records.first() !== directAddress)
-                listOf(directAddress) + records.filterNot { it === directAddress } else records
+            // A sender must prove the entire live PTR → SRV → A/AAAA chain on its own family.
+            fun directAddress(ipv6: Boolean): Record? {
+                if (service.goodbye || (!uniqueService && (preserveDirectIpv4 || verifyByFamily))) return null
+                val sender = service.directSource(time, ipv6) ?: return null
+                if (cache.none {
+                    it.type == 12 && !it.goodbye && it.target == service.owner && it.directSource(time, ipv6) == sender
+                }) return null
+                return records.firstOrNull {
+                    !it.goodbye && it.type == (if (ipv6) 28 else 1) && it.directSource(time, ipv6) == sender &&
+                        if (ipv6) EndpointScope.sameAddressOnNetwork(it.value, sender) &&
+                            it.value.substringAfter('%', "") == sender.substringAfter('%', "")
+                        else it.value == sender
+                }
+            }
+            val directV4 = directAddress(false)
+            val directV6 = if (verifyByFamily) directAddress(true) else null
+            // A box can list its gateway before its own A record.
+            val ordered = if (preserveDirectIpv4 && directV4 != null && records.first() !== directV4)
+                listOf(directV4) + records.filterNot { it === directV4 } else records
             ordered.forEach { address ->
-                val direct = sender.takeIf { address === directAddress }
+                val direct = address.value.takeIf { address === directV4 || address === directV6 }
                 val endpoint = Endpoint(address.value, port, service.owner.joinToString("."), model, host.joinToString("."),
                     listOf(address.value) + candidates.filter { it != address.value }, direct, dualStack,
-                    peer.takeIf { preserveDirectIpv4 })
+                    peer.takeIf { preserveDirectIpv4 || verifyByFamily })
                 if (accept(endpoint)) return endpoint
             }
         }

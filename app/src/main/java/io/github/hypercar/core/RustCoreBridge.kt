@@ -182,6 +182,7 @@ object RustCoreBridge {
     external fun nativeCarWithInitialLaunchFinished(owner: Long)
     external fun nativeCarWithNeedsInitialEntry(owner: Long): Boolean
     external fun nativeCarWithReopenCurrent(owner: Long, ticket: Long): Boolean
+    external fun nativeHonorSplash(owner: Long, ticket: Long): Long
     external fun nativeSystemListenerRefused(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithSubmitReopen(owner: Long, ticket: Long): Boolean
     external fun nativeCarWithFinishReopen(owner: Long, ticket: Long)

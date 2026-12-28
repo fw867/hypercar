@@ -549,7 +549,11 @@ object HyperCarRepo {
                                 line.substringAfter("MEDIA-TIMELINE: ").substringBefore(' ').toLongOrNull()
                                     ?.let(sockets::noteFeedbackReply)
                             }
-                            if (connectionDiagnostics.mediaEvent(attempt, callbackOwner, line)) {
+                            val atClose = if (iap2Profile?.id == HeadUnitProfiles.BMW_ID9.id &&
+                                " control_read_end " in line && sessionSockets === sockets && engineCallbacks.isCurrent(callbackOwner))
+                                _snapshots.value.takeIf { it.connectionAttemptId == attempt && it.pipeline.active }?.pipeline
+                            else null
+                            if (connectionDiagnostics.mediaEvent(attempt, callbackOwner, line, atClose)) {
                                 mediaSummaryWrites.trySend(Unit)
                             }
                             mediaLog.offer(if (toyotaDiagnostics) "$line attempt=$attempt engine=$callbackOwner" else line)
@@ -9032,10 +9036,10 @@ object HyperCarRepo {
             val listenerGeneration = advertiser.readyListenerGeneration(network)
             val now = SystemClock.elapsedRealtime()
             legacyWifiDiscovery.observeListener(binding, listenerGeneration, now)
-            if (listenerGeneration == null) return null
+            if (listenerGeneration == null || !legacyWifiDiscovery.readyToBrowse(binding, now)) return null
             val box = HeadUnitProfiles.isWirelessAdapter(discoveryProfile)
             fun activationPending() = endpoints.hasPendingActivation() ||
-                (box && advertiser.blocksAvailabilityOn(network)) ||
+                advertiser.blocksAvailabilityOn(network) ||
                 advertiser.pendingInvitationRoute(network) != null ||
                 usableCtrlInvitation(advertiser)?.isOn(network) == true
             fun scopeCurrent() = sessionLive.get() && connectionAttemptId == diagnosticId &&
@@ -9048,15 +9052,15 @@ object HyperCarRepo {
             fun current() = scopeCurrent() && !activationPending()
             if (!current()) return null
             fun linkProperties() = context.getSystemService(ConnectivityManager::class.java)?.getLinkProperties(network)
-            val id85 = discoveryProfile == HeadUnitProfiles.BMW_ID85.id
-            fun hotspotHosts(): Set<String> {
-                val link = linkProperties() ?: return emptySet()
+            val policy = LegacyWifiAirplayFallback.ResponderPolicy.forProfile(discoveryProfile)
+            fun hotspotHosts(link: android.net.LinkProperties): Set<String> {
                 // Some NBT Evo networks publish the receiver as DNS without a usable default gateway.
                 val gateways = link.routes.filter { it.isDefaultRoute && it.hasGateway() }.mapNotNull { it.gateway }
-                val hosts = (gateways + link.dnsServers).filterNot { (id85 || box) && it.isAnyLocalAddress }
+                if (box) return (gateways + link.dnsServers).filterNot { it.isAnyLocalAddress }
                     .mapNotNull { it.hostAddress }.toSet()
-                if (hosts.isNotEmpty() || !id85) return hosts
-                return setOfNotNull(link.dhcpServerAddress?.takeUnless { it.isAnyLocalAddress }?.hostAddress)
+                return LegacyWifiAirplayFallback.hotspotHosts(gateways, link.dnsServers, link.dhcpServerAddress) {
+                    onAirplayLink(link, it)
+                }
             }
             fun gatewayEndpoint(): CarPlayEndpoint? {
                 if (requireActivation) return null
@@ -9065,49 +9069,52 @@ object HyperCarRepo {
                 return LegacyWifiAirplayFallback.gatewayEndpoint(credentials, gateway,
                     headUnitProfile.gatewayPorts(GATEWAY_FALLBACK_PORT).first())
             }
-            val hostsKnown = hotspotHosts().isNotEmpty()
-            val policy = LegacyWifiAirplayFallback.ResponderPolicy.forProfile(discoveryProfile, hostsKnown)
+            val initialLink = linkProperties() ?: return null
+            val initialHosts = hotspotHosts(initialLink)
+            val hostsKnown = initialHosts.isNotEmpty()
             if (!hostsKnown && policy == LegacyWifiAirplayFallback.ResponderPolicy.HOTSPOT_ONLY) return null
-            if (!legacyWifiDiscovery.beginBrowse(binding, now, activationPending())) return null
-            val boxTag = "BOX-MDNS: attempt=$diagnosticId network=#$network"
-            if (box) {
-                val link = linkProperties()
-                val gateways = link?.routes?.filter { it.isDefaultRoute && it.hasGateway() }?.mapNotNull { it.gateway?.hostAddress }
-                log("$boxTag gateways=$gateways dns=${link?.dnsServers?.map { it.hostAddress }} " +
-                    "dhcp=${link?.dhcpServerAddress?.hostAddress} hosts_known=$hostsKnown")
-            } else if (!hostsKnown) log("LEGACY-WIFI-MDNS: attempt=$diagnosticId 无网关、DNS 或 DHCP 地址，仅接受同一车机网络自报的 CarPlay 服务")
-            log("LEGACY-WIFI-MDNS: attempt=$diagnosticId profile=$discoveryProfile network=#$network，0x5703 入网且邀请等待窗已过，发现本轮 CarPlay 服务")
-            fun endpoint(service: AirplayServiceProbe.Endpoint) =
-                LegacyWifiAirplayFallback.endpoint(credentials, service, hotspotHosts(), policy)
+            if (!scopeCurrent() || !legacyWifiDiscovery.beginBrowse(binding, now, activationPending())) return null
+            val tag = if (box) "BOX-MDNS: attempt=$diagnosticId network=#$network"
+                else "LEGACY-WIFI-MDNS: attempt=$diagnosticId profile=$discoveryProfile network=#$network"
+            val gateways = initialLink.routes.filter { it.isDefaultRoute && it.hasGateway() }.mapNotNull { it.gateway?.hostAddress }
+            val (v6, v4) = initialHosts.partition { ':' in it }
+            log("$tag 0x5703 入网且邀请等待窗已过 policy=$policy gateways=$gateways dns=${initialLink.dnsServers.map { it.hostAddress }} " +
+                "dhcp=${initialLink.dhcpServerAddress?.hostAddress} hosts_v4=$v4 hosts_v6=$v6")
+            fun endpoint(service: AirplayServiceProbe.Endpoint, report: (String) -> Unit = {}): CarPlayEndpoint? {
+                val link = linkProperties() ?: return null
+                if (link.interfaceName != initialLink.interfaceName) return null
+                return LegacyWifiAirplayFallback.endpoint(credentials, service, hotspotHosts(link), policy, report)
+            }
             fun verify(candidate: CarPlayEndpoint) = verifyBoundAirplayEndpoint(context, candidate, network)?.singlePreferredHost()
-            val reported = if (box) mutableSetOf<String>() else null
+            val reported = mutableSetOf<String>()
             fun verifiedEndpoint(service: AirplayServiceProbe.Endpoint): CarPlayEndpoint? {
-                val candidate = endpoint(service)
+                var reason = "link_changed"
+                val candidate = endpoint(service) { reason = it }
                 val verified = candidate?.let(::verify)
-                if (reported != null && reported.size < 8) {
-                    val reason = when {
-                        !service.instance.trimEnd('.').equals("carplay._airplay._tcp.local", true) -> "other_instance"
-                        candidate == null -> "no_hotspot_match_or_sender_proof"
-                        verified == null -> "bound_route_rejected"
-                        service.directResponder != null -> "verified_sender"
-                        else -> "hotspot_match"
-                    }
+                if (reported.size < 8) {
+                    if (candidate != null && verified == null) reason = "bound_route_rejected"
                     val detail = "host=${service.host} port=${service.port} srv_source=${service.srvResponder} " +
                         "direct=${service.directResponder} result=$reason"
-                    if (reported.add(detail)) log("$boxTag $detail")
+                    if (reported.add(detail)) log("$tag $detail")
                 }
                 return verified
             }
             val service = AirplayServiceProbe(context, ::log).browse(network, strictNetwork = true,
-                startQuery = ::current, continueQuery = ::current, directIpv4Only = !hostsKnown,
-                preserveDirectIpv4 = box) { verifiedEndpoint(it) != null }
+                startQuery = ::current, continueQuery = ::current, directIpv4Only = box && !hostsKnown,
+                preserveDirectIpv4 = box, verifyByFamily = policy == LegacyWifiAirplayFallback.ResponderPolicy.MISSING_FAMILY
+            ) { verifiedEndpoint(it) != null }
             val selected = autoConnectChanges.withLock {
                 if (!current()) return@withLock null
                 val mdns = service?.let(::verifiedEndpoint)
                 if (mdns != null) mdns to true else gatewayEndpoint()?.let(::verify)?.let { it to false }
             }
             if (selected == null || !current()) {
-                log("LEGACY-WIFI-MDNS: attempt=$diagnosticId 未选定端点，继续等待车机邀请或 iAP2 端点")
+                val reason = when {
+                    !scopeCurrent() -> "scope_changed"
+                    activationPending() -> "activation_pending"
+                    else -> "no_verified_endpoint"
+                }
+                log("$tag 未拨号 result=$reason，继续等待车机邀请或 iAP2 端点")
                 return null
             }
             val (verified, viaMdns) = selected
@@ -9116,7 +9123,7 @@ object HyperCarRepo {
             val dial = LegacyWifiAirplayFallback.Dial()
             fun routeCurrent(): Boolean {
                 if (!scopeCurrent() || !dial.allows(::activationPending)) return false
-                val route = if (viaMdns) service?.let(::endpoint) else gatewayEndpoint()
+                val route = if (viaMdns) service?.let { endpoint(it) } else gatewayEndpoint()
                 return route != null && route.airPlayPort == selectedPort && selectedHost in route.ipAddresses
             }
             fun admitDial(target: AirplayTarget) = synchronized(advertiser) {
@@ -10297,6 +10304,15 @@ object HyperCarRepo {
         if (!current() || !carWithEntries.claimInitialLaunch(diagnosticId)) return
         carWithEntries.monitorHonor(diagnosticId) {
             scope.launch {
+                launch {
+                    try {
+                        HonorStartupDiagnostics.observe(context, diagnosticId, _snapshots, ::current, ::log)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        if (current()) log("CARLIFE-HONOR: attempt=$diagnosticId startup=unknown reason=${error.javaClass.simpleName}")
+                    }
+                }
                 try {
                     observeVoiceInputs(context, diagnosticId, ::current, mediaLog::offer)
                 } catch (cancelled: CancellationException) {

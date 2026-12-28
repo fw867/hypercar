@@ -20,6 +20,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
         continueQuery: () -> Boolean = { true },
         directIpv4Only: Boolean = false,
         preserveDirectIpv4: Boolean = false,
+        verifyByFamily: Boolean = false,
         accept: (AirplayDnsRecords.Endpoint) -> Boolean): AirplayDnsRecords.Endpoint? = withContext(Dispatchers.IO) {
         suspendCancellableCoroutine { continuation ->
             val guard = Any()
@@ -43,7 +44,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) { log("MDNS: IPv$family unavailable: ${error.message}") }
                 }
-                val records = AirplayDnsRecords(preserveDirectIpv4 = preserveDirectIpv4)
+                val records = AirplayDnsRecords(preserveDirectIpv4 = preserveDirectIpv4, verifyByFamily = verifyByFamily)
                 val attempts = mutableMapOf<AirplayDnsRecords.Question, Pair<Long, Int>>()
                 var collectUntil = Long.MAX_VALUE
                 var started = false

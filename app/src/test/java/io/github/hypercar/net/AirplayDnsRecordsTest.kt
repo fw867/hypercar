@@ -104,6 +104,115 @@ class AirplayDnsRecordsTest {
         assertNull(box.first()?.directResponder)
     }
 
+    @Test fun legacyCarPlayProofFrom527RequiresCompleteAnswersEvenWhenSplit() {
+        val carPlay = "CarPlay._airplay._tcp.local"
+        val peer = "172.16.222.97"
+        val ptr = pointer(target = carPlay)
+        val service = rr(carPlay, 33, 120, byteArrayOf(0, 0, 0, 0, 0x1b, 0x58) + name("mgu.local"))
+        val ip = rr("mgu.local", 1, 120, java.net.InetAddress.getByName(peer).address)
+        val full = packet(listOf(ptr), listOf(service, ip))
+        val records = AirplayDnsRecords(verifyByFamily = true)
+        fun send(bytes: ByteArray, sender: String? = peer) = records.accept(bytes, bytes.size, peer = sender)
+        fun proof() = records.first { it.directResponder != null }
+        send(full.copyOf(full.size - 1))
+        send(full.copyOf().also { it[2] = 0x86.toByte() }) // TC
+        send(full, null)
+        assertNull(proof())
+        send(packet(listOf(ptr, service)))
+        send(packet(listOf(ip)), "172.16.222.98")
+        assertNull(proof())
+        send(packet(listOf(ip)))
+        send(full, "fe80::1%17")
+        val result = checkNotNull(proof())
+        assertEquals(peer, result.directResponder)
+        assertEquals("carplay._airplay._tcp.local", result.instance)
+        assertEquals("mgu.local", result.targetHost)
+        assertEquals(7000, result.port)
+    }
+
+    @Test fun legacyBrowseRequiresLiveUniqueSameSenderProofPerFamily() {
+        var time = 0L
+        val records = AirplayDnsRecords(verifyByFamily = true) { time }
+        val v4 = "192.168.1.2"
+        val v6 = "fe80::42%17"
+        val aaaa = rr("car.local", 28, 120, java.net.InetAddress.getByName("fe80::42").address)
+        fun send(peer: String?, vararg answers: ByteArray) {
+            val data = packet(answers.toList())
+            records.accept(data, data.size, scopeId = 17, peer = peer)
+        }
+        fun proof(ip: String) = records.first {
+            it.directResponder == it.host && EndpointScope.sameAddressOnNetwork(ip, it.host)
+        }
+        send(v4, pointer(), srv(7000), aaaa)
+        assertNull(proof(v6))
+        send(v6, aaaa)
+        assertNull(proof(v6))
+        send(v4, address(ttl = 1))
+        send(v6, pointer(), srv(7000), aaaa, address())
+        assertNotNull(proof(v4))
+        assertNotNull(proof(v6))
+        time = 1_001
+        assertNull(proof(v4))
+        assertNotNull(proof(v6))
+        send(v6, srv(7001))
+        assertNull(proof(v6))
+        send(v6, pointer(0))
+        assertNull(proof(v6))
+    }
+
+    @Test fun shortDuplicateDoesNotExpireLongerLivedProofOrResurrectFlushedPorts() {
+        var time = 0L
+        val records = AirplayDnsRecords(verifyByFamily = true) { time }
+        val v4 = "192.168.1.2"
+        val v6 = "fe80::42%17"
+        fun announce(peer: String, ttl: Int) {
+            val data = packet(listOf(pointer(ttl), srv(7000, ttl), address(ttl)))
+            records.accept(data, data.size, scopeId = 17, peer = peer)
+        }
+        announce(v4, 120)
+        time = 1_050
+        announce(v6, 1)
+        time += 1_001
+        assertEquals(v4, records.first()?.directResponder)
+        announce(v6, 60)
+        time += 1_001
+        val update = packet(listOf(srv(7001)))
+        records.accept(update, update.size, peer = v4)
+        time += 1_001
+        assertEquals(7001, records.first()?.port)
+        assertEquals(v4, records.first()?.directResponder)
+    }
+
+    @Test fun familyBrowseExcludesWithdrawnAddressesAndPortsEvenForHotspotMatches() {
+        for (goodbye in listOf(srv(7000, 0), address(0))) {
+            val records = AirplayDnsRecords(verifyByFamily = true)
+            records.feed(packet(listOf(pointer(), srv(7000), address())))
+            records.feed(packet(listOf(goodbye)))
+            assertNull(records.first())
+            records.feed(packet(listOf(srv(7000), address())))
+            assertEquals(7000, records.first()?.port)
+        }
+    }
+
+    @Test fun legacyProofCannotUseAnotherScopeAnUnattributedPacketOrAnExpiredRecord() {
+        val aaaa = rr("car.local", 28, 120, java.net.InetAddress.getByName("fe80::42").address)
+        for (peer in listOf(null, "fe80::42%18", "fe80::43%17")) {
+            val records = AirplayDnsRecords(verifyByFamily = true)
+            val bytes = packet(listOf(pointer(), srv(7000), aaaa))
+            records.accept(bytes, bytes.size, scopeId = 17, peer = peer)
+            assertNull(records.first { it.directResponder != null })
+        }
+        for (goodbye in listOf(pointer(0), srv(7000, 0), address(0))) {
+            val records = AirplayDnsRecords(verifyByFamily = true)
+            val bytes = packet(listOf(pointer(), srv(7000), address()))
+            records.accept(bytes, bytes.size, peer = "192.168.1.2")
+            assertNotNull(records.first()?.directResponder)
+            val bye = packet(listOf(goodbye))
+            records.accept(bye, bye.size, peer = "192.168.1.2")
+            assertNull(records.first { it.directResponder != null })
+        }
+    }
+
     @Test fun directResponderRequiresLiveListingServiceAndAddressFromSameHost() {
         val records = AirplayDnsRecords()
         fun submit(rr: ByteArray, peer: String = "192.168.1.2") {

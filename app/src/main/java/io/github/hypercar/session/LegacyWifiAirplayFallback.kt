@@ -8,6 +8,7 @@ import io.github.hypercar.net.CtrlInvitation
 import io.github.hypercar.net.CtrlInvitationInbox
 import io.github.hypercar.net.EndpointScope
 import java.net.Inet4Address
+import java.net.InetAddress
 
 /** One discovery window per connection attempt, tied to a verified live 0x5703 hotspot. */
 internal class LegacyWifiAirplayFallback<N : Any> {
@@ -164,12 +165,6 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         listeningSince = null
     }
 
-    private fun eligible(credentials: CarPlayEndpoint): Boolean =
-        credentials.legacyWifiConfiguration && credentials.sourceGeneration != null && credentials.sourceIsCurrent &&
-            !credentials.fromInvite && !credentials.proactive &&
-            credentials.bluetoothHotspot != null && credentials.passphrase != null &&
-            credentials.ipAddresses.isEmpty() && credentials.airPlayPort <= 0
-
     fun isCurrent(expected: Binding<N>): Boolean = binding === expected && expected.credentials.sourceIsCurrent
 
     fun isCurrent(expected: Binding<N>, carSelection: Long): Boolean =
@@ -213,43 +208,88 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         listeningSince = generation?.let { now }
     }
 
-    fun beginBrowse(expected: Binding<N>, now: Long, invitationPending: Boolean): Boolean {
+    fun readyToBrowse(expected: Binding<N>, now: Long): Boolean {
         val readyAt = listeningSince ?: return false
-        if (browsed || invitationPending || !isCurrent(expected) || now - readyAt < 5_000L) return false
+        return !browsed && isCurrent(expected) && now - readyAt >= 5_000L
+    }
+
+    fun beginBrowse(expected: Binding<N>, now: Long, invitationPending: Boolean): Boolean {
+        if (invitationPending || !readyToBrowse(expected, now)) return false
         browsed = true
         return true
     }
 
     enum class ResponderPolicy {
-        HOTSPOT_ONLY, MISSING_HOTSPOT_HOSTS, WIRELESS_BOX;
+        HOTSPOT_ONLY, MISSING_FAMILY, WIRELESS_BOX;
 
         companion object {
-            fun forProfile(profileId: String, hostsKnown: Boolean) = when {
+            fun forProfile(profileId: String) = when {
                 HeadUnitProfiles.isWirelessAdapter(profileId) -> WIRELESS_BOX
-                profileId == HeadUnitProfiles.BMW_ID85.id && !hostsKnown -> MISSING_HOTSPOT_HOSTS
-                else -> HOTSPOT_ONLY
+                profileId == HeadUnitProfiles.AUDI_MIB3.id || profileId == HeadUnitProfiles.CHERY_H3_ID -> HOTSPOT_ONLY
+                else -> MISSING_FAMILY
             }
         }
     }
 
     companion object {
-        /** The receiver's own live PTR/SRV/A proof never authorizes sibling addresses. */
+        private fun eligible(credentials: CarPlayEndpoint): Boolean =
+            credentials.legacyWifiConfiguration && credentials.sourceGeneration != null && credentials.sourceIsCurrent &&
+                !credentials.fromInvite && !credentials.proactive &&
+                credentials.bluetoothHotspot != null && credentials.passphrase != null &&
+                credentials.ipAddresses.isEmpty() && credentials.airPlayPort <= 0
+
+        private fun unicast(address: InetAddress) = !address.isAnyLocalAddress && !address.isLoopbackAddress &&
+            !address.isMulticastAddress && address.hostAddress != "255.255.255.255"
+
+        private fun validSender(peer: String): Boolean {
+            // Exclude names before numeric parsing. Link-local v6 comes from the bound socket with a scope ID.
+            if (EndpointScope.invitationHost(peer) != peer) return false
+            val ip = try { InetAddress.getByName(peer.substringBefore('%')) }
+                catch (_: java.net.UnknownHostException) { return false }
+            if (!unicast(ip) || (ip is Inet4Address) != (':' !in peer)) return false
+            return if (ip !is Inet4Address && ip.isLinkLocalAddress)
+                (peer.substringAfter('%', "").toIntOrNull() ?: 0) > 0 else '%' !in peer
+        }
+
+        /** A routed public resolver cannot identify the vehicle. DHCP fills only a missing IPv4 family. */
+        fun hotspotHosts(gateways: List<InetAddress>, dns: List<InetAddress>, dhcp: Inet4Address?,
+                         onLink: (String) -> Boolean): Set<String> {
+            fun usable(address: InetAddress): String? = address.hostAddress?.takeIf { unicast(address) && onLink(it) }
+            val hosts = (gateways + dns).mapNotNullTo(linkedSetOf(), ::usable)
+            if (hosts.none { ':' !in it } && dhcp != null) usable(dhcp)?.let(hosts::add)
+            return hosts
+        }
+
+        /** The receiver's own live PTR/SRV/A or AAAA proof never authorizes sibling addresses. */
         fun endpoint(credentials: CarPlayEndpoint, service: AirplayServiceProbe.Endpoint,
-                     hotspotHosts: Set<String>, policy: ResponderPolicy = ResponderPolicy.HOTSPOT_ONLY): CarPlayEndpoint? {
-            if (service.port !in 1..65535 ||
-                !service.instance.trimEnd('.').equals("carplay._airplay._tcp.local", ignoreCase = true)) return null
+                     hotspotHosts: Set<String>, policy: ResponderPolicy = ResponderPolicy.HOTSPOT_ONLY,
+                     report: (String) -> Unit = {}): CarPlayEndpoint? {
+            fun reject(reason: String): CarPlayEndpoint? { report(reason); return null }
+            if (service.port !in 1..65535) return reject("invalid_port")
+            if (!service.instance.trimEnd('.').equals("carplay._airplay._tcp.local", ignoreCase = true))
+                return reject("other_instance")
             if (policy == ResponderPolicy.WIRELESS_BOX && service.directResponder != null) {
                 val peer = service.directResponder
                 if (peer != service.host || peer !in service.addresses || ':' in peer ||
-                    EndpointScope.invitationHost(peer) != peer) return null
+                    EndpointScope.invitationHost(peer) != peer) return reject("sender_mismatch")
+                report("verified_sender")
                 return boundEndpoint(credentials, service.port, listOf(peer))
             }
             val hosts = service.addresses.filter { address ->
-                if (hotspotHosts.isEmpty()) policy == ResponderPolicy.MISSING_HOTSPOT_HOSTS && service.directResponder == address
-                else hotspotHosts.any { EndpointScope.sameAddressOnNetwork(it, address) }
+                hotspotHosts.any { EndpointScope.sameAddressOnNetwork(it, address) }
             }.distinctBy(EndpointScope::addressKey)
-            if (hosts.isEmpty()) return null
-            return boundEndpoint(credentials, service.port, hosts)
+            if (hosts.isNotEmpty()) {
+                report("hotspot_match")
+                return boundEndpoint(credentials, service.port, hosts)
+            }
+            if (policy != ResponderPolicy.MISSING_FAMILY) return reject("no_hotspot_match")
+            if (!eligible(credentials)) return reject("stale_credentials")
+            val peer = service.directResponder ?: return reject("missing_sender_proof")
+            if (peer != service.host || peer !in service.addresses || service.targetHost.isBlank() ||
+                !validSender(peer)) return reject("sender_mismatch")
+            if (hotspotHosts.any { (':' in it) == (':' in peer) }) return reject("family_host_mismatch")
+            report("verified_sender")
+            return boundEndpoint(credentials, service.port, listOf(peer))
         }
 
         fun gatewayEndpoint(credentials: CarPlayEndpoint, gateway: Inet4Address, port: Int): CarPlayEndpoint? {

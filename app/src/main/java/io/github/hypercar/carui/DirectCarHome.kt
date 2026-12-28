@@ -6,7 +6,7 @@ import android.graphics.Canvas
 import android.graphics.HardwareRenderer
 import android.graphics.RenderNode
 import android.hardware.display.DisplayManager
-import android.os.IBinder
+import android.os.Build
 import android.view.ContextThemeWrapper
 import android.view.Display
 import android.view.Surface
@@ -14,6 +14,7 @@ import android.view.SurfaceControlViewHost
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.FrameLayout
+import android.window.InputTransferToken
 import androidx.activity.setViewTreeOnBackPressedDispatcherOwner
 import androidx.compose.runtime.Recomposer
 import androidx.compose.ui.platform.AndroidUiDispatcher
@@ -24,6 +25,7 @@ import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import io.github.hypercar.R
+import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.session.HyperCarRepo
 import kotlinx.coroutines.launch
 
@@ -49,7 +51,6 @@ internal fun homeDrawResult(flags: Int): HomeDrawResult = when {
  * Its surface package is never placed in a phone window. Record the tree once, straight
  * into the encoder, leaving MapPreview's original texture available to the cluster.
  */
-@Suppress("DEPRECATION")
 internal class DirectCarHome(private val surface: Surface, @Volatile private var display: Display) : LocalHomeOutput, ViewTreeObserver.OnPreDrawListener {
     val clockId: Int? get() = display.takeIf { active && it.isValid }?.displayId
     override val displayId get() = OUTPUT_ID
@@ -74,7 +75,7 @@ internal class DirectCarHome(private val surface: Surface, @Volatile private var
         return ContextThemeWrapper(app.createDisplayContext(clock).createConfigurationContext(config), R.style.Theme_HyperCar)
     }
 
-    fun mount(app: Context, width: Int, height: Int, dpi: Int) {
+    fun mount(app: Context, width: Int, height: Int, dpi: Int, trace: MainScreenFirstFrame?) {
         val context = hostContext(app, display, width, height, dpi)
         owners.restore(null)
         val window = CarHomeWindow(context, null, OUTPUT_ID)
@@ -88,7 +89,9 @@ internal class DirectCarHome(private val surface: Surface, @Volatile private var
         }
         scene.setPosition(0, 0, width, height)
         renderer.setContentRoot(scene)
+        trace?.log("direct_surface", "canvas=${width}x$height valid=${surface.isValid}")
         renderer.setSurface(surface)
+        trace?.log("direct_host", "clockDisplay=${display.displayId}")
         attachHost(context, window, width, height)
         owners.lifecycle.currentState = Lifecycle.State.RESUMED
         active = true
@@ -97,6 +100,7 @@ internal class DirectCarHome(private val surface: Surface, @Volatile private var
     }
 
     private fun attachHost(context: Context, window: CarHomeWindow, width: Int, height: Int) {
+        check(Build.VERSION.SDK_INT >= 35) { "Direct home requires Android 15" }
         val container = object : FrameLayout(context) {
             // The host has no visible parent. Draw its child only in the encoder pass.
             override fun dispatchDraw(canvas: Canvas) = Unit
@@ -107,7 +111,8 @@ internal class DirectCarHome(private val surface: Surface, @Volatile private var
         container.setViewTreeSavedStateRegistryOwner(owners)
         container.addView(window.root, FrameLayout.LayoutParams(-1, -1))
         container.viewTreeObserver.addOnPreDrawListener(this)
-        val attached = SurfaceControlViewHost(context, display, null as IBinder?)
+        // Offscreen: no embedding SurfaceView to supply a token. CarUiCaster routes input.
+        val attached = SurfaceControlViewHost(context, display, null as InputTransferToken?)
         host = attached
         attached.setView(container, width, height)
     }

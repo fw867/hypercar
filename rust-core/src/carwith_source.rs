@@ -284,6 +284,11 @@ pub(crate) fn prepare(owner:u64,cfg:&EngineConfig, system_canvas:Option<crate::c
         })
 }
 
+pub(crate) fn honor_splash(owner: u64, ticket: u64) -> u64 {
+    SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
+        .map_or(0, |source| source.stop.honor_splash(ticket))
+}
+
 pub(crate) fn reopen_ticket_is_current(owner: u64, ticket: u64) -> bool {
     SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
         .is_some_and(|source| source.stop.reopen_ticket_is_current(ticket))

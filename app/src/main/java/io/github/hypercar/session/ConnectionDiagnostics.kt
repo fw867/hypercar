@@ -2,6 +2,7 @@ package io.github.hypercar.session
 
 import io.github.hypercar.iap2.RfcommStamp
 import io.github.hypercar.iap2.BluetoothStep
+import io.github.hypercar.core.PipelineDiagnostics
 
 internal enum class InstrumentEvent {
     CarPlus, CarLife, Fallback, SessionTitle, LyricsEnabled, Lyric, WifiStart, WifiWritten, BtStart, BtWritten
@@ -160,7 +161,31 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
             "event_rtsp=${rtsp ?: "unknown"} event_open_ms=${opened ?: "unknown"} event_close_ms=${closed ?: "unknown"} " +
             "event_close=[${closeReason ?: "unknown"}]"
 
-        fun summary() = clockAndEvent() + instrumentSummary() +
+        var id9Disconnect = ""
+        // Capture evidence at the control-channel boundary, before late source and SETUP callbacks.
+        fun recordId9End(end: MediaEvent, pipeline: PipelineDiagnostics?) {
+            val rtsp = end.detail.substringBefore(' ')
+            fun event(kind: String) = mediaKeyEvents[kind]?.takeIf { it.at <= end.at }
+            fun stream(kind: String) = event("latest_$kind")?.takeIf { it.detail.substringBefore(' ') == rtsp }
+            fun MediaEvent.round() = detail.substringAfter(" round=", "").substringBefore(' ').toLongOrNull()
+            val channels = event("source_channels_ready")
+            val round = channels?.round()
+            val sync = round?.let { event("source_video_sync")?.round() == it }
+            val offer = stream("media_setup_offer")
+            val ready = stream("media_setup_ready")?.takeIf { offer == null || it.at >= offer.at }
+            val setup = when {
+                ready != null -> "ready"
+                offer != null -> "unconfirmed"
+                else -> "unknown"
+            }
+            fun since(event: MediaEvent?) = event?.let { "${end.at - it.at}ms" } ?: "unknown"
+            id9Disconnect = " id9_disconnect=[round=${round ?: "unknown"} sync=${sync ?: "unknown"} " +
+                "setup=$setup offer_to_end=${since(offer)} channels_to_end=${since(channels)} " +
+                "record=${pipeline?.recordAccepted ?: "unknown"} wifi_iap2=${pipeline?.wifiIap2 ?: "unknown"} " +
+                "video_written=${pipeline?.writtenFrames ?: "unknown"} ${end.detail}]"
+        }
+
+        fun summary() = clockAndEvent() + instrumentSummary() + id9Disconnect +
             " video_tcp=[${tcp ?: "unknown"}]" + reentrySummary() + linkTimeline() + mediaTimeline()
 
         fun reentrySummary() = " rfcomm_reentry_ms=${reentry ?: "unknown"}"
@@ -177,7 +202,9 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
                     "${it.at}ms ${it.kind} ${it.detail}"
                 }
     }
-    private data class MediaEvent(val at: Long, val kind: String, val detail: String)
+    private data class MediaEvent(val at: Long, val kind: String, val detail: String) {
+        val setupFormat get() = detail.substringBefore(" audioLatencyMs=").substringBefore(" controlPortPresent=")
+    }
     private data class KeyframeRequest(val connection: ULong, val sequence: ULong)
     private val keyframeIdentity = Regex("""\bconn=(\d+) request=(\d+)\b""")
     private val keyframeEvents = setOf("keyframe_request", "keyframe_source_sync", "keyframe_sender_sync",
@@ -299,8 +326,9 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         return count == 1 || count % 60 == 0
     }
 
-    @Synchronized internal fun mediaEvent(id: Long, engine: Long, line: String): Boolean {
-        val t = history.find { it.id == id }?.transport?.takeIf { it.engine == engine } ?: return false
+    @Synchronized internal fun mediaEvent(id: Long, engine: Long, line: String, pipeline: PipelineDiagnostics? = null): Boolean {
+        val attempt = history.find { it.id == id } ?: return false
+        val t = attempt.transport?.takeIf { it.engine == engine } ?: return false
         val parts = line.removePrefix("MEDIA-TIMELINE: ").split(' ', limit = 3)
         if (parts.size != 3) return false
         val at = parts[0].toLongOrNull()?.takeIf { it >= t.anchorUptime } ?: return false
@@ -309,7 +337,20 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         // Pin the initial offer and the first usable stream separately (e.g. PCM → AAC fallback).
         if (kind == "media_setup_offer" || kind == "media_setup_ready") {
             if (history.lastOrNull()?.let { it.id == id && it.ended == null } != true ||
-                id <= clearedThrough || t.mediaKeyEvents.containsKey(kind)) return false
+                id <= clearedThrough) return false
+            if (attempt.profile.substringBefore(' ') == "bmw_id9") {
+                if ((t.mediaKeyEvents["latest_$kind"]?.at ?: -1L) > at) return false
+                if (kind == "media_setup_offer") {
+                    t.mediaKeyEvents.remove("latest_media_setup_ready")
+                    t.mediaKeyEvents["latest_media_setup_offer"] = event
+                } else {
+                    // trace_main_setup emits RTSP, type and format before latency and negotiated flags.
+                    // A late reply may still belong in the timeline, but cannot confirm a different offer.
+                    val offer = t.mediaKeyEvents["latest_media_setup_offer"]
+                    if (offer == null || at >= offer.at && event.setupFormat == offer.setupFormat)
+                        t.mediaKeyEvents["latest_media_setup_ready"] = event
+                }
+            } else if (t.mediaKeyEvents.containsKey(kind)) return false
         }
         if (kind in keyframeEvents) {
             keyframeIdentity.find(event.detail)?.destructured?.let { (conn, seq) ->
@@ -320,7 +361,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         }
         val persist = when (kind) {
             "media_setup_offer", "media_setup_ready" -> {
-                t.mediaKeyEvents[kind] = event
+                t.mediaKeyEvents.putIfAbsent(kind, event)
                 true
             }
             "first_video_written", "hid_touch_in" -> {
@@ -329,6 +370,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
                     t.mediaKeyEvents.putIfAbsent("first_mapped_touch", event) == null
                 first || firstMapped
             }
+            "source_channels_ready", "source_splash_retry",
             "source_video_packet", "source_video_sync", "source_video_reset", "source_round_end" -> {
                 if (parts[2].substringBefore(' ') != "source_attempt=$id") return false
                 if ((t.mediaKeyEvents[kind]?.at ?: -1L) > at) return false
@@ -336,6 +378,10 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
                 true
             }
             "control_read_end", "feedback_timeout", "feedback_error" -> {
+                if (kind == "control_read_end" && attempt.profile.substringBefore(' ') == "bmw_id9") {
+                    if ((t.mediaKeyEvents["last_$kind"]?.at ?: -1L) > at) return false
+                    t.recordId9End(event, pipeline)
+                }
                 t.mediaKeyEvents.putIfAbsent("first_$kind", event)
                 t.mediaKeyEvents["last_$kind"] = event
                 true
@@ -366,7 +412,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
             } ?: continue
             val key = "$mediaProcess/${attempt.id}/${transport.engine}"
             put(key, "ATTEMPT#${attempt.id} process=$mediaProcess engine=${transport.engine} profile=${attempt.profile} " +
-                "outcome=${attempt.outcome} ${transport.clockAndEvent()}${transport.reentrySummary()}" +
+                "outcome=${attempt.outcome} ${transport.clockAndEvent()}${transport.reentrySummary()}${transport.id9Disconnect}" +
                 "${transport.instrumentSummary()}${transport.linkTimeline()}${transport.mediaTimeline()} reason=${attempt.reason}")
         }
     }

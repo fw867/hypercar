@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -65,6 +66,7 @@ object CarUiCaster {
     @Volatile private var displayId = -1
     private var shellHomeDisplayId = -1
     @Volatile private var privateHome: LocalHomeOutput? = null
+    private val directStartup = AtomicReference<HomeRenderGuard?>()
     private val themes = SessionTheme()
     internal val activeDesktop get() = themes.active
     private var privateFallbackTicket = -1L
@@ -424,6 +426,7 @@ object CarUiCaster {
                     previous = state
                 }
                 val activityState = "$lockState $homeState"
+                val startup = directStartup.get()
                 val map = MapPreview.diagnosticDisplay()
                 val output = MapPreview.currentProjectionOutput()
                 output?.cardFirstFrame?.let { probe ->
@@ -434,6 +437,19 @@ object CarUiCaster {
                 val activityKey = "$id $mainAlive $activityState map=${map?.id} $mapState"
                 val uptime = SystemClock.uptimeMillis()
                 if (!active()) break
+                if (startup != null) {
+                    // Fullscreen draws through its own overlay, not the direct home's TextureView.
+                    val attached = output?.takeIf {
+                        it.mode == MapPresentation.CARD && !MapController.mapActive &&
+                            it.display.ticket == ticket && it.display === map && userService != null &&
+                            it.display.owner === userService && (privateHome as? DirectCarHome)?.clockId == it.display.id
+                    }
+                    val frame = attached?.let { MapPreview.lastCardFrameAtMs() }
+                    if (startup === directStartup.get() && active() && output === MapPreview.currentProjectionOutput() &&
+                        startup.observeMap(SystemClock.uptimeMillis(), attached, attached?.attachedAt, frame)) {
+                        directStartup.compareAndSet(startup, null)
+                    }
+                }
                 val unlocked = phoneUnlocked()
                 val cycle = MapController.screenCycle
                 val observedCycle = if (previousUnlocked?.let { it != unlocked } == true && cycle == observedScreenCycle) {
@@ -1003,13 +1019,24 @@ object CarUiCaster {
         MapPreview.init(context)
         MapPreview.prepareProjection(ticket, trace, boundService)
         displayService = boundService
-        // Independent receivers keep their own output transport. Both render
-        // paths use the same home composition and the same session theme.
-        val clockDisplay = if (independentFrameSink == null && privateFallbackTicket != ticket && current())
+        // Choose before reserving a map clock. Browser/Yadea keep their own output transport.
+        val guard = HomeRenderGuard.create(context) { detail ->
+            HyperCarRepo.log("CARUI-RENDER: attempt=$attempt projection=$ticket sdk=${Build.VERSION.SDK_INT} $detail")
+        }
+        val mode = withContext(Dispatchers.IO) {
+            guard.select(Build.VERSION.SDK_INT, independentFrameSink != null, privateFallbackTicket == ticket)
+        }
+        trace?.log("home_render", "mode=$mode sdk=${Build.VERSION.SDK_INT}")
+        val clockDisplay = if (mode == HomeRenderGuard.Mode.DIRECT && current())
             MapPreview.desktopClockDisplay(ticket, boundService)?.let { id ->
                 context.getSystemService(DisplayManager::class.java)?.getDisplay(id)
             } else null
-        val direct = clockDisplay != null && current() && startDirectHome(context, c, surface, clockDisplay, current)
+        val direct = clockDisplay != null && current() && withContext(Dispatchers.IO) {
+            guard.startDirect(SystemClock.uptimeMillis()) {
+                startDirectHome(context, c, surface, clockDisplay, trace, current)
+            }.also { if (it) directStartup.set(guard) }
+        }
+        trace?.log("home_output", "direct=$direct clockDisplay=${clockDisplay?.displayId}")
         val created = if (direct || !current()) "none" else
             SpikeShell.createDisplay(null, width, height, DPI, 0, "hypercar-d1", boundService)
         shellHomeDisplayId = if (direct) -1 else homeId(created)
@@ -1055,7 +1082,8 @@ object CarUiCaster {
     }
 
     private suspend fun startDirectHome(
-        context: Context, encoder: SpikeCaster, surface: android.view.Surface, clockDisplay: Display, current: () -> Boolean,
+        context: Context, encoder: SpikeCaster, surface: android.view.Surface, clockDisplay: Display,
+        trace: MainScreenFirstFrame?, current: () -> Boolean,
     ): Boolean {
         encoder.setPushing(false)
         val before = encoder.encodedFrameCount
@@ -1064,11 +1092,13 @@ object CarUiCaster {
         try {
             withContext(Dispatchers.Main.immediate) {
                 if (current()) {
+                    trace?.log("direct_create", "clockDisplay=${clockDisplay.displayId}")
                     val home = DirectCarHome(surface, clockDisplay)
                     mounted = home
                     privateHome = home
                     displayId = home.displayId
-                    home.mount(context.applicationContext, width, height, DPI)
+                    home.mount(context.applicationContext, width, height, DPI, trace)
+                    trace?.log("direct_mounted", "waiting for drawn and encoded frame")
                 }
             }
             val home = mounted ?: return false
@@ -1076,16 +1106,14 @@ object CarUiCaster {
                     current = { current() && home.active },
                     drawn = { home.hasDrawn },
                     encoded = { encoder.encodedFrameCount > before },
-                ) || !current()) return false
+                ) || !current()) {
+                trace?.log("direct_not_ready", "active=${home.active} drawn=${home.hasDrawn} encoded=${encoder.encodedFrameCount > before}")
+                return false
+            }
             encoder.setPushing(true)
             encoder.requestSyncFrame()
             accepted = true
             return true
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            HyperCarRepo.log("CARUI: direct home unavailable $e")
-            return false
         } finally {
             if (!accepted) {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
@@ -1341,6 +1369,9 @@ object CarUiCaster {
         preserveAudioRecovery: Boolean = false,
         mapStopped: Boolean = false,
     ) {
+        directStartup.getAndSet(null)?.let { startup ->
+            withContext(NonCancellable + Dispatchers.IO) { startup.finish() }
+        }
         if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
         if (!running && displayId < 0 && caster == null) return
         // Await surface detachment before destroying encoders; keep the map/navigation alive.

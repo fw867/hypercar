@@ -360,12 +360,20 @@ struct ReopenRequest {
 
 #[derive(Default)]
 struct SourceEntryReopen {
+    honor_splash: Option<HonorSplash>,
+    honor_retried: bool,
     sequence: u64,
     request: Option<ReopenRequest>,
     startup_submitted: bool,
     manager_submitted: bool,
     native_canvas_submitted: bool,
     video: Option<watch::Receiver<VideoSync>>,
+}
+
+struct HonorSplash {
+    ticket: u64,
+    revision: u64,
+    retry: tokio::sync::oneshot::Sender<u64>,
 }
 
 /// Retirement persists across the gaps between the timer, the JNI callback and each dial.
@@ -510,8 +518,38 @@ impl DialStop {
         }
     }
 
+    // The socket round, not the lifetime of the Android connection, owns this sender.
+    fn arm_honor_splash(&self, honor: bool) -> Option<tokio::sync::oneshot::Receiver<u64>> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if !honor || !self.system_first_frame_reset { return None; }
+        let mut entry = self.reopen.lock();
+        if entry.honor_retried || self.is_retired() { return None; }
+        let (retry, receiver) = tokio::sync::oneshot::channel();
+        entry.honor_splash = Some(HonorSplash {
+            ticket: NEXT.fetch_add(1, Ordering::Relaxed),
+            revision: self.screen_revision.load(Ordering::Acquire),
+            retry,
+        });
+        Some(receiver)
+    }
+
+    // Zero reads a ticket, nonzero consumes that exact ticket after Android's last window check.
+    pub(crate) fn honor_splash(&self, ticket: u64) -> u64 {
+        let mut entry = self.reopen.lock();
+        let Some(probe) = entry.honor_splash.as_ref() else { return 0; };
+        if self.is_retired() || !Self::has_ready_video(entry.video.as_ref()) ||
+            self.screen_revision.load(Ordering::Acquire) != probe.revision { return 0; }
+        if ticket == 0 { return probe.ticket; }
+        if ticket != probe.ticket { return 0; }
+        let Some(probe) = entry.honor_splash.take() else { return 0; };
+        if probe.retry.send(probe.revision).is_err() { return 0; }
+        entry.honor_retried = true;
+        ticket
+    }
+
     fn retire_reopen_video(&self) {
         let mut entry = self.reopen.lock();
+        entry.honor_splash = None;
         if Self::has_ready_video(entry.video.as_ref()) {
             entry.request = None;
             // A cold-start refusal may have been ineligible on Android. After
@@ -985,6 +1023,10 @@ impl CarLifeHub {
                     Some(sync)
                 } else { None };
                 stop.track_reopen_video(video_sync_received.as_ref());
+                let splash = stop.arm_honor_splash(honor_recovery);
+                if stop.system_first_frame_reset {
+                    source_trace(&stop, "source_channels_ready", &format!("round={round_number} mode={:?}", config.dialect));
+                }
                 let protocol_progress = round.protocol_progress.clone();
                 let video_start_written = round.video_start_written.clone();
                 let state = session::Shared::new(Mutex::new(round));
@@ -1033,6 +1075,13 @@ impl CarLifeHub {
                     _=stop.cancelled()=>{children.shutdown().await; return;},
                     result=session::run(cmd,events_task.clone(),size.clone(),requested.clone(),config.clone(),state.clone(),reset_request.clone(),can_reopen_display && !automatic)=>(result, RoundEnd::Command),
                     _=children.join_next()=>(Err("secondary channel ended".into()), RoundEnd::Transport),
+                    Some(()) = async {
+                        let revision = splash?.await.ok()?;
+                        (revision == stop.screen_revision.load(Ordering::Acquire)).then_some(())
+                    } => {
+                        source_trace(&stop, "source_splash_retry", &format!("round={round_number}"));
+                        (Err("confirmed HONOR splash; retry local channels once".into()), RoundEnd::Transport)
+                    },
                     _=native_canvas_deadline(native_canvas.as_ref()) =>
                         (Err("CarWith native canvas not confirmed".into()), RoundEnd::VideoStartup),
                     _=video_start_deadline(video_start_written, video_sync_received.clone(),
@@ -2202,6 +2251,52 @@ fn read_varint(bytes: &[u8]) -> (Option<u64>, usize) {
 }
 
 // ---------------------------------------------------------------- CTRL 通道
+
+#[cfg(test)]
+mod honor_splash_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_current_honor_id9_video_round_can_reconnect_once() {
+        let stop = DialStop::after_receiver_display().with_first_frame_policy(true, "bmw_id9");
+        let sync = watch::Sender::new(VideoSync::Waiting);
+        stop.track_reopen_video(Some(&sync));
+        assert!(stop.arm_honor_splash(false).is_none());
+        let _old = stop.arm_honor_splash(true).unwrap();
+        assert_eq!(stop.honor_splash(0), 0);
+        sync.send_replace(VideoSync::Ready);
+        let old = stop.honor_splash(0);
+        assert_ne!(old, 0);
+        stop.retire_reopen_video();
+        stop.track_reopen_video(Some(&sync));
+        let mut rx = stop.arm_honor_splash(true).unwrap();
+        let token = stop.honor_splash(0);
+        assert_ne!(token, old);
+        assert_eq!(stop.honor_splash(old), 0);
+        assert_eq!(stop.honor_splash(token), token);
+        assert_eq!(stop.honor_splash(token), 0);
+        assert!(rx.try_recv().is_ok());
+        stop.retire_reopen_video();
+        assert!(stop.arm_honor_splash(true).is_none());
+    }
+
+    #[test]
+    fn screen_return_or_shutdown_invalidates_splash_evidence() {
+        for (system, profile) in [(true, "bmw_id85"), (false, "bmw_id9")] {
+            assert!(DialStop::after_receiver_display().with_first_frame_policy(system, profile)
+                .arm_honor_splash(true).is_none());
+        }
+        for cancel in [true, false] {
+            let stop = DialStop::after_receiver_display().with_first_frame_policy(true, "bmw_id9");
+            let sync = watch::Sender::new(VideoSync::Ready);
+            stop.track_reopen_video(Some(&sync));
+            let _rx = stop.arm_honor_splash(true).unwrap();
+            let ticket = stop.honor_splash(0);
+            if cancel { stop.cancel(); } else { stop.screen_revision.fetch_add(1, Ordering::Release); }
+            assert_eq!(stop.honor_splash(ticket), 0);
+        }
+    }
+}
 
 #[cfg(test)]
 mod input_lease_tests {

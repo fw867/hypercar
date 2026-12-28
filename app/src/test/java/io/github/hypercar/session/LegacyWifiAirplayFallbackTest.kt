@@ -23,6 +23,83 @@ class LegacyWifiAirplayFallbackTest {
         legacyWifiConfiguration = true,
     )
 
+    @Test fun onlyOnLinkHostsCountAndDhcpFillsJustTheMissingIpv4Family() {
+        val v6 = InetAddress.getByName("fe80::1")
+        val v4 = InetAddress.getByName("172.16.222.97") as Inet4Address
+        val dhcp = InetAddress.getByName("172.16.222.99") as Inet4Address
+        val resolvers = listOf("0.0.0.0", "::", "127.0.0.1", "224.0.0.251", "8.8.8.8").map(InetAddress::getByName)
+        fun known(extra: List<InetAddress>, server: Inet4Address?) =
+            LegacyWifiAirplayFallback.hotspotHosts(listOf(v6), resolvers + extra, server) { it != "8.8.8.8" }
+        assertEquals(setOf(v6.hostAddress), known(emptyList(), null))
+        assertEquals(setOf(v6.hostAddress, dhcp.hostAddress), known(emptyList(), dhcp))
+        assertEquals(setOf(v6.hostAddress, v4.hostAddress), known(listOf(v4), dhcp))
+    }
+
+    @Test fun ipv6GatewayDoesNotMaskTheCarPlayIpv4SenderFrom527() {
+        val host = "172.16.222.97"
+        val service = AirplayServiceProbe.Endpoint(host, 7000, "carplay._airplay._tcp.local", null,
+            "mgu.local", listOf(host, "172.16.222.98"), directResponder = host)
+        val known = setOf("fe80::1%wlan0")
+        for (profile in listOf("bmw_id85", "bmw_id9", "bmw_id6", "generic")) {
+            val policy = LegacyWifiAirplayFallback.ResponderPolicy.forProfile(profile)
+            fun select(candidate: AirplayServiceProbe.Endpoint) =
+                LegacyWifiAirplayFallback.endpoint(credentials, candidate, known, policy)
+            val selected = checkNotNull(select(service)) { profile }
+            assertEquals(listOf(host), selected.ipAddresses)
+            assertEquals(7000, selected.airPlayPort)
+            assertNull(selected.verifiedAirplayEndpoint("another", 22) { true })
+            assertNull(selected.verifiedAirplayEndpoint(credentials.ssid, 22) { false })
+            assertNotNull(selected.verifiedAirplayEndpoint(credentials.ssid, 22) { it == host })
+            assertNull(selected.verifiedAirplayEndpoint(credentials.ssid, 23) { true })
+            assertNull(select(service.copy(directResponder = null)))
+            assertNull(select(service.copy(host = "172.16.222.98")))
+            assertNull(select(service.copy(addresses = listOf("172.16.222.98"))))
+            assertNull(select(service.copy(targetHost = "")))
+            assertNull(select(service.copy(port = 0)))
+            assertNull(select(service.copy(instance = "speaker._airplay._tcp.local")))
+            assertNull(LegacyWifiAirplayFallback.endpoint(credentials, service, known + "172.16.222.99", policy))
+        }
+    }
+
+    @Test fun selfReportedRouteRequiresFreshCredentialsAndDoesNotEnableDedicatedDiscovery() {
+        val host = "172.16.222.97"
+        val service = AirplayServiceProbe.Endpoint(host, 7000, "carplay._airplay._tcp.local", null,
+            "mgu.local", directResponder = host)
+        val reasons = mutableListOf<String>()
+        fun select(profile: String, ip: String = host, source: CarPlayEndpoint = credentials) =
+            LegacyWifiAirplayFallback.endpoint(source, service.copy(host = ip, addresses = listOf(ip), directResponder = ip),
+                emptySet(), LegacyWifiAirplayFallback.ResponderPolicy.forProfile(profile)) { reasons += it }
+        for (profile in listOf(HeadUnitProfiles.AUDI_MIB3.id, HeadUnitProfiles.CHERY_H3_ID)) {
+            assertNull(select(profile))
+            assertEquals("no_hotspot_match", reasons.last())
+        }
+        for (invalid in listOf("::", "0.0.0.0", "::1", "127.0.0.1", "224.0.0.251", "ff02::fb",
+            "255.255.255.255", "receiver.local", "::ffff:172.16.222.97", "fe80::42")) {
+            assertNull(invalid, select("generic", invalid))
+        }
+        assertNull(select("generic", source = credentials.copy(legacyWifiConfiguration = false)))
+        assertNull(select("generic", source = credentials.copy(sourceGeneration = null)))
+        assertNotNull(select("generic"))
+        assertEquals("verified_sender", reasons.last())
+        checkNotNull(credentials.sourceGeneration).retire()
+        assertNull(select("generic"))
+        assertEquals("stale_credentials", reasons.last())
+    }
+
+    @Test fun ipv4HostDoesNotMaskAnIndependentlyProvenIpv6Responder() {
+        val policy = LegacyWifiAirplayFallback.ResponderPolicy.forProfile("generic")
+        val v6 = "fe80::42%17"
+        val service = AirplayServiceProbe.Endpoint(v6, 7010, "carplay._airplay._tcp.local", null,
+            "car.local", listOf(v6, "fe80::43%17"), directResponder = v6)
+        val known = setOf("172.16.222.97")
+        fun select(hosts: Set<String>, endpoint: AirplayServiceProbe.Endpoint = service) =
+            LegacyWifiAirplayFallback.endpoint(credentials, endpoint, hosts, policy)
+        assertEquals(listOf(v6), select(known)?.ipAddresses)
+        assertNull(select(known + "fe80::99"))
+        assertNull(select(known, service.copy(directResponder = "fe80::42%18")))
+        assertNull(select(known, service.copy(directResponder = null)))
+    }
+
     @Test fun onlyBoxMayUseProvenResponderDifferentFromGatewayAndDns() {
         val peer = "192.168.50.2"
         val service = AirplayServiceProbe.Endpoint(peer, 5000, "carplay._airplay._tcp.local.", null,
@@ -30,7 +107,7 @@ class LegacyWifiAirplayFallbackTest {
         val known = setOf("192.168.50.1", "192.168.50.254")
         fun select(profile: String, hosts: Set<String>, candidate: AirplayServiceProbe.Endpoint = service) =
             LegacyWifiAirplayFallback.endpoint(credentials, candidate, hosts,
-                LegacyWifiAirplayFallback.ResponderPolicy.forProfile(profile, hosts.isNotEmpty()))
+                LegacyWifiAirplayFallback.ResponderPolicy.forProfile(profile))
         for (profile in listOf("bmw_id85", "bmw_id9", "bmw_id6", "audi_mib3", "generic")) {
             assertNull(select(profile, known))
             assertEquals(5000, select(profile, setOf(peer))?.airPlayPort)
@@ -62,7 +139,7 @@ class LegacyWifiAirplayFallbackTest {
         assertNull(selected.verifiedAirplayEndpoint(credentials.ssid, 21) { true })
     }
 
-    @Test fun boxDefersToPendingCtrlAckAtGraceAndDialBoundariesAndSpendsOneAttempt() {
+    @Test fun legacyDiscoveryDefersToPendingCtrlAckAtGraceAndDialBoundariesAndSpendsOneAttempt() {
         val inbox = CtrlInvitationInbox<Int, String, String> { _, _ -> }
         val epoch = checkNotNull(inbox.select(21))
         val discovery = LegacyWifiAirplayFallback<Int>()
@@ -91,7 +168,7 @@ class LegacyWifiAirplayFallbackTest {
             "car.local", listOf("172.16.222.98", host), directResponder = host)
         fun select(candidate: AirplayServiceProbe.Endpoint, known: Set<String> = emptySet()) =
             LegacyWifiAirplayFallback.endpoint(credentials, candidate, known,
-                LegacyWifiAirplayFallback.ResponderPolicy.forProfile("bmw_id85", false))
+                LegacyWifiAirplayFallback.ResponderPolicy.forProfile("bmw_id85"))
         assertNull(LegacyWifiAirplayFallback.endpoint(credentials, service, emptySet()))
         assertNull(select(service.copy(directResponder = null)))
         assertNull(select(service.copy(instance = "Speaker._airplay._tcp.local")))

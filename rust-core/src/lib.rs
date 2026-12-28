@@ -1059,6 +1059,13 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWith
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeHonorSplash(
+    _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
+) -> jlong {
+    carwith_source::honor_splash(owner as u64, ticket as u64) as jlong
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCarWithReopenCurrent(
     _env: JNIEnv, _class: JClass, owner: jlong, ticket: jlong,
 ) -> jboolean {

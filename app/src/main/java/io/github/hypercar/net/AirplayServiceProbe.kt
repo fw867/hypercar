@@ -30,6 +30,7 @@ class AirplayServiceProbe(
         continueQuery: () -> Boolean = { true },
         directIpv4Only: Boolean = false,
         preserveDirectIpv4: Boolean = false,
+        verifyByFamily: Boolean = false,
         accept: (Endpoint) -> Boolean = { true }): Endpoint? {
         var multicastLock: WifiManager.MulticastLock? = null
         try {
@@ -51,10 +52,10 @@ class AirplayServiceProbe(
             } catch (error: Exception) { log("MDNS: multicast lock unavailable: ${error.message}") }
             log("MDNS: ${if (directIpv4Only) "direct IPv4" else "dual-stack"} browse _airplay._tcp.local (if=${interfaceName ?: "default"}, ${timeoutMillis}ms)")
             val endpoint = MdnsDiscovery(log).browse(timeoutMillis,
-                open = { family -> openTransport(family, network, nif) },
+                open = { family -> openTransport(family, network, nif, verifyByFamily) },
                 startQuery = startQuery,
                 continueQuery = continueQuery, directIpv4Only = directIpv4Only,
-                preserveDirectIpv4 = preserveDirectIpv4,
+                preserveDirectIpv4 = preserveDirectIpv4, verifyByFamily = verifyByFamily,
                 accept = { accept(it.toEndpoint()) })
             return endpoint?.let {
                 log("MDNS: ✓ ${it.instance} → ${it.host}:${it.port}")
@@ -67,7 +68,7 @@ class AirplayServiceProbe(
         } finally { runCatching { multicastLock?.release() } }
     }
 
-    private fun openTransport(family: Int, network: Network?, nif: NetworkInterface?): MdnsDiscovery.Transport {
+    private fun openTransport(family: Int, network: Network?, nif: NetworkInterface?, verifyByFamily: Boolean): MdnsDiscovery.Transport {
         val socket = MulticastSocket(null)
         try {
             socket.reuseAddress = true
@@ -93,8 +94,17 @@ class AirplayServiceProbe(
                     val packet = DatagramPacket(bytes, bytes.size)
                     return try {
                         socket.receive(packet)
-                        MdnsDiscovery.Reply(bytes.copyOf(packet.length), nif?.index ?: 0,
-                            packet.address.hostAddress.takeIf { packet.port == 5353 })
+                        val sender = packet.address
+                        val scope = nif?.index ?: 0
+                        val peer = when {
+                            packet.port != 5353 -> null
+                            verifyByFamily && sender is Inet6Address && sender.isLinkLocalAddress -> {
+                                if (scope <= 0 || sender.scopeId != 0 && sender.scopeId != scope) null
+                                else Inet6Address.getByAddress(null, sender.address, scope).hostAddress
+                            }
+                            else -> sender.hostAddress
+                        }
+                        MdnsDiscovery.Reply(bytes.copyOf(packet.length), scope, peer)
                     } catch (_: SocketTimeoutException) { null }
                 }
                 override fun close() { socket.close() }
