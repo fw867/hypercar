@@ -16,6 +16,7 @@ import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.KeyEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -30,10 +31,28 @@ import io.github.hypercar.session.EngineCallbackGate
 import io.github.hypercar.shizuku.ExecResult
 import io.github.hypercar.shizuku.ShellDispatchCancelled
 import io.github.hypercar.shizuku.ShizukuTools
+import io.github.hypercar.spike.SpikeShell
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+
+internal const val APPLE_MUSIC_PACKAGE = "com.apple.android.music"
+
+// A failed release after an accepted press must not skip a second track.
+internal fun sendPlayerKey(pkg: String, send: (Int) -> Boolean): Boolean {
+    if (pkg != APPLE_MUSIC_PACKAGE) return false
+    val down = runCatching { send(KeyEvent.ACTION_DOWN) }.getOrDefault(false)
+    val up = runCatching { send(KeyEvent.ACTION_UP) }.getOrDefault(false)
+    return down || up
+}
+
+private fun MediaController.sendCardKey(code: Int): Boolean {
+    val now = SystemClock.uptimeMillis()
+    return sendPlayerKey(packageName) { action ->
+        dispatchMediaButtonEvent(KeyEvent(now, now, action, code, 0))
+    }
+}
 
 internal class ReceiverPauseTarget<P, K>(val player: P, val token: K, val generation: Long, val switchRevision: Long) {
     val playingSinceNs = System.nanoTime()
@@ -1789,11 +1808,11 @@ object MusicBridge {
         val c = controller ?: return
         if (playback?.state == PlaybackState.STATE_PLAYING) {
             manualPauseRequested = true
-            c.transportControls.pause()
+            if (!c.sendCardKey(KeyEvent.KEYCODE_MEDIA_PAUSE)) c.transportControls.pause()
         } else {
             manualPauseRequested = false
             requestPlaybackAudio("playPause")
-            c.transportControls.play()
+            if (!c.sendCardKey(KeyEvent.KEYCODE_MEDIA_PLAY)) c.transportControls.play()
         }
     }
 
@@ -1840,7 +1859,8 @@ object MusicBridge {
         c.transportControls.pause()
     }
 
-    fun next() {
+    fun next(fromCard: Boolean = false) {
+        if (fromCard && controller?.sendCardKey(KeyEvent.KEYCODE_MEDIA_NEXT) == true) return
         controller?.transportControls?.skipToNext()
     }
 
@@ -2182,14 +2202,24 @@ object MusicBridge {
         }.onFailure { HyperCarRepo.log("MEDIA-KEY: 派发失败 usage=0x${usage.toString(16)}: ${it.message}") }
     }
 
-    fun previous() {
+    fun previous(fromCard: Boolean = false) {
+        if (fromCard && controller?.sendCardKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS) == true) return
         controller?.transportControls?.skipToPrevious()
     }
 
     internal fun seekFromLyrics(session: Long, track: Long, fraction: Float) = onMusicThread {
         if (!musicDisplayConnected || !CarUiCaster.running || session != sessionGeneration) return@onMusicThread
         val position = _state.value.lyricSeekPosition(session, track, fraction) ?: return@onMusicThread
-        runCatching { controller?.transportControls?.seekTo(position) }
+        val target = controller ?: return@onMusicThread
+        runCatching {
+            if (target.packageName == APPLE_MUSIC_PACKAGE) {
+                val id = metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+                // A rejected seek may belong to the previous track. Only fall back if unbound.
+                if (!id.isNullOrBlank() && SpikeShell.seekAppleMusic(target.sessionToken, id, position) != null)
+                    return@runCatching
+            }
+            target.transportControls.seekTo(position)
+        }
     }
 
     internal fun seekFromCar(positionMs: Long, track: io.github.hypercar.iap2.Iap2NowPlayingTrack, current: () -> Boolean) =

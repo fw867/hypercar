@@ -104,6 +104,9 @@ object SpikeShell {
 
     fun isConnected(): Boolean = userServiceBinder != null
 
+    internal fun seekAppleMusic(token: android.media.session.MediaSession.Token, mediaId: String, positionMs: Long) =
+        currentBinding()?.service?.seekAppleMusic(token, mediaId, positionMs)
+
     internal fun divertedPlaybackCounts(strict: Boolean): IntArray? {
         val bound = currentBinding() ?: return null
         return runCatching {
@@ -470,7 +473,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 47)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 48)
         }
         SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
         // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the
