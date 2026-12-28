@@ -952,6 +952,27 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         finally { android.os.Binder.restoreCallingIdentity(token) }
     }
 
+    override fun readCarWithBaiduGuidance(owner: IBinder, identity: Array<String>?): String? {
+        val ctx = appContext ?: return null
+        if (ctx.packageName != BuildConfig.APPLICATION_ID || android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
+            Process.myUid() != 2000 && Process.myUid() != 0) return null
+        val source = io.github.hypercar.core.CarWithMapIdentity.parse(identity)
+            ?.takeIf { it.xiaomiBaidu && it.verifiedXiaomiHost() && it.surfaceKey != null } ?: return null
+        val deadline = SystemClock.elapsedRealtime() + 900L
+        val token = android.os.Binder.clearCallingIdentity()
+        return try {
+            inspection.map { allowed ->
+                fun live() = allowed() && owner.isBinderAlive && !callAudioLifetime.stopping &&
+                    SystemClock.elapsedRealtime() < deadline
+                fun target() = live() && ShellCarWithMap.matchesWindow(ctx, source) && live()
+                if (!target()) return@map null
+                BaiduGuidanceWindow.read(source.id, ::live)?.takeIf { target() }
+            }
+        } catch (_: Exception) { null }
+        catch (_: LinkageError) { null }
+        finally { android.os.Binder.restoreCallingIdentity(token) }
+    }
+
     override fun matchesCarWithMapWindow(owner: IBinder, identity: Array<String>?): Boolean {
         val ctx = appContext ?: return false
         if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
@@ -985,6 +1006,51 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             catch (_: LinkageError) { null }
             finally { android.os.Binder.restoreCallingIdentity(token) }
         }
+    }
+
+    override fun currentInstrumentTask(owner: IBinder, displayId: Int, mapId: String): Int {
+        val ctx = appContext ?: return 0
+        if (displayId <= 0 || ctx.packageName != BuildConfig.APPLICATION_ID ||
+            !lockedProjectionCaller(ctx.applicationInfo.uid, android.os.Binder.getCallingUid(), Process.myUid())) return 0
+        val identity = android.os.Binder.clearCallingIdentity()
+        try {
+            val vd = synchronized(lock) { displays[displayId] } ?: return 0
+            val surface = vd.surface ?: return 0
+            val provider = io.github.hypercar.carui.instrumentMapProvider(vd.display.name)
+                ?.takeIf { it.id == mapId && it.needsMapTaskCheck } ?: return 0
+            fun owns() = synchronized(lock) {
+                displays[displayId] === vd && vd.surface === surface && surface.isValid &&
+                    owner.isBinderAlive && displayLease.owns(owner)
+            }
+            if (!owns()) return 0
+            // Display-scoped Binder query, never dumpsys or the phone's foreground task.
+            val tasks = mapTasks?.invoke(mapTaskService ?: return 0, 8, false, false, displayId) as? List<*> ?: return 0
+            var found = 0
+            for (item in tasks) {
+                val task = item as? android.app.ActivityManager.RunningTaskInfo ?: return 0
+                if (task.javaClass.getField("displayId").getInt(task) != displayId) return 0
+                if (!task.javaClass.getField("isVisible").getBoolean(task)) continue
+                val top = task.topActivity ?: return 0
+                if (found != 0 || task.taskId <= 0 || top.packageName != provider.packageName ||
+                    top.className != provider.mapActivity) return 0
+                found = task.taskId
+            }
+            return if (owns()) found else 0
+        } catch (_: LinkageError) { return 0 }
+        catch (_: Exception) { return 0 }
+        finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    private val mapTaskService by lazy {
+        runCatching { Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null) }.getOrNull()
+    }
+    // Cache absence too. Older frameworks lack the display-scoped overload;
+    // a global task list cannot prove focus on a virtual display.
+    private val mapTasks by lazy {
+        runCatching {
+            Class.forName("android.app.IActivityTaskManager").getMethod("getTasks", Integer.TYPE,
+                java.lang.Boolean.TYPE, java.lang.Boolean.TYPE, Integer.TYPE)
+        }.getOrNull()
     }
 
     override fun captureInstrumentMap(owner: IBinder, displayId: Int, width: Int, height: Int,
@@ -1152,7 +1218,11 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun restoreMapFocus(owner: IBinder, displayId: Int, taskId: Int, issuedMs: Long,
-                                 admission: IMapCardTouchAdmission): String {
+                                 admission: IMapCardTouchAdmission): String =
+        restoreProjectionFocus(owner, displayId, taskId, "", false, issuedMs, admission)
+
+    override fun restoreProjectionFocus(owner: IBinder, displayId: Int, taskId: Int, packageName: String,
+                                        media: Boolean, issuedMs: Long, admission: IMapCardTouchAdmission): String {
         val ctx = appContext ?: return "stale"
         val deadline = io.github.hypercar.carui.MapFocusDeadline(issuedMs)
         if (!deadline.fresh(SystemClock.elapsedRealtime()) || displayId <= 0 || taskId <= 0 || ctx.packageName != BuildConfig.APPLICATION_ID ||
@@ -1162,20 +1232,31 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         return try {
             val vd = synchronized(lock) { displays[displayId] } ?: return "missing"
             val surface = vd.surface ?: return "stale"
-            val provider = io.github.hypercar.carui.MapProvider.entries.singleOrNull {
-                vd.display.name == "hypercar-map-${it.id}"
-            } ?: return "not_map"
+            val panel = vd.display
+            if (!projectionTouchTarget(displayId, panel.displayId, panel.name, media)) return "wrong_display"
+            val pkg = if (media) {
+                io.github.hypercar.carui.ProjectionInputTarget.media(packageName)?.packageName ?: return "invalid_package"
+            } else {
+                io.github.hypercar.carui.MapProvider.entries.singleOrNull {
+                    panel.name == "hypercar-map-${it.id}" && (packageName.isEmpty() || packageName == it.packageName)
+                }?.packageName ?: return "not_map"
+            }
             // Resolve and query outside the display lock. Never fall back to a global task focus,
             // moveTaskToFront, a launch intent, power changes or synthetic input.
             val api = Class.forName("android.app.IActivityTaskManager")
-            val atm = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)
+            val atm = mapTaskService ?: return "unsupported"
+            val query = mapTasks ?: return "unsupported"
             val focus = api.getMethod("focusTopTask", Integer.TYPE)
-            val tasks = api.getMethod("getTasks", Integer.TYPE, java.lang.Boolean.TYPE, java.lang.Boolean.TYPE,
-                Integer.TYPE).invoke(atm, 1, false, false, displayId) as? List<*>
-            val top = tasks?.singleOrNull() as? android.app.ActivityManager.RunningTaskInfo ?: return "no_task"
-            if (top.taskId != taskId || top.topActivity?.packageName != provider.packageName ||
-                top.javaClass.getField("displayId").getInt(top) != displayId ||
-                !top.javaClass.getField("isVisible").getBoolean(top)) return "task_changed"
+            val tasks = query.invoke(atm, 8, false, false, displayId) as? List<*> ?: return "no_task"
+            var found = false
+            for (item in tasks) {
+                val task = item as? android.app.ActivityManager.RunningTaskInfo ?: return "task_changed"
+                if (task.javaClass.getField("displayId").getInt(task) != displayId) return "task_changed"
+                if (!task.javaClass.getField("isVisible").getBoolean(task)) continue
+                if (found || task.taskId != taskId || task.topActivity?.packageName != pkg) return "task_changed"
+                found = true
+            }
+            if (!found) return "no_task"
             if (!deadline.permits(SystemClock::elapsedRealtime, admission::isCurrent)) return "stale"
             if (!mapFocusDisplay(displayId, vd.display.displayId, vd.display.flags)) return "not_isolated"
             if (!vd.display.isValid || vd.display.state != Display.STATE_ON) return "stale"
@@ -1187,6 +1268,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             }
             focus.invoke(atm, displayId)
             "requested"
+        } catch (_: LinkageError) {
+            "unsupported"
         } catch (e: Exception) {
             "unconfirmed_${(e.cause ?: e).javaClass.simpleName}"
         } finally {
@@ -1200,43 +1283,75 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         return "ERR map input admission missing"
     }
 
-    private fun injectTouchEvent(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission? = null): String = synchronized(lock) {
-        if (!displays.containsKey(displayId)) {
+    override fun touchProjection(owner: IBinder, displayId: Int, event: MotionEvent, media: Boolean,
+                                 waitForFinish: Boolean, admission: IMapCardTouchAdmission): String {
+        val ctx = appContext
+        if (displayId <= 0 || ctx == null || ctx.packageName != BuildConfig.APPLICATION_ID ||
+            !lockedProjectionCaller(ctx.applicationInfo.uid, Binder.getCallingUid(), Process.myUid())) {
             event.recycle()
-            return@synchronized "ERR display=$displayId missing"
+            return "ERR map target"
         }
-        if (!ensureInput()) {
-            event.recycle()
-            return@synchronized "ERR $inputError"
-        }
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            injectTouchEvent(displayId, event, admission, owner, media, waitForFinish)
+        } finally { Binder.restoreCallingIdentity(identity) }
+    }
+
+    private fun injectTouchEvent(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission? = null,
+                                 owner: IBinder? = null, media: Boolean = false, finish: Boolean = false): String {
         event.source = InputDevice.SOURCE_TOUCHSCREEN
-        if (admission == null) {
-            // The legacy caller passes an unguarded event. sendAsync owns its unmarshalled copy.
-            return@synchronized if (sendAsync(displayId, event)) "OK" else "ERR $inputError"
+        if (admission == null) return synchronized(lock) {
+            if (displayId <= 0 || !displays.containsKey(displayId) || !ensureInput()) {
+                event.recycle()
+                return@synchronized "ERR input unavailable"
+            }
+            // Legacy unguarded caller. sendAsync owns its unmarshalled copy.
+            if (sendAsync(displayId, event)) "OK" else "ERR $inputError"
         }
         try {
-            val target = displays[displayId]?.display
-            // The display lock and stream owner pin later edges. Avoid refreshing DisplayInfo per MOVE.
-            if (displayId <= 0 || target == null || event.actionMasked == MotionEvent.ACTION_DOWN &&
-                (!target.isValid || !mapTouchTarget(displayId, target.displayId, target.name)))
-                return@synchronized "ERR map target"
-            setDisplayIdMethod!!.invoke(event, displayId)
-            if (touchDisplayId.invoke(event) != displayId) return@synchronized "ERR map display mismatch"
-            val state = mapTouches.getOrPut(displayId) { ShellMapTouchState() }
-            var attempted = false
-            val sent = state.dispatch(admission.asBinder(), event.downTime, event.actionMasked, admission::isCurrent) {
-                // Resolve gesture edges before releasing the display lock. Moves stay asynchronous
-                // on the resolved stream, and are drained by the terminal edge before handoff.
-                val mode = if (event.actionMasked == MotionEvent.ACTION_MOVE) 0 else 1
-                attempted = true
-                injectMethod!!.invoke(inputManager, event, mode) != false
+            val action = event.actionMasked
+            val mode = projectionTouchMode(action, finish)
+            val vd: VirtualDisplay
+            val state: ShellMapTouchState<IBinder>
+            synchronized(lock) {
+                if (displayId <= 0 || !ensureInput()) return "ERR map target"
+                vd = displays[displayId] ?: return "ERR map target"
+                if (owner != null && (!owner.isBinderAlive || !displayLease.owns(owner)))
+                    return "ERR display owner changed"
+                state = mapTouches.getOrPut(displayId) { ShellMapTouchState() }
             }
-            if (sent) "OK" else if (attempted) "ERR map input rejected" else "ERR map input retired"
+            setDisplayIdMethod!!.invoke(event, displayId)
+            if (touchDisplayId.invoke(event) != displayId) return "ERR map display mismatch"
+            val surface = vd.surface
+            var attempted = false
+            // Do not hold the display registry over either the admission callback or input IPC.
+            // Recheck the lease and surface after the callback. CANCEL only retires its own stream.
+            val sent = state.dispatch(admission.asBinder(), event.downTime, action, admission::isCurrent,
+                surface, finish = mode == 2) {
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
+                    val panel = vd.display
+                    if (!panel.isValid || !projectionTouchTarget(displayId, panel.displayId, panel.name, media))
+                        return@dispatch false
+                }
+                synchronized(lock) validate@{
+                    if (displays[displayId] !== vd || mapTouches[displayId] !== state ||
+                        owner != null && (!owner.isBinderAlive || !displayLease.owns(owner)))
+                        return@validate false
+                    if (owner != null &&
+                        (vd.surface !== surface || surface?.isValid != true || vd in repairingOutputs))
+                        return@validate false
+                    true
+                } && run {
+                    attempted = true
+                    injectMethod!!.invoke(inputManager, event, mode) != false
+                }
+            }
+            if (!attempted) return "ERR map input retired"
+            if (mode == 2) return if (sent) "OK finished" else "ERR map input unconfirmed_finish"
+            return if (sent) "OK" else "ERR map input rejected"
         } catch (error: Exception) {
-            "ERR map input unconfirmed_${(error.cause ?: error).javaClass.simpleName}"
-        } finally {
-            event.recycle()
-        }
+            return "ERR map input unconfirmed_${(error.cause ?: error).javaClass.simpleName}"
+        } finally { event.recycle() }
     }
 
     override fun consoleKey(displayId: Int, keyCode: Int, metaState: Int): String = synchronized(lock) {
@@ -1494,6 +1609,6 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 }
 
-/** Called with the shell display lock held, immediately before the input-manager transaction. */
+/** Caller must recheck the display lease after remote admission, before input IPC. */
 internal inline fun sendIfMapCardLayoutCurrent(noinline isCurrent: (() -> Boolean)?, inject: () -> Boolean): Boolean =
     isCurrent?.invoke() != false && inject()

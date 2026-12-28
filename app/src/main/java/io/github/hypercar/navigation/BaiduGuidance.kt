@@ -35,7 +35,8 @@ internal object BaiduGuidance {
 
     // The bottom bar is trip-wide. Require a second signal from the turn panel in
     // this same window before pairing it with an asynchronously posted maneuver.
-    fun enrich(cue: NavigationCue, fields: Map<String, String>, epochSeconds: Long): NavigationCue? {
+    fun enrich(cue: NavigationCue, fields: Map<String, String>, epochSeconds: Long,
+               requireRoad: Boolean = false): NavigationCue? {
         val segment = cue.distanceMeters ?: return null
         if (cue.state != 1 || cue.maneuver == null) return null
         val prefix = "nsdk_rg_v2_guide_panel_"
@@ -54,6 +55,7 @@ internal object BaiduGuidance {
             AmapNotificationParser.parse(listOf("${meters}米 ${it.removePrefix("请")}"), true)?.maneuver
         }
         if (direction != null && direction != cue.maneuver) return null
+        if (requireRoad && (cue.nextRoad.isBlank() || name != cue.nextRoad)) return null
         if (!name.isNullOrBlank() && cue.nextRoad.isNotBlank() && name != cue.nextRoad) return null
         if (direction == null && (cue.nextRoad.isBlank() || name != cue.nextRoad)) return null
         val total = fields["bnav_rg_toolbox_remain_time_and_dist"] ?: return null

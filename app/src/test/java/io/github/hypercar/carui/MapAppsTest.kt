@@ -64,7 +64,7 @@ class MapAppsTest {
         assertEquals(MapProvider.YANDEX, MapApps.resolve(MapProvider.AMAP, listOf(MapProvider.YANDEX)))
         assertFalse(MapProvider.YANDEX.usesCarInterface)
         assertFalse(MapProvider.YANDEX.supportsAmapOutputs)
-        assertFalse(MapProvider.YANDEX.instrumentSource(false))
+        assertTrue(MapProvider.YANDEX.instrumentSource(false))
         assertEquals(240, MapProvider.YANDEX.projectionDensityDpi(240, 480))
         val card = MapProvider.YANDEX.carLaunchCommand(42, MapPresentation.CARD, true)
         assertEquals("am start --activity-single-top -n ru.yandex.yandexnavi/ru.yandex.yandexnavi.core.NavigatorActivity " +
@@ -231,10 +231,10 @@ class MapAppsTest {
         assertEquals(AmapEntry.PHONE_SPLASH, phoneFallbackEntry(MapProvider.AMAP))
     }
 
-    @Test fun successfulStartOnThePhoneDoesNotCountAsAnAutoOrBaiduMapOnTheCar() {
-        for (provider in listOf(MapProvider.AMAP_AUTO, MapProvider.BAIDU)) {
+    @Test fun successfulStartOnThePhoneDoesNotCountAsAMapOnTheCar() {
+        for (provider in MapProvider.entries.filter { it != MapProvider.AMAP }) {
             val pkg = provider.packageName
-            val cls = if (provider == MapProvider.BAIDU) "com.baidu.hicar.HiCarMapsActivity" else MapProvider.AUTO_MAIN_ACTIVITY
+            val cls = provider.mapActivity
             val task = MediaTaskWindow.tasks("RootTask id=11 displayId=7\n  taskId=11: $pkg/.Launcher " +
                 "bounds=[0,0][1280,720] visible=true topActivity=ComponentInfo{$pkg/$cls}").single()
             assertTrue(MapApps.hasMapTask(listOf(task), 7, provider))
@@ -243,7 +243,7 @@ class MapAppsTest {
             assertFalse(MapApps.hasMapTask(listOf(task.copy(visible = false)), 7, provider))
             assertFalse(MapApps.hasMapTask(listOf(task.copy(topPackageName = "other")), 7, provider))
             assertFalse(MapApps.hasMapTask(listOf(task), 7, MapProvider.AMAP))
-            if (provider == MapProvider.BAIDU) {
+            if (provider.needsMapTaskCheck) {
                 assertFalse(MapApps.hasMapTask(listOf(task, task.copy(id = 12, topPackageName = "other")), 7, provider))
                 for (other in listOf(null, "com.baidu.hicar.HiCarWelcomeScreen", "com.baidu.drivemode.HiCarMapsActivity")) {
                     assertFalse(MapApps.hasMapTask(listOf(task.copy(topClassName = other)), 7, provider))
@@ -258,7 +258,7 @@ class MapAppsTest {
         val phone = MapProvider.AMAP
         assertFalse(phone.instrumentSource(false))
         assertFalse(MapProvider.BAIDU.instrumentSource(false))
-        assertFalse(MapProvider.GOOGLE.instrumentSource(false))
+        assertTrue(MapProvider.GOOGLE.instrumentSource(false))
         val session = MapLaunchSession()
         for (mode in listOf(MapPresentation.CARD, MapPresentation.FULLSCREEN, MapPresentation.CARD)) {
             source.bind(12, 800, 480, mode, nativeLayout = false, provider = auto) { true }
@@ -286,7 +286,7 @@ class MapAppsTest {
     @Test fun baiduConfirmsALateHiCarLaunchAndStopsOnAStaleDisplay() = runTest {
         val baidu = MapProvider.BAIDU
         val task = MediaTaskWindow.Task(1, "", baidu.packageName, 9, 1, true,
-            topPackageName = baidu.packageName, topClassName = MapProvider.BAIDU_MAP_ACTIVITY)
+            topPackageName = baidu.packageName, topClassName = baidu.mapActivity)
         var polls = 0
         assertTrue(MapApps.confirmMapDisplay(9, baidu, { true }) {
             when (++polls) {
@@ -309,15 +309,17 @@ class MapAppsTest {
         assertEquals(1, polls)
     }
 
-    @Test fun onlyNativeBaiduCanSupplyItsOwnInstrumentPixelsWithoutAmapFeatures() {
+    @Test fun sharedInstrumentCaptureDoesNotEnableAmapFeatures() {
         val baidu = MapProvider.BAIDU
         assertTrue(baidu.supportsInstrumentMap)
         assertTrue(baidu.instrumentSource(true))
         assertFalse(baidu.instrumentSource(false))
         assertFalse(baidu.supportsAmapOutputs)
         for (other in listOf(MapProvider.GOOGLE, MapProvider.YANDEX)) {
-            assertFalse(other.supportsInstrumentMap)
-            assertFalse(other.instrumentSource(true))
+            assertTrue(other.supportsInstrumentMap)
+            assertTrue(other.instrumentSource(false))
+            assertTrue(other.needsMapTaskCheck)
+            assertFalse(other.supportsAmapOutputs)
         }
     }
 

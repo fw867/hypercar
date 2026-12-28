@@ -134,8 +134,15 @@ private fun MediaController.isLocalMusic(context: Context?, preferred: String?):
 }
 
 internal fun <T : Any, K> shortVideoPauseTargets(
-    active: List<T>, selected: T?, tokenOf: (T) -> K, isActiveMusic: (T) -> Boolean,
-): List<T> = (active + listOfNotNull(selected)).distinctBy(tokenOf).filter(isActiveMusic)
+    active: List<T>?, selected: T?, tokenOf: (T) -> K, isActiveMusic: (T) -> Boolean,
+): List<T> {
+    // A newly playing session can appear before the controller callback. Never
+    // retarget an old pause, even when only one player is currently audible.
+    if (selected == null) return emptyList()
+    val token = tokenOf(selected)
+    val target = if (active == null) selected else active.firstOrNull { tokenOf(it) == token }
+    return listOfNotNull(target?.takeIf(isActiveMusic))
+}
 
 internal fun supersedesMusicResume(selected: String, pending: String?, autoPlayPending: Boolean) =
     autoPlayPending || pending != null && pending != selected
@@ -633,7 +640,7 @@ object MusicBridge {
     private var sessionContext: Context? = null
     private val service get() = sessionContext as? NotificationListenerService
     @Volatile private var lastDockClick: MusicDockClick? = null
-    private var controller: MediaController? = null
+    @Volatile private var controller: MediaController? = null
     // Main-thread snapshots. Rendering and the ticker never query a remote player.
     private data class SessionSnapshot(
         val controller: MediaController?,
@@ -1347,8 +1354,12 @@ object MusicBridge {
                 supersedesMusicResume(packageName, resumePackage, autoPlayPending))) cancelAutoPlay()
         val previous = controller
         if (previous != null && previous.packageName != packageName) {
+            val command = playbackCommand.get()
+            val generation = sessionGeneration
             val previousState = runCatching { previous.playbackState?.state }.getOrNull() ?: playback?.state
-            if (pausePreviousPlayer(launchOnPhone, automatic, previousState)) {
+            if (switchRevision != packageSwitchRevision.get() || playbackEngine != owner || browserScope !== browser) return
+            if (controller === previous && generation == sessionGeneration && command == playbackCommand.get() &&
+                pausePreviousPlayer(launchOnPhone, automatic, previousState)) {
                 runCatching { previous.transportControls.pause() }.onSuccess {
                     HyperCarRepo.log("MUSIC: 已请求暂停上一个播放器 ${previous.packageName} state=$previousState")
                 }
@@ -1782,22 +1793,43 @@ object MusicBridge {
         return command
     }
 
-    fun pauseForShortVideo() = onMusicThread {
-        cancelAutoPlay()
+    fun pauseForShortVideo() {
+        val owner = CarReceiverUi.state.value.session
+        val engine = playbackEngine
+        val revision = packageSwitchRevision.get()
+        val generation = sessionGeneration
+        val selected = controller
+        val edge = playbackEdge
+        val command = playbackCommand.get()
+        onMusicThread {
+            fun current() = CarUiCaster.running && CarReceiverUi.state.value.session == owner &&
+                playbackEngine == engine && browserScope == null && packageSwitchRevision.get() == revision &&
+                sessionGeneration == generation && controller === selected && playbackEdge === edge
+            if (!current() || playbackCommand.get() != command ||
+                selected != null && observedSelectionRevision != revision) return@onMusicThread
+            val pauseCommand = cancelAutoPlay()
+            if (selected != null) {
+                pauseForShortVideo(selected) { current() && playbackCommand.get() == pauseCommand }
+            }
+        }
+    }
+
+    private fun pauseForShortVideo(selected: MediaController, current: () -> Boolean) {
         val s = service
         val sessions = runCatching {
             s?.getSystemService(MediaSessionManager::class.java)?.getActiveSessions(
                 ComponentName(s, MusicNotificationListener::class.java),
             )
-        }.getOrNull().orEmpty()
-        val selected = controller
+        }.getOrNull()
+        if (!current()) return
         val players = shortVideoPauseTargets(sessions, selected, MediaController::getSessionToken) { player ->
             val state = player.playbackState?.state ?: playback?.state.takeIf {
-                player.sessionToken == selected?.sessionToken
+                player.sessionToken == selected.sessionToken
             }
             canPausePlayback(state) && player.isLocalMusic(s, preferredPackage)
         }
         for (player in players) {
+            if (!current()) return
             runCatching { player.transportControls.pause() }
                 .onSuccess { HyperCarRepo.log("MUSIC: 打开短视频，已请求暂停 ${player.packageName}") }
                 .onFailure {

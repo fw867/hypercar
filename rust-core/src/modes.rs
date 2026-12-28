@@ -1028,6 +1028,18 @@ impl Modes {
                 }
                 let transfer = integer(v, "transferType");
                 if id == 0 {
+                    // #585: AIBox can Borrow over its own initial Take. Repeating
+                    // or releasing the permanent Take does not return the camera.
+                    // With permanent=0 the last matching Unborrow frees the slot
+                    // for the usual post-ACK local reclaim, in either packet order.
+                    if next.aibox && matches!(transfer, Some(1 | 2)) && before.current == 2 &&
+                        !before.borrows.is_empty() {
+                        let screen = &mut next.resources[0];
+                        screen.borrows = before.borrows.iter().filter(|hold|
+                            !matches!(hold.id, BorrowId::UnknownInitial | BorrowId::Snapshot)
+                        ).cloned().collect();
+                        if !screen.borrows.is_empty() { screen.current = 2; }
+                    }
                     next.observe_initial_screen_return(v, &before, received, values.len() == 1);
                 }
                 if matches!(transfer, Some(3 | 4)) {
@@ -1382,6 +1394,7 @@ impl Modes {
         ModeReply { body: Vec::new(), receiver_audio_take, audio_returned, audio_requires_claim: false }
     }
     pub fn request_ui(&mut self) {
+        if self.aibox { self.receiver_screen_requested = true; }
         let before=self.resources[0].clone();
         crate::emit_log(&format!("MODES: requestUI before {}", self.diagnostics()));
         // ccNC and AIBox may send requestUI while the camera or parking UI still holds
@@ -1391,6 +1404,15 @@ impl Modes {
         self.track_screen_change(&before);
         crate::emit_log(&format!("MODES: requestUI local screen claim accepted={accepted} screen={}/{} audio={}/{}; receiver display unconfirmed",
             self.resources[0].current, self.resources[0].permanent, self.resources[1].current, self.resources[1].permanent));
+    }
+
+    // #585: only the untouched initial double-NEVER declaration identifies
+    // this wait. A new Take, even with identical values, is a live decision.
+    pub(crate) fn aibox_waiting_for_ui(&self) -> bool {
+        let screen = &self.resources[0];
+        self.aibox && self.revision == 0 && !self.receiver_screen_requested &&
+            screen.current == 2 && screen.permanent == 2 && screen.borrows.is_empty() &&
+            screen.take == NEVER && screen.borrow == NEVER
     }
 
     pub(crate) fn can_claim_startup_500(&self) -> bool {
@@ -1545,6 +1567,37 @@ mod tests {
             ("borrowID", name)])
     }
     fn resources(entries: Vec<Value>) -> Value { Value::dict(vec![("resources", Value::array(entries))]) }
+
+    #[test]
+    fn aibox_untake_does_not_release_overlapping_camera_and_parking_holds() {
+        let initial = Value::dict(vec![("modes", resources(vec![resource(1, 1)]))]);
+        let generation = Default::default();
+        let apply = |m: &mut Modes, rows| {
+            let cmd = Value::dict(vec![("type", Value::str("changeModes")), ("params", resources(rows))]);
+            let ack = m.response(&cmd, &generation).unwrap();
+            assert_eq!(integer(&bplist::parse(&ack.body).unwrap(), "status"), Some(0));
+        };
+        for return_first in [false, true] {
+            let mut m = Modes::aibox_initial(&initial, true);
+            let mut rows = vec![held(1, Value::int(7)), named(1, 3, Value::int(8))];
+            rows.insert(if return_first { 0 } else { 2 }, resource(1, 2));
+            apply(&mut m, rows);
+            let grant = m.screen_grant_generation();
+            for row in [resource(1, 2), named(1, 4, Value::int(9)), named(1, 4, Value::int(7)),
+                named(1, 4, Value::int(7)), resource(1, 2)] {
+                apply(&mut m, vec![row]);
+                m.request_ui();
+                assert!(!m.main_video_allowed() && !m.aibox_waiting_for_ui());
+                assert_eq!(m.screen_grant_generation(), grant);
+            }
+            apply(&mut m, vec![named(1, 4, Value::int(8))]);
+            assert!(m.main_video_allowed());
+        }
+        // Keep the original wireless box semantics.
+        let mut other = Modes::screen_initial(&initial, true, "box", true);
+        apply(&mut other, vec![held(1, Value::int(7)), resource(1, 2)]);
+        assert!(other.screen_owned());
+    }
 
     #[test]
     fn borrow_id_retransmission_and_unmatched_return_preserve_both_grants() {

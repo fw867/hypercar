@@ -150,4 +150,13 @@ interface ISpikeShell {
     String reconnectAmapSurface(IBinder owner, int displayId, in Surface surface, IMapCardTouchAdmission admission);
     /** Only re-focus an existing map task on its own display. Never launch an activity. */
     String restoreMapFocus(IBinder owner, int displayId, int taskId, long issuedMs, IMapCardTouchAdmission admission);
+    /** Only a verified Xiaomi CarWith Baidu window, never a display ID supplied on its own. */
+    String readCarWithBaiduGuidance(IBinder owner, in String[] identity);
+    /** Verify the foreground task of a leased self-drawn map display. */
+    int currentInstrumentTask(IBinder owner, int displayId, String mapId);
+    /** The owner and target kind must match the actual virtual display, never the home display. */
+    String touchProjection(IBinder owner, int displayId, in MotionEvent event, boolean media,
+                           boolean waitForFinish, IMapCardTouchAdmission admission);
+    String restoreProjectionFocus(IBinder owner, int displayId, int taskId, String packageName,
+                                  boolean media, long issuedMs, IMapCardTouchAdmission admission);
 }

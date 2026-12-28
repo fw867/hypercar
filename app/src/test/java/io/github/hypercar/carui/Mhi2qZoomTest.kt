@@ -40,7 +40,7 @@ class Mhi2qZoomTest {
         page.showMap(false)
         assertFalse(WheelZoom(main, page.snapshot(), request, 0, 100, 17, 1).matches(17, main, request))
         val baidu = InstrumentMapSource.Binding(9, 800, 480, MapPresentation.CARD, MapProvider.BAIDU,
-            BaiduMapAccess { true }.also { it.confirm() })
+            MapTaskAccess { true }.also { it.confirm() })
         assertFalse(WheelZoom(baidu, page.snapshot(), request, 0, 100, 17, 1).matches(17, baidu, request))
     }
 

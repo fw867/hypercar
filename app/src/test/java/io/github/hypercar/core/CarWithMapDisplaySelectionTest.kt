@@ -163,6 +163,47 @@ class CarWithMapDisplaySelectionTest {
         assertNull(proof.read(10, { 0L }) { Thread.sleep(1000); listOf("late") })
     }
 
+    @Test fun interruptedProofReleasesAPipeThatIgnoresWorkerInterrupts() {
+        val proof = io.github.hypercar.spike.CarPlusShellProof()
+        val started = java.util.concurrent.CountDownLatch(1)
+        val stopped = java.util.concurrent.CountDownLatch(1)
+        val unblock = java.util.concurrent.CompletableFuture<Unit>()
+        val caller = Thread {
+            proof.read(5000, { 0L }) { cancel ->
+                cancel.register { stopped.countDown(); unblock.complete(Unit) }
+                started.countDown()
+                unblock.join()
+                listOf("stale")
+            }
+        }
+        caller.start()
+        try {
+            assertTrue(started.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            caller.interrupt()
+            assertTrue(stopped.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        } finally {
+            unblock.complete(Unit)
+            caller.join(2000)
+        }
+        assertFalse(caller.isAlive)
+    }
+
+    @Test fun timedOutWindowDumpKillsOnlyItsOwnWriterEvenWhenProcessStartIsLate() {
+        val first = io.github.hypercar.spike.WindowDumpCancellation()
+        val next = io.github.hypercar.spike.WindowDumpCancellation()
+        val late = io.github.hypercar.spike.WindowDumpCancellation()
+        val stopped = mutableListOf<String>()
+        first.register { stopped.add("first") }
+        next.register { stopped.add("next") }
+        first.cancel()
+        first.cancel()
+        late.cancel()
+        late.register { stopped.add("late") }
+        next.release()
+        next.cancel()
+        assertEquals(listOf("first", "late"), stopped)
+    }
+
     @Test fun oversizedProofCanUseAFreshShellDumpButOnlyInsideTheSameDeadline() {
         var live = true
         var attempts = 0

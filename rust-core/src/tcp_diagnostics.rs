@@ -9,7 +9,8 @@ pub struct TcpMonitor {
     task:tokio::task::JoinHandle<()>,
 }
 impl TcpMonitor {
-    pub fn start(fd:RawFd,connection_id:u64,pipeline:std::sync::Arc<parking_lot::Mutex<crate::pipeline::Pipeline>>)->Self {
+    pub fn start(fd:RawFd,connection_id:u64,pipeline:std::sync::Arc<parking_lot::Mutex<crate::pipeline::Pipeline>>,
+        aibox_writer:Option<std::sync::Weak<std::sync::atomic::AtomicU64>>)->Self {
         let descriptor=std::sync::Arc::new(parking_lot::Mutex::new(Some(fd)));
         let descriptor_task=descriptor.clone();
         let task=tokio::spawn(async move {
@@ -23,6 +24,7 @@ impl TcpMonitor {
                 // RTSP readers keep running and never overwrite a newer snapshot.
                 loop {
                     if let Some(mut p)=pipeline.try_lock() {
+                        if aibox_writer.as_ref().is_some_and(|w| !w.ptr_eq(&p.main_video_writes)) { return; }
                         if p.video_tcp.as_ref().is_some_and(|s| s.connection_id==connection_id && s.sampled_ms<=sample.sampled_ms) {
                             p.video_tcp=Some(sample);
                         }

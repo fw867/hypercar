@@ -7,6 +7,10 @@ use crate::{bplist::{self, Value}, modes::Modes, screen_session::{GrantedTranspo
 
 const ID9_UI_REBUILD_MIN_AGE: Duration = Duration::from_secs(2);
 const ID9_UI_REBUILD_MIN_GAP: Duration = Duration::from_secs(1);
+// #585: give normal AIBox Untake + requestUI priority over the one-shot
+// post-SETUP readiness announcement. Keep it off the 1s keepAlive boundary.
+const AIBOX_UI_WAIT: Duration = Duration::from_millis(3500);
+const AIBOX_HINT_WRITE_BUDGET: Duration = Duration::from_millis(200);
 const CCNC_RETURN_DEBOUNCE: Duration = Duration::from_millis(350);
 const CCNC_GEAR_RECHECK: Duration = Duration::from_millis(200);
 
@@ -31,6 +35,7 @@ pub(crate) struct ResourceStream {
     // #531: a negotiated socket is not permission to install a video sender.
     aibox_pending: Option<Box<crate::screen::ScreenSender>>,
     aibox_session: std::sync::Weak<ScreenSession>,
+    aibox_hint_connection: Option<(u64, std::sync::Weak<std::sync::atomic::AtomicU64>)>,
     ccnc_manual_take_pending: bool,
     // Keep the old stream identity until the receiver accepts the video-only TEARDOWN.
     ccnc_retiring: Option<u64>,
@@ -274,15 +279,100 @@ impl ScreenSession {
         } else {
             state.aibox_pending = Some(Box::new(sender));
         }
+        state.aibox_hint_connection = state.aibox_pending.as_ref()
+            .and_then(|s| Some((s.connection_id()?, s.writer_token()?)))
+            .filter(|_| modes.lock().aibox_waiting_for_ui());
+        let pending = state.aibox_hint_connection.as_ref().map(|(id, _)| *id);
+        {
+            let mut p = self.params.pipeline.lock();
+            if p.control_trace_id != Some(self.control.trace_id()) { return Err("AIBox session replaced".into()); }
+            p.aibox = Some(crate::pipeline::AiBoxDiagnostics {
+                hint: if pending.is_some() { "scheduled" } else { "not_needed" }, feedback: None,
+            });
+        }
         self.keep_aibox_pending_alive(&state);
         self.activated.store(true, Ordering::Release);
+        if let Some(id) = pending {
+            let weak = Arc::downgrade(self);
+            let due = tokio::time::Instant::now() + AIBOX_UI_WAIT;
+            crate::callback_context::spawn(async move {
+                tokio::time::sleep_until(due).await;
+                if let Some(session) = weak.upgrade() {
+                    session.aibox_ui_hint(id).await;
+                }
+            });
+        }
         Ok(())
+    }
+
+    // Phone -> receiver requestUI selects the native head unit. Instead repeat
+    // the live modes declaration once now that the box has its video socket.
+    // Neither the write nor its reply can transfer a resource or install video.
+    async fn aibox_ui_hint(&self, id: u64) {
+        if !self.params.is_zhiduojing_aibox() || !self.session_is_live() { return; }
+        let Some(modes) = self.control.bound_modes() else { return; };
+        let rtsp = self.control.trace_id();
+        let socket = {
+            let mut state = self.resource_state.lock().await;
+            let Some((_, socket)) = state.aibox_hint_connection.take_if(|(conn, _)| *conn == id) else { return; };
+            let mut p = self.params.pipeline.lock();
+            if p.control_trace_id != Some(rtsp) || !socket.ptr_eq(&p.main_video_writes) ||
+                p.video_tcp.as_ref().map(|tcp| tcp.connection_id) != Some(id) { return; }
+            if let Some(diag) = &mut p.aibox { diag.hint = "checking"; }
+            socket
+        };
+        let current = |p: &crate::pipeline::Pipeline| p.control_trace_id == Some(rtsp) &&
+            socket.ptr_eq(&p.main_video_writes) && socket.strong_count() > 0 &&
+            p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == id);
+        let until = tokio::time::Instant::now() + AIBOX_HINT_WRITE_BUDGET;
+        let check = |live: &Modes| {
+            // The writer holds the modes lock. Never wait for reconciliation
+            // here. ModeSnapshot refreshes audio/navigation and checks pending
+            // changes under lock immediately before the first byte.
+            if tokio::time::Instant::now() >= until || !live.aibox_waiting_for_ui() || !self.session_is_live() ||
+                self.control.peer_teardown_pending() { return false; }
+            let Ok(state) = self.resource_state.try_lock() else { return false; };
+            let Some(p) = self.params.pipeline.try_lock() else { return false; };
+            !state.ever_installed && state.negotiated &&
+                state.aibox_pending.as_ref().and_then(|s| s.writer_token()).is_some_and(|w| w.ptr_eq(&socket)) &&
+                current(&p) && p.ui_requests == 0 && p.screen_owned == Some(false)
+        };
+        // The single timer owns this socket throughout. Never cancel an in-flight
+        // write or retry an ACK timeout. Withdrawn precedes even the first byte.
+        let mut attempts = 0;
+        let (reply, sent) = loop {
+            attempts += 1;
+            let (written, mut signal) = tokio::sync::oneshot::channel();
+            let reply = self.control.announce_modes_once(modes, &check, written).await;
+            let sent = signal.try_recv().is_ok();
+            if sent || !matches!(&reply, Err(crate::rtsp::RequestError::Withdrawn)) ||
+                !self.session_is_live() || self.control.peer_teardown_pending() ||
+                self.control.aibox_screen_seen() || !modes.lock().aibox_waiting_for_ui() ||
+                tokio::time::Instant::now() + Duration::from_millis(25) >= until {
+                break (reply, sent);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        if !self.session_is_live() || !current(&self.params.pipeline.lock()) { return; }
+        let result = match reply {
+            Ok(reply) if crate::resource_trace::validate_ack("AIBox POST_SETUP_MODES", &reply).is_ok() => "ack",
+            Ok(_) | Err(crate::rtsp::RequestError::Rejected(_)) => "rejected",
+            Err(crate::rtsp::RequestError::Withdrawn) => "superseded",
+            Err(crate::rtsp::RequestError::ReplyTimeout(_)) => "timeout",
+            Err(_) => "failed",
+        };
+        let mut pipeline = self.params.pipeline.lock();
+        if !current(&pipeline) { return; }
+        if let Some(diag) = &mut pipeline.aibox { diag.hint = result; }
+        let owned = pipeline.screen_owned;
+        drop(pipeline);
+        crate::emit_log(&format!("AIBox: RTSP#{rtsp} post-SETUP modesChanged conn={id} attempts={attempts} sent={sent} result={result} screen_phone={owned:?} ACK_is_not_grant"));
     }
 
     // Start once per newly opened, parked socket. A rejected pump handoff
     // returns that same sender under the resource lock and needs no new task.
     fn keep_aibox_pending_alive(&self, state: &ResourceStream) {
-        let Some(id) = state.aibox_pending.as_ref().and_then(|s| s.connection_id()) else { return; };
+        let Some(socket) = state.aibox_pending.as_ref().and_then(|s| s.writer_token()) else { return; };
         self.params.pipeline.lock().video_stream = "WAIT_OWNERSHIP".into();
         let weak = state.aibox_session.clone();
         crate::callback_context::spawn(async move {
@@ -291,7 +381,8 @@ impl ScreenSession {
                 let Some(session) = weak.upgrade() else { return; };
                 let mut state = session.resource_state.lock().await;
                 if !session.session_is_live() { return; }
-                let Some(sender) = state.aibox_pending.as_mut().filter(|s| s.connection_id() == Some(id)) else { return; };
+                let Some(sender) = state.aibox_pending.as_mut().filter(|s|
+                    s.writer_token().is_some_and(|w| w.ptr_eq(&socket))) else { return; };
                 // Never interleave a partial keepAlive with the pump's first config.
                 if !matches!(tokio::time::timeout(Duration::from_secs(1), sender.maybe_send_keep_alive()).await, Ok(Ok(()))) {
                     session.discard_aibox_pending(&mut state, true);
@@ -412,11 +503,14 @@ impl ScreenSession {
     // Pending senders have TCP diagnostics but never reached the pump's Pause path.
     fn discard_aibox_pending(&self, state: &mut ResourceStream, failed: bool) {
         let Some(sender) = state.aibox_pending.take() else { return; };
-        let id = sender.connection_id();
+        state.aibox_hint_connection = None;
+        let socket = sender.writer_token();
         drop(sender);
         let mut pipeline = self.params.pipeline.lock();
-        if pipeline.video_tcp.as_ref().is_some_and(|tcp| Some(tcp.connection_id) == id) {
+        if pipeline.control_trace_id == Some(self.control.trace_id()) &&
+            socket.is_some_and(|w| w.ptr_eq(&pipeline.main_video_writes)) {
             pipeline.retire_video_tcp();
+            if let Some(diag) = &mut pipeline.aibox { diag.hint = "retired"; }
             if failed { pipeline.video_stream = "FAILED".into(); }
         }
     }
@@ -2411,6 +2505,223 @@ pub(crate) mod tests {
         session.params.pipeline.lock().control_trace_id = Some(session.control.trace_id());
         session.bootstrap_hids = vec![Value::str("0"), Value::str("3")];
         f
+    }
+
+    #[test]
+    fn aibox_hint_only_for_uncontested_initial_double_never() {
+        let info = Value::dict(vec![("modes", m2pro_take())]);
+        assert!(!Modes::screen_initial(&info, true, "box", true).aibox_waiting_for_ui());
+        assert!(!Modes::ccnc_initial(&info, true).aibox_waiting_for_ui());
+        assert!(!Modes::aibox_initial(&Value::dict(vec![]), true).aibox_waiting_for_ui());
+        let initial = Modes::aibox_initial(&info, true);
+        assert!(initial.aibox_waiting_for_ui());
+        let mut repeated = initial.clone();
+        assert!(repeated.change(&m2pro_take()));
+        assert!(!repeated.aibox_waiting_for_ui());
+        let mut early = initial.clone();
+        early.request_ui();
+        assert!(!early.screen_owned() && !early.aibox_waiting_for_ui());
+        let mut parking = initial;
+        borrow(&mut parking, 100);
+        assert!(!parking.aibox_waiting_for_ui());
+        end_parking(&mut parking);
+        assert!(!parking.aibox_waiting_for_ui());
+    }
+
+    async fn waiting_aibox() -> (Fixture, TcpStream, u64) {
+        let mut f = aibox_fixture().await;
+        f.session.control.bind_modes(f.modes.clone());
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let boot = tokio::spawn(async move {
+            session.bootstrap_aibox(&modes).await?;
+            session.reconcile_after_record(&modes).await
+        });
+        let record = read(&mut f.car).await;
+        reply(&mut f.car, &record, 200, &[]).await;
+        f.modes_reply_with_audio(2, 2).await;
+        let setup = read(&mut f.car).await;
+        let (video, id) = f.setup_reply(&setup).await;
+        boot.await.unwrap().unwrap();
+        assert_eq!(f.session.resource_state.lock().await.aibox_hint_connection.as_ref().map(|t| t.0), Some(id));
+        (f, video, id)
+    }
+
+    #[tokio::test]
+    async fn aibox_post_setup_announcement_is_once_and_ack_never_grants_video() {
+        let (mut f, _video, id) = waiting_aibox().await;
+        tokio::time::pause();
+        tokio::time::advance(AIBOX_UI_WAIT + Duration::from_millis(5)).await;
+        tokio::time::resume();
+        let hint = read(&mut f.car).await;
+        assert!(hint.first_line.starts_with("POST /command "));
+        let body = bplist::parse(&hint.body).unwrap();
+        assert_eq!(body.get("type").and_then(Value::as_str), Some("modesChanged"));
+        let rows = body.get("params").unwrap().get("resources").unwrap().as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.get("entity").and_then(Value::as_int), Some(2));
+            assert_eq!(row.get("permanentEntity").and_then(Value::as_int), Some(2));
+            assert!(row.get("transferType").is_none());
+        }
+        reply(&mut f.car, &hint, 200, &[]).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f.session.params.pipeline.lock().aibox.as_ref().unwrap().hint != "ack" {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(!f.modes.lock().screen_owned());
+        assert!(f.session.resource_state.lock().await.installed.is_none());
+        f.session.aibox_ui_hint(id).await;
+        // The next command must describe the actual return, not a second
+        // activation or a replacement SETUP. Reuse the original connection.
+        f.update(|m| { m2pro_release(m, &[1]); m.request_ui(); });
+        let resumed = f.reconcile();
+        f.modes_reply_with_audio(1, 2).await;
+        let hid = read(&mut f.car).await;
+        assert_eq!(hid.body, hid_input_mode(&Value::str("0")));
+        reply(&mut f.car, &hid, 200, &[]).await;
+        resumed.await.unwrap().unwrap();
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, id);
+    }
+
+    #[tokio::test]
+    async fn aibox_busy_writer_rechecks_the_live_grant_before_a_single_hint() {
+        for camera in [false, true] {
+            let (mut f, _video, id) = waiting_aibox().await;
+            let control = f.session.control.clone();
+            let writer = control.hold_writer_for_test().await;
+            let session = f.session.clone();
+            tokio::time::pause();
+            let work = tokio::spawn(async move { session.aibox_ui_hint(id).await });
+            while !work.is_finished() && f.session.params.pipeline.lock().aibox.as_ref().unwrap().hint != "checking" {
+                tokio::task::yield_now().await;
+            }
+            assert!(!work.is_finished());
+            assert_eq!(f.session.params.pipeline.lock().aibox.as_ref().unwrap().hint, "checking");
+            if camera { f.update(|m| borrow(m, 1000)); }
+            drop(writer);
+            tokio::time::advance(Duration::from_millis(26)).await;
+            tokio::time::resume();
+            if !camera {
+                let hint = read(&mut f.car).await;
+                assert_eq!(bplist::parse(&hint.body).unwrap().get("type").and_then(Value::as_str), Some("modesChanged"));
+                reply(&mut f.car, &hint, 200, &[]).await;
+            }
+            work.await.unwrap();
+            f.session.aibox_ui_hint(id).await;
+            assert_eq!(f.car.try_read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            assert!(!f.modes.lock().screen_owned());
+        }
+    }
+
+    #[tokio::test]
+    async fn aibox_rejected_hint_does_not_retire_or_retry_the_waiting_transport() {
+        let (mut f, _video, id) = waiting_aibox().await;
+        let session = f.session.clone();
+        let hint = tokio::spawn(async move { session.aibox_ui_hint(id).await });
+        let request = read(&mut f.car).await;
+        reply(&mut f.car, &request, 200, &bplist::encode(&Value::dict(vec![("status", Value::int(1))]))).await;
+        hint.await.unwrap();
+        assert_eq!(f.session.params.pipeline.lock().aibox.as_ref().unwrap().hint, "rejected");
+        f.session.aibox_ui_hint(id).await;
+        assert_eq!(f.car.try_read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let state = f.session.resource_state.lock().await;
+        assert!(!state.ever_installed && state.negotiated);
+        assert_eq!(state.aibox_pending.as_ref().unwrap().connection_id(), Some(id));
+    }
+
+    #[tokio::test]
+    async fn aibox_late_announcement_ack_cannot_override_a_camera_borrow() {
+        let (mut f, _video, id) = waiting_aibox().await;
+        let session = f.session.clone();
+        let hint = tokio::spawn(async move { session.aibox_ui_hint(id).await });
+        let request = read(&mut f.car).await;
+        f.update(|m| { m2pro_release(m, &[1]); borrow(m, 100); m.request_ui(); });
+        reply(&mut f.car, &request, 200, &[]).await;
+        hint.await.unwrap();
+        assert!(!f.modes.lock().screen_owned());
+        let state = f.session.resource_state.lock().await;
+        assert!(state.installed.is_none());
+        assert_eq!(state.aibox_pending.as_ref().unwrap().connection_id(), Some(id));
+    }
+
+    #[tokio::test]
+    async fn aibox_reused_id_rejects_old_timer_reply_and_pending_sender_cleanup() {
+        use crate::screen::{ScreenCipher, ScreenSender};
+        for in_flight in [false, true] {
+            let (mut f, _video, id) = waiting_aibox().await;
+            let old = if in_flight {
+                let session = f.session.clone();
+                let task = tokio::spawn(async move { session.aibox_ui_hint(id).await });
+                Some((task, read(&mut f.car).await))
+            } else { None };
+            let next = TcpStream::connect(f.video.local_addr().unwrap()).await.unwrap();
+            let (_peer, _) = f.video.accept().await.unwrap();
+            let mut replacement = ScreenSender::new(next.into_split().1, ScreenCipher::ChaCha([7; 32]), 1920, 720, false);
+            replacement.aibox_grant_guard = true;
+            let pipeline = &f.session.params.pipeline;
+            replacement.attach_diagnostics(pipeline.clone(), id);
+            pipeline.lock().set_screen_config_size(Some((1920, 720)));
+            if let Some((task, request)) = old {
+                reply(&mut f.car, &request, 200, &[]).await;
+                task.await.unwrap();
+            } else {
+                f.session.aibox_ui_hint(id).await;
+                assert_eq!(f.car.try_read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            }
+            f.session.resource_teardown(None).await;
+            let p = pipeline.lock();
+            assert_eq!(p.aibox.as_ref().unwrap().hint, "replacement");
+            assert_eq!(p.screen_config_size, Some((1920, 720)));
+            assert!(p.video_tcp.is_some() && replacement.writer_token().unwrap().ptr_eq(&p.main_video_writes));
+        }
+    }
+
+    #[tokio::test]
+    async fn aibox_grant_or_borrow_wins_when_the_timer_is_already_due() {
+        for parking in [false, true] {
+            let (f, _video, id) = waiting_aibox().await;
+            // Hold the reconciliation lock past the timer wakeup. The receiver
+            // updates Modes independently, before the optional RTSP first byte.
+            let state = f.session.resource_state.lock().await;
+            tokio::time::pause();
+            tokio::time::advance(AIBOX_UI_WAIT + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            f.update(|m| {
+                if parking { borrow(m, 100); }
+                m2pro_release(m, &[1]);
+                m.request_ui();
+            });
+            tokio::time::resume();
+            drop(state);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while f.session.params.pipeline.lock().aibox.as_ref().unwrap().hint != "superseded" {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            f.session.aibox_ui_hint(id).await;
+            assert_eq!(f.car.try_read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            assert_eq!(f.modes.lock().screen_owned(), !parking);
+            let state = f.session.resource_state.lock().await;
+            assert!(state.aibox_hint_connection.is_none() && state.installed.is_none());
+            assert_eq!(state.aibox_pending.as_ref().unwrap().connection_id(), Some(id));
+        }
+    }
+
+    #[tokio::test]
+    async fn aibox_pending_announcement_yields_to_ui_borrow_return_or_teardown() {
+        for event in ["requestUI", "borrow", "return", "teardown"] {
+            let (f, _video, id) = waiting_aibox().await;
+            match event {
+                "requestUI" => f.update(|m| m.request_ui()),
+                "borrow" => f.update(|m| borrow(m, 1000)),
+                "return" => f.update(|m| m2pro_release(m, &[1])),
+                _ => { f.session.resource_teardown(None).await; }
+            }
+            f.session.aibox_ui_hint(id).await;
+            assert_eq!(f.car.try_read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            assert!(f.session.resource_state.lock().await.installed.is_none());
+        }
     }
 
     #[tokio::test]

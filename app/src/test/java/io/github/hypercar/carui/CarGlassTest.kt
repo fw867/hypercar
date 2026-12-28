@@ -9,6 +9,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarGlassTest {
+    @Test fun activeMapSamplesLightMoreSlowlyAndStillPausesWhenHidden() {
+        val clock = DockLightClock()
+        fun sample(time: Long, active: Boolean = true) = clock.advance(time, active, mapActive = true)
+        assertEquals(0f, sample(0), 0f)
+        assertEquals(0f, sample(119), 0f)
+        assertEquals(120f / 16000, sample(120), 0f)
+        assertEquals(120f / 16000, sample(240, false), 0f)
+        assertEquals(120f / 16000, sample(5000), 0f)
+        assertEquals(240f / 16000, sample(5120), 0f)
+    }
+
     @Test fun signalUsesThePrimaryRadioBeforeLookingForVendorOrAndroidLevels() {
         val dump = "mSignalStrength=SignalStrength:{mCdma=CellSignalStrengthCdma: level=0," +
             "mLte=CellSignalStrengthLte: level=4,mNr=CellSignalStrengthNr:{miuiLevel = 2 level=1}"

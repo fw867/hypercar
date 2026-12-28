@@ -42,22 +42,24 @@ internal fun amapStartArguments(displayId: Int, presentation: MapPresentation, e
     }
 }
 
-enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelRes: Int, val packageName: String) {
-    AMAP("amap", R.string.car_amap, "com.autonavi.minimap"),
-    BAIDU("baidu", R.string.car_baidu_maps, "com.baidu.BaiduMap"),
-    GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps"),
-    AMAP_AUTO("amap_auto", R.string.car_amap_auto, "com.autonavi.amapauto"),
+enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelRes: Int, val packageName: String,
+                       internal val mapActivity: String) {
+    AMAP("amap", R.string.car_amap, "com.autonavi.minimap", "com.autonavi.map.activity.UcarMapActivity"),
+    BAIDU("baidu", R.string.car_baidu_maps, "com.baidu.BaiduMap", "com.baidu.hicar.HiCarMapsActivity"),
+    GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps", "com.google.android.maps.MapsActivity"),
+    AMAP_AUTO("amap_auto", R.string.car_amap_auto, "com.autonavi.amapauto", "com.autonavi.amapauto.MainMapActivity"),
     // Append new providers: installed() preserves declaration order for fallback.
-    YANDEX("yandex", R.string.car_yandex_navi, "ru.yandex.yandexnavi");
+    YANDEX("yandex", R.string.car_yandex_navi, "ru.yandex.yandexnavi", "ru.yandex.yandexnavi.core.NavigatorActivity");
 
     internal val supportsAmapOutputs: Boolean get() = this == AMAP || this == AMAP_AUTO
-    internal val supportsInstrumentMap: Boolean get() = supportsAmapOutputs || this == BAIDU
-    internal fun instrumentSource(nativeLayout: Boolean) = this == AMAP_AUTO || supportsInstrumentMap && nativeLayout
+    internal val supportsInstrumentMap: Boolean get() = mapActivity.isNotBlank()
+    internal val needsMapTaskCheck get() = !supportsAmapOutputs
+    internal fun instrumentSource(nativeLayout: Boolean) = supportsInstrumentMap && (!usesCarInterface || nativeLayout)
     internal val usesCarInterface: Boolean get() = this == AMAP || this == BAIDU
 
     // Both UCar activities use the native palette. Baidu's welcome screen can
     // succeed on the wrong display, so wait for this attachment's task check.
-    internal fun acceptsUcarNight(nativeLayout: Boolean, baidu: BaiduMapAccess?) = nativeLayout && when (this) {
+    internal fun acceptsUcarNight(nativeLayout: Boolean, baidu: MapTaskAccess?) = nativeLayout && when (this) {
         AMAP -> baidu == null
         BAIDU -> baidu?.confirmed == true && baidu.current()
         else -> false
@@ -83,26 +85,18 @@ enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelR
         val activity = when (this) {
             AMAP -> return "am " + amapStartArguments(displayId, presentation,
                 if (initial) AmapEntry.CAR_SPLASH else AmapEntry.CAR_MAP).joinToString(" ")
-            AMAP_AUTO -> return "am start --activity-single-top -n $packageName/$AUTO_MAIN_ACTIVITY " +
+            AMAP_AUTO -> return "am start --activity-single-top -n $packageName/$mapActivity " +
                 "--display $displayId"
             BAIDU -> "com.baidu.hicar.HiCarWelcomeScreen"
             GOOGLE -> return "am start --activity-single-top -a android.intent.action.MAIN " +
                 "-c android.intent.category.LAUNCHER -p $packageName --display $displayId"
-            YANDEX -> return "am start --activity-single-top -n $packageName/$YANDEX_MAIN_ACTIVITY " +
+            YANDEX -> return "am start --activity-single-top -n $packageName/$mapActivity " +
                 "--display $displayId"
         }
         return "am start --activity-single-top -n $packageName/$activity " +
             "-a com.ucar.intent.action.UCAR -c com.ucar.intent.category.UCAR " +
             "--ez isUcarMode true --ei screenMode 1 --ei displayId $displayId " +
             "--ez isUCarNaviUseVerticalScreenLayout false --display $displayId"
-    }
-
-    companion object {
-        /** 高德车机版主界面。 */
-        internal const val AUTO_MAIN_ACTIVITY = "com.autonavi.amapauto.MainMapActivity"
-        internal const val BAIDU_MAP_ACTIVITY = "com.baidu.hicar.HiCarMapsActivity"
-        /** Yandex 导航主界面（其 LAUNCHER filter 不含 CATEGORY_DEFAULT，需显式组件启动）。 */
-        internal const val YANDEX_MAIN_ACTIVITY = "ru.yandex.yandexnavi.core.NavigatorActivity"
     }
 }
 
@@ -239,10 +233,10 @@ object MapApps {
     internal fun hasMapTask(tasks: List<MediaTaskWindow.Task>, displayId: Int, provider: MapProvider): Boolean {
         if (displayId <= 0) return false
         val visible = tasks.filter { it.displayId == displayId && it.visible }
-        if (provider == MapProvider.BAIDU) {
-            // HiCar's launcher, consent page and map share a package and task.
+        if (provider.needsMapTaskCheck) {
+            // Launcher, consent page and map can share a package and task.
             val task = visible.singleOrNull() ?: return false
-            return task.belongsTo(provider.packageName) && task.topClassName == MapProvider.BAIDU_MAP_ACTIVITY
+            return task.belongsTo(provider.packageName) && task.topClassName == provider.mapActivity
         }
         return visible.any { it.belongsTo(provider.packageName) }
     }
@@ -251,13 +245,13 @@ object MapApps {
                                           snapshot: suspend () -> List<MediaTaskWindow.Task>?): Boolean {
         // HiCar can spend several seconds at its welcome screen. Its independent worker
         // can back off without blocking the card. Keep Auto's synchronous launch budget.
-        val baidu = provider == MapProvider.BAIDU
-        val waits = if (baidu) longArrayOf(0, 250, 250, 500, 1000, 2000, 4000) else longArrayOf(0, 250, 250, 250, 250, 250)
+        val async = provider.needsMapTaskCheck
+        val waits = if (async) longArrayOf(0, 250, 250, 500, 1000, 2000, 4000) else longArrayOf(0, 250, 250, 250, 250, 250)
         for (wait in waits) {
             delay(wait)
             if (!current()) return false
             val tasks = snapshot()
-            if (tasks == null && !baidu) return false
+            if (tasks == null && !async) return false
             if (tasks != null && hasMapTask(tasks, displayId, provider)) return current()
         }
         return false

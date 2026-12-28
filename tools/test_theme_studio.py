@@ -77,6 +77,26 @@ class StudioTest(unittest.TestCase):
                 for raw in [package, base64.b64decode(export_theme(t, {}, "json"))]:
                     self.assertEqual(import_theme(raw), dict(theme=t, images={}))
 
+    def test_sidebar_keeps_material_and_does_not_replace_home_dock(self):
+        side = dict(box=[8, 20, 72, 960], buttonSize=68, material="tide", radius=22)
+        self.theme["sideDock"] = side
+        link = export_theme(self.theme, {}, "link")
+        self.assertEqual(import_theme(link.encode())["theme"], self.theme)
+        for invalid in [dict(buttonSize=47), dict(buttonSize=89), dict(buttonSize=True),
+                        dict(font=100), dict(material="missing"), dict(finish="clear")]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                export_theme(dict(self.theme, sideDock={**side, **invalid}), {}, "json")
+
+    def test_standalone_sidebar_survives_picture_import(self):
+        theme = next(t for t in templates() if t["api"] == 1 and "widgets" in t)
+        theme.update(id="studio_side", sideDock=dict(box=[8, 20, 72, 960]))
+        with self.assertRaises(ValueError):
+            export_theme(theme, {}, "json")
+        theme["api"] = 2
+        photos = {"day": b64(b"\xff\xd8day")}
+        raw = base64.b64decode(export_theme(theme, photos, "package"))
+        self.assertEqual(import_theme(raw), dict(theme=theme, images=photos))
+
     def test_pictures_and_manifest(self):
         photos = {"day": b64(b"\xff\xd8day"), "night": b64(b"\xff\xd8night")}
         for kind in ["json", "link"]:

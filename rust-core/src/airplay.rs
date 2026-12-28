@@ -255,7 +255,14 @@ async fn negotiate_connection(
     let mbux_media_compat = p.mbux_media_compat && !p.desktop_receiver;
     let spawn_control = |read, write| {
         let (control, inbound) = RtspChannel::spawn(read, write, None);
-        p.pipeline.lock().control_trace_id = Some(control.trace_id());
+        {
+            let mut pipeline = p.pipeline.lock();
+            pipeline.control_trace_id = Some(control.trace_id());
+            if p.is_zhiduojing_aibox() {
+                pipeline.aibox = None;
+                control.watch_aibox_startup();
+            }
+        }
         if mbux_media_compat { control.enable_mbux_session_header(); }
         if p.head_unit_profile == "bmw_id85" && !p.desktop_receiver { control.enable_bmw_audio_diagnostics(); }
         (control, inbound)
@@ -1002,7 +1009,7 @@ async fn negotiate_connection(
     let (control_ui_tx, control_ui_rx) = mpsc::unbounded_channel();
     let current = screen_session.clone();
     keepalive.0.push(crate::wifi_iap2::spawn_control_ingress(control_inbound, wifi_iap_id, stop.clone(), session_info.setup_accepted_at,
-        move || current.session_is_live(), control_ui_tx));
+        p.is_zhiduojing_aibox(), move || current.session_is_live(), control_ui_tx));
     keepalive.0.push(spawn_event_dispatcher(
         event_rx,
         control_ui_rx,
@@ -6329,8 +6336,9 @@ pub(crate) fn supports_realtime_media_rebuild(p: &AirplayParams, info: &Value, d
     !desktop && !mercedes
 }
 
-pub(crate) fn uses_bmw_box_aac_restart(p: &AirplayParams, desktop: bool) -> bool {
-    !desktop && matches!(p.head_unit_profile.as_str(), "bmw_id85" | "bmw_id9")
+pub(crate) fn requires_aac_teardown_before_setup(p: &AirplayParams, desktop: bool) -> bool {
+    // Mobis ccNC rejects a second live type 102 with 400 and closes control (#561).
+    !desktop && (p.ccnc_startup() || matches!(p.head_unit_profile.as_str(), "bmw_id85" | "bmw_id9"))
 }
 
 fn use_box_bootstrap(requested: bool, info: &Value) -> bool {
@@ -7832,9 +7840,10 @@ impl RealtimeSetupError {
     }
 }
 
-pub(crate) struct RealtimeReplacementSetup {
+pub(crate) struct RealtimeReplacementSetup<'a> {
     pub exclude_id: i64,
     pub deadline: Option<tokio::time::Instant>,
+    pub check: Option<crate::rtsp::CheckedWrite<'a>>,
 }
 
 fn distinct_realtime_stream_id(candidate: i64, excluded: Option<i64>) -> i64 {
@@ -7857,7 +7866,7 @@ pub(crate) async fn negotiate_realtime_audio(
     desktop: bool,
     info: &Value,
     codec: AudioCodec,
-    replacement: Option<RealtimeReplacementSetup>,
+    replacement: Option<RealtimeReplacementSetup<'_>>,
 ) -> Result<AudioOut, RealtimeSetupError> {
     use std::sync::atomic::Ordering;
     let pcm = codec.stream_type() == 100;
@@ -7866,6 +7875,7 @@ pub(crate) async fn negotiate_realtime_audio(
         return Err(RealtimeSetupError::Unavailable);
     }
     let replacing = replacement.is_some();
+    let check = replacement.as_ref().and_then(|setup| setup.check);
     let setup_deadline = replacement.as_ref().and_then(|setup| setup.deadline);
     let encoder = if codec.stream_type() == 102 {
         match crate::aac::AacEncoder::realtime(codec.rate()) {
@@ -7890,7 +7900,7 @@ pub(crate) async fn negotiate_realtime_audio(
     }
     emit_log(&format!("AUDIO: SETUP {codec:?} {}Hz stereo SPF{} desktop={desktop} latencyMs={latency_ms}", codec.rate(), codec.spf()));
     // The BMW box uses its session URI for type 102 initial SETUP and stream replacement.
-    let use_session_uri = (replacing && uses_bmw_box_aac_restart(p, desktop))
+    let use_session_uri = (replacing && requires_aac_teardown_before_setup(p, desktop))
         || (codec.stream_type() == 102 && !desktop && p.head_unit_profile == "bmw_id85");
     let legacy_uri;
     let audio_uri = match channel.absolute_session_uri().filter(|_| use_session_uri) {
@@ -7921,6 +7931,18 @@ pub(crate) async fn negotiate_realtime_audio(
             let reply = channel.request_plist_while("SETUP", audio_uri, &body, setup_timeout, Some(&mark_allocation)).await
                 .map_err(|error| error.to_string());
             (reply, pcm_pending.load(Ordering::Acquire))
+        } else if let Some(admit) = check {
+            // Also fence the capability retry after a 400/451/461. Only a request
+            // that actually reached the wire can require a subsequent TEARDOWN.
+            let written = std::sync::atomic::AtomicBool::new(false);
+            let guarded = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                let result = admit(write);
+                if matches!(result, Some(Ok(n)) if n > 0) { written.store(true, Ordering::Release); }
+                result
+            };
+            let reply = channel.request_plist_while("SETUP", audio_uri, &body, setup_timeout, Some(&guarded)).await
+                .map_err(|error| error.to_string());
+            (reply, written.load(Ordering::Acquire))
         } else {
             let (signal, mut written) = tokio::sync::oneshot::channel();
             let reply = channel.request_with_write_signal("SETUP", audio_uri, &body, "application/x-apple-binary-plist",
@@ -7953,7 +7975,8 @@ pub(crate) async fn negotiate_realtime_audio(
     };
     if resp.status() != 200 {
         emit_log(&format!("AIRPLAY: 音频流被拒 [{}]", resp.first_line));
-        if pcm && (500..600).contains(&resp.status()) {
+        if (pcm || check.is_some()) && (500..600).contains(&resp.status()) {
+            channel.media_allocations.lock().observe(codec.stream_type(), conn_id, None, live);
             return Err(RealtimeSetupError::PossiblyAllocated(conn_id));
         }
         return Err(RealtimeSetupError::Rejected(resp.status()));

@@ -60,6 +60,11 @@ internal class VideoMusicHandoff(initial: NowPlaying) {
     private val initialPlayer = initial.packageName.takeIf { initial.playing }
     private val initialRun = initial.playbackRun
 
+    // A fixed video card also yields to playback started outside the Dock (#583).
+    // Consent only governs keeping video audio during a driving restriction.
+    fun shouldYieldToMusic(now: NowPlaying, automatic: Boolean, audio: VideoAudioPreference) =
+        (automatic || audio.enabled) && musicStarted(now)
+
     fun musicStarted(now: NowPlaying): Boolean =
         now.playing && MusicApps.isKnownPlayer(now.packageName) &&
             (now.packageName != initialPlayer || now.playbackRun != initialRun)

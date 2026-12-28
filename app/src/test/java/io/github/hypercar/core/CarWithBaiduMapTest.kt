@@ -1,13 +1,13 @@
 package io.github.hypercar.core
 
-import io.github.hypercar.spike.xiaomiVisibleMapWindow
+import io.github.hypercar.spike.visibleProjectedMap
 import io.github.hypercar.spike.xiaomiMapDisplay
 import io.github.hypercar.spike.matchesVisibleAmap
 import io.github.hypercar.spike.amapWriteCandidates
-import io.github.hypercar.spike.XiaomiBaiduWindows
-import io.github.hypercar.spike.xiaomiBaiduFocus
+import io.github.hypercar.spike.ProjectedWindows
+import io.github.hypercar.spike.projectedWindowFocus
 import io.github.hypercar.spike.carWithMapIdentity
-import io.github.hypercar.spike.xiaomiBaiduWindows
+import io.github.hypercar.spike.projectedWindows
 import io.github.hypercar.spike.ShellInstrumentMap
 import io.github.hypercar.carui.MapProvider
 import org.junit.Assert.*
@@ -75,7 +75,148 @@ class CarWithBaiduMapTest {
     """.trimIndent()
 
     private fun select(windows: String, info: String = displays, hosts: List<CarWithMapIdentity> = sources) =
-        xiaomiVisibleMapWindow(hosts, info.lines(), windows.lines()) { 10309 }?.first
+        visibleProjectedMap(hosts, info.lines(), windows.lines()) { 10309 }?.first
+
+    private fun layer(id: Int, pkg: String, activity: String, token: String = "c412500") =
+        window(id, activity, token).replace("com.baidu.BaiduMap", pkg)
+            .replace("isReadyForDisplay()=true", "isReadyForDisplay()=true mWindowRemovalAllowed=false")
+
+    @Test fun autoMovesWithItsWindowTokenBetweenMiniMapAndOneOfTwoIdenticalParentDisplays() {
+        val auto = MapProvider.AMAP_AUTO
+        val home = layer(13, host, "com.carwith.launcher.home.HomeActivity", "75d344a")
+        fun autoLayer(id: Int) = layer(id, auto.packageName, auto.mapActivity)
+        fun observe(info: String, dump: String) = xiaomiMapDisplay(sources, info.lines(), { (home + "\n" + dump).lines() }) {
+            assertEquals(auto.packageName, it)
+            10309
+        }
+        val compact = requireNotNull(observe(displays, autoLayer(12)))
+        val focused = display(14, "Window{c412500 u0 ${auto.packageName}/${auto.mapActivity}}")
+        val expanded = requireNotNull(observe(focused, autoLayer(14)))
+        assertEquals(card, compact.displayOnly())
+        assertEquals(full, expanded.displayOnly())
+        assertEquals(compact.windowToken, expanded.windowToken)
+        assertEquals(auto, expanded.mapProvider)
+        assertFalse(expanded.xiaomiBaidu)
+        assertTrue(expanded.requiresWindowProof)
+        assertEquals(expanded, CarWithMapObservation.parse(expanded.wire() + "focused").source)
+        assertEquals(compact, CarWithMapObservation.parse(compact.wire() + "away").source)
+        assertNull(CarWithMapObservation.parse(compact.wire() + "focused").source)
+        assertNull(observe(displays, autoLayer(0)))
+        assertNull(observe(displays, autoLayer(12) + "\n" + autoLayer(14)))
+        assertNull(observe(displays, autoLayer(12).replace("HAS_DRAWN", "DRAW_PENDING")))
+        assertNull(observe(displays.replace("visible=false", "visible=true"), autoLayer(12)))
+        val replaced = requireNotNull(observe(displays, autoLayer(12).replace("4207", "4208")))
+        val state = CarWithMapBindingState<Any>()
+        val owner = Any()
+        val old = state.update(compact, owner)
+        assertFalse(state.verifyWindow(old) { it == expanded })
+        assertFalse(state.verifyWindow(old) { it == replaced })
+        state.update(expanded, owner)
+        assertEquals(0L, state.acquireWrite(old))
+    }
+
+    @Test fun unregisteredLayerOnlyAllowedOnVerifiedDedicatedMiniMap() {
+        fun content(id: Int) = layer(id, "org.example.nav", "org.example.nav.Map")
+        val src = requireNotNull(select(content(12)))
+        assertNull(src.mapProvider)
+        assertTrue(src.contentWindow)
+        assertFalse(src.xiaomiBaidu)
+        assertEquals(src, CarWithMapIdentity.parse(src.wire()))
+        assertNull(select(content(14)))
+        assertNull(select(content(0)))
+        assertNull(select(content(12).replace("10309", "10156")))
+        assertNull(select(content(12).replace("package=org.example.nav", "package=org.other")))
+        assertNull(CarWithMapIdentity.parse(full.wire() + src.wire()[8]))
+        assertNull(CarWithMapIdentity.parse(src.wire().also { it[8] += ":extra" }))
+        assertNull(CarWithMapIdentity.parse(src.wire().also { it[1] = "virtual:other" }))
+    }
+
+    @Test fun systemCarLifeBindsAnAutoLayerWithoutAcceptingTheLauncherOrPhysicalDisplay() {
+        val owner = "com.baidu.carlife.xiaomi"
+        val system = full.copy(ownerPackage = owner, name = "CarLife", uniqueId = "virtual:$owner,10156,CarLife,5")
+        val auto = MapProvider.AMAP_AUTO
+        val content = layer(14, auto.packageName, auto.mapActivity)
+        fun find(dump: String) = select(dump, display(14), listOf(system))
+        val src = requireNotNull(find(content))
+        assertEquals(system, src.displayOnly())
+        assertEquals(auto, src.mapProvider)
+        assertTrue(src.contentWindow && src.systemMapWindow)
+        assertTrue(src.requiresWindowProof)
+        assertFalse(src.boundXiaomiWindow)
+        assertEquals(src, CarWithMapObservation.parse(src.wire() + "away", owner).source)
+        assertNull(CarWithMapObservation.parse(src.wire() + "away", host).source)
+        assertNull(find(content.replace("mDisplayId=14", "mDisplayId=0")))
+        assertNull(find(content.replace(auto.mapActivity, "com.autonavi.amapauto.WelcomeActivity")))
+        assertNull(find(layer(14, owner, "$owner.Launcher")))
+        assertNull(find(layer(14, "org.example.other", "org.example.other.Video")))
+    }
+
+    @Test fun systemUcarProofRejectsDesktopAndLateFramesEvenIfTheTokenDidNotChange() {
+        val hostPkg = "com.baidu.carlife.vivo"
+        val system = full.copy(ownerPackage = hostPkg, name = "virtual", uniqueId = "virtual:$hostPkg,10156,virtual,5")
+        val other = system.copy(id = 12, uniqueId = "virtual:$hostPkg,10156,virtual,6")
+        val app = MapProvider.AMAP
+        val ucar = layer(14, app.packageName, app.mapActivity)
+        val auto = layer(12, MapProvider.AMAP_AUTO.packageName, MapProvider.AMAP_AUTO.mapActivity, "fea")
+        val home = layer(14, hostPkg, "$hostPkg.HomeActivity", "11aa")
+        fun proof(info: String, detail: String) = visibleProjectedMap(listOf(system, other), info.lines(),
+            detail.lines(), writing = true) { 10309 }?.first
+        val old = requireNotNull(proof(displays, ucar))
+        assertTrue(old.requiresWindowProof)
+        assertTrue(old.systemMapWindow)
+        assertEquals(old, CarWithMapIdentity.parse(old.wire()))
+        assertNotNull(old.surfaceKey)
+        val replacement = requireNotNull(proof(displays, ucar.replace("4207", "4210")))
+        assertEquals(old.windowToken, replacement.windowToken)
+        assertNotEquals(old, replacement)
+        val legacy = ucar.lines().filterNot { "mSurfaceController=" in it }.joinToString("\n")
+        val tokenOnly = requireNotNull(proof(displays, legacy))
+        assertNull(tokenOnly.surfaceKey)
+        assertEquals(old.windowToken, tokenOnly.windowToken)
+        for (broken in listOf(ucar.replace("ac57382", "0"), ucar.replace("280dpi", "unknown"),
+            ucar.replace("mOwnerUid=10309", "mOwnerUid=invalid"),
+            ucar.substringBefore("mSurfaceController=") + "mSurfaceController",
+            ucar.lines().filterNot { "mOwnerUid=" in it }.joinToString("\n"),
+            ucar.replace("mSurfaceController=Surface(", "mSurface=invalid("),
+            ucar + "\n  mSurface=Surface(name=other#123)/@0xcafe")) {
+            assertNull(proof(displays, broken))
+            assertNull(select(broken, displays, listOf(system, other)))
+        }
+        val focusedHome = display(14, "Window{11aa u0 $hostPkg/$hostPkg.HomeActivity}")
+        assertNull(proof(focusedHome, ucar))
+        assertEquals(old, proof(focusedHome + "\n mTopFullscreenOpaqueWindowState=" +
+            "Window{c412500 u0 ${app.packageName}/${app.mapActivity}}", ucar))
+        assertNull(proof(displays, ucar + "\n" + home))
+        assertNull(proof(displays, home + "\n" + ucar))
+        assertNull(proof(display(14) + "\n mTopFullscreenOpaqueWindowState=Window{11aa u0 $hostPkg/$hostPkg.HomeActivity}", ucar))
+        assertNull(proof(displays, ucar + "\n" + auto))
+        assertNull(proof(displays, ucar.replace("HAS_DRAWN", "DRAW_PENDING")))
+        assertNull(proof(displays, ucar.replace("mDisplayId=14", "mDisplayId=0")))
+        assertEquals(old, proof(displays, ucar + "\n" + home.replace("mDisplayId=14", "mDisplayId=0")))
+        val state = CarWithMapBindingState<Any>()
+        val service = Any()
+        val ticket = state.update(old, service)
+        assertFalse(state.verifyWindow(ticket) { it == replacement })
+        assertFalse(state.verifyWindow(ticket) { it == proof(displays, auto) })
+        assertFalse(state.verifyWindow(ticket) { state.update(requireNotNull(proof(displays, auto)), service); true })
+        assertEquals(0L, state.acquireWrite(ticket))
+    }
+
+    @Test fun competingUnregisteredMiniMapForcesFullArbitrationOnUcarWrite() {
+        val app = MapProvider.AMAP
+        val main = layer(14, app.packageName, app.mapActivity)
+        val bound = requireNotNull(select(main))
+        val competing = layer(12, "org.example.nav", "org.example.nav.Map", "ffa")
+        val dump = ProjectedWindows(displays.lines(), (main + "\n" + competing).lines())
+        val candidates = amapWriteCandidates(bound, dump) { sources }
+        assertEquals(sources, candidates)
+        assertFalse(matchesVisibleAmap(bound, candidates, dump))
+        val staleTop = display(14) + "\n mTopFullscreenOpaqueWindowState=Window{111 u0 $host/$host.HomeActivity}"
+        assertFalse(matchesVisibleAmap(bound, sources, ProjectedWindows(staleTop.lines(), main.lines())))
+        val switched = display(12, "Window{aee u0 ${app.packageName}/${app.mapActivity}}") + "\n" + display(14)
+        val auto = layer(14, MapProvider.AMAP_AUTO.packageName, MapProvider.AMAP_AUTO.mapActivity)
+        assertNull(visibleProjectedMap(sources, switched.lines(), auto.lines(), writing = true) { 10309 })
+    }
 
     @Test fun sameTokenDoesNotAuthorizeTheSurfaceBeforeResizeOrRelaunch() {
         val original = requireNotNull(select(window()))
@@ -94,6 +235,42 @@ class CarWithBaiduMapTest {
         assertNull(select(window() + "\n  mAnimatingExit=true mDestroying=false"))
         assertNull(select(window().replace("ac57382", "0")))
         assertNull(select(window().replace("mObscured=false", "mObscured=true")))
+    }
+
+    @Test fun sameUcarTokenWithNewSurfaceRetiresTheOldEncoderTicket() {
+        val app = MapProvider.AMAP
+        val visible = layer(14, app.packageName, app.mapActivity)
+        val source = requireNotNull(select(visible))
+        val resized = requireNotNull(select(visible.replace("4207", "4211")))
+        assertEquals(source.amapWindowToken, resized.amapWindowToken)
+        assertNotEquals(source.surfaceKey, resized.surfaceKey)
+        assertEquals(resized, CarWithMapObservation.parse(resized.wire() + "focused").source)
+        val state = CarWithMapBindingState<Any>()
+        val owner = Any()
+        val old = state.update(source, owner)
+        val current = state.update(resized, owner)
+        assertFalse(state.clearAfterCapture(old, 1, 1))
+        assertEquals(0L, state.acquireWrite(old))
+        assertTrue(state.isCurrent(current))
+        assertTrue(matchesVisibleAmap(resized, sources, ProjectedWindows(displays.lines(),
+            visible.replace("4207", "4211").lines())))
+    }
+
+    @Test fun poweredOffMapWithCachedFocusDoesNotVetoTheLiveDisplay() {
+        val inactive = CarWithMapDisplaySelectionTest.DisplayInfo(host, full)
+        val active = CarWithMapDisplaySelectionTest.DisplayInfo(host, card)
+        val cached = title(big, "def")
+        val info = display(12, title(mini, "abc")) + "\n" + display(14, cached) +
+            "\n mTopFullscreenOpaqueWindowState=$cached"
+        fun verify() = visibleProjectedMap(listOfNotNull(
+            carWithMapIdentity(card.id, active, requirePowered = true),
+            carWithMapIdentity(full.id, inactive, requirePowered = true)),
+            info.lines(), window().lines(), writing = true) { 10309 }?.first
+        assertNull(verify())
+        inactive.state = 1
+        assertEquals(card, verify()?.displayOnly())
+        inactive.state = 2
+        assertNull(verify())
     }
 
     @Test fun poweredOffDisplayCannotSupplyBaiduFramesEvenIfItsIdentitySurvives() {
@@ -115,10 +292,10 @@ class CarWithBaiduMapTest {
         fun choose(lines: String) = xiaomiMapDisplay(sources, focus.lines(), { lines.lines() }) { 10309 }
         assertNull(choose(old + "\n" + window()))
         assertEquals(card, choose(old.replace("isVisible=true", "isVisible=false") + "\n" + window())?.displayOnly())
-        val bound = full.copy(amapWindowToken = "def")
+        val bound = requireNotNull(select(old))
         var enumerations = 0
         fun proof(displays: String, lines: String): Boolean {
-            val dump = XiaomiBaiduWindows(displays.lines(), lines.lines())
+            val dump = ProjectedWindows(displays.lines(), lines.lines())
             val candidates = amapWriteCandidates(bound, dump) { enumerations++; sources }
             return matchesVisibleAmap(bound, candidates, dump)
         }
@@ -133,24 +310,41 @@ class CarWithBaiduMapTest {
         assertFalse(proof(fullFocus, old + "\nDUMP TIMEOUT"))
         assertTrue(proof(fullFocus, old))
         assertEquals(3, enumerations)
+        val launcher = "Window #8 Window{abc u0 com.android.launcher/.Home}:"
+        assertTrue(proof(fullFocus, "$launcher\n mDisplayId=0 taskId=1\n$old"))
+        assertEquals(3, enumerations)
+        for (fields in listOf("", " mDisplayId=13", " mDisplayId=0\n mDisplayId=14")) {
+            val dump = ProjectedWindows(fullFocus.lines(), "$launcher\n$fields\n$old".lines())
+            amapWriteCandidates(bound, dump) { enumerations++; sources }
+        }
+        assertEquals(6, enumerations)
         assertFalse(proof(fullFocus, old.replace("def", "abc")))
+        assertFalse(proof(fullFocus, old.replace("4207", "4208")))
+        assertFalse(proof(fullFocus, old.replace("280dpi", "336dpi")))
+        assertFalse(proof(fullFocus, old.replace("10309", "10311")))
+        assertFalse(proof(fullFocus, old.replace("mSurfaceController=", "unrelated=")))
+        assertEquals(bound, CarWithMapIdentity.parse(bound.wire()))
         assertFalse(proof(fullFocus, old.replace("mDisplayId=14", "mDisplayId=0")))
         assertFalse(proof(fullFocus, old.replace("isVisible=true", "isVisible=false")))
         assertEquals(bound, choose(old + "\n" + window(visible = false)))
         assertEquals(bound, choose(old + "\n" + window(0)))
         assertNull(choose(old + "\nDUMP TIMEOUT"))
         assertEquals(bound, xiaomiMapDisplay(sources, display(14, "Window{def u0 $amap}").lines(),
-            { error("ordinary AMap should stay on the fast path") }) { error("unrelated UID lookup") })
+            { old.lines() }) { 10309 })
         val handset = display(0, title(big, "aaa")) + "\n" + display(14, "Window{def u0 $amap}")
         assertEquals(bound, xiaomiMapDisplay(sources, handset.lines(),
-            { error("handset task must not require a second dump") }) { error("unrelated UID lookup") })
+            { old.lines() }) { 10309 })
     }
 
     @Test fun amapWindowProofSurvivesBinderButNotCardReplacementOrReselection() {
         fun focused(id: Int, token: String) = display(id,
             "Window{$token u0 com.autonavi.minimap/com.autonavi.map.activity.UcarMapActivity}")
-        fun selectAmap(lines: String) = xiaomiMapDisplay(sources, lines.lines(), { emptyList() }) { null }
-        val first = requireNotNull(selectAmap(focused(12, "abc")))
+        fun selectAmap(id: Int, token: String, suffix: String = ""): CarWithMapIdentity? {
+            val app = MapProvider.AMAP
+            return xiaomiMapDisplay(sources, (focused(id, token) + suffix).lines(),
+                { layer(id, app.packageName, app.mapActivity, token).lines() }) { 10309 }
+        }
+        val first = requireNotNull(selectAmap(12, "abc"))
         assertEquals(card, first.displayOnly())
         assertEquals("abc", first.amapWindowToken)
         assertEquals(first, CarWithMapObservation.parse(first.wire() + "away").source)
@@ -158,15 +352,17 @@ class CarWithBaiduMapTest {
         assertNull(CarWithMapIdentity.parse(card.wire() + "amap:"))
         assertNull(CarWithMapIdentity.parse(card.wire() + "amap:abc:extra"))
         assertNull(CarWithMapIdentity.parse(first.wire().also { it[4] = "com.oplus.test" }))
-        assertNull(selectAmap(focused(0, "abc")))
-        assertNull(selectAmap(focused(12, "abc") + "\n" + focused(14, "def")))
-        assertNull(selectAmap(focused(12, "abc") + "\nDUMP TIMEOUT"))
+        assertNull(selectAmap(0, "abc"))
+        val switched = focused(12, "abc") + "\n" + focused(14, "def")
+        assertFalse(matchesVisibleAmap(first, sources, ProjectedWindows(switched.lines(),
+            layer(12, MapProvider.AMAP.packageName, MapProvider.AMAP.mapActivity, "abc").lines())))
+        assertNull(selectAmap(12, "abc", "\nDUMP TIMEOUT"))
 
         val state = CarWithMapBindingState<Any>()
         val service = Any()
         val old = state.update(first, service)
-        assertFalse(state.verifyWindow(old) { it == selectAmap(focused(14, "abc")) })
-        val replacement = requireNotNull(selectAmap(focused(12, "def")))
+        assertFalse(state.verifyWindow(old) { it == selectAmap(14, "abc") })
+        val replacement = requireNotNull(selectAmap(12, "def"))
         assertFalse(state.verifyWindow(old) { it == replacement })
         assertFalse(state.verifyWindow(old) { state.update(replacement, service); true })
         val current = state.update(replacement, service)
@@ -183,7 +379,7 @@ class CarWithBaiduMapTest {
         val info = display(14, title(big, "abc")).lines()
         val foreground = CarWithForegroundEntry()
         fun update(lines: List<String>): Long {
-            val obs = CarWithMapObservation.parse(src.wire() + xiaomiBaiduFocus(src, lines))
+            val obs = CarWithMapObservation.parse(src.wire() + projectedWindowFocus(src, lines))
             assertEquals(src, obs.source)
             foreground.observe(obs.focused, obs.parentId)
             return foreground.current
@@ -192,7 +388,17 @@ class CarWithBaiduMapTest {
         assertTrue(first > 0L)
         assertEquals(0L, update(displays.lines()))
         assertEquals(first, update(info))
-        assertEquals("away", xiaomiBaiduFocus(requireNotNull(select(window())), displays.lines()))
+        assertEquals("away", projectedWindowFocus(requireNotNull(select(window())), displays.lines()))
+    }
+
+    @Test fun baiduGuidanceCannotUseDisplayZeroOrAnUnboundOrForgedDisplay() {
+        val source = requireNotNull(select(window()))
+        assertTrue(source.verifiedXiaomiHost())
+        assertFalse(source.displayOnly().xiaomiBaidu)
+        assertNull(CarWithMapIdentity.parse(source.wire().also { it[0] = "0" }))
+        assertNull(CarWithMapIdentity.parse(source.wire().also { it[1] = "local:0" }))
+        assertNull(CarWithMapIdentity.parse(source.wire().also { it[5] = "1" }))
+        assertNull(CarWithMapIdentity.parse(source.wire().also { it[8] = "baidu:abc" }))
     }
 
     @Test fun onlyVisibleBaiduWindowCountsAndCardMayHostTheFullActivity() {
@@ -208,6 +414,13 @@ class CarWithBaiduMapTest {
         val moved = requireNotNull(select(window(12, big, "def")))
         assertEquals(card, moved.displayOnly())
         assertEquals(expanded.windowToken, moved.windowToken)
+        assertNull(onCard.baiduMapDpi)
+        assertEquals(280, moved.baiduMapDpi)
+        assertNull(full.copy(amapWindowToken = "def").baiduMapDpi)
+        assertEquals(280, expanded.baiduMapDpi)
+        val resized = requireNotNull(select(window(14, big, "def").replace("280dpi", "336dpi")))
+        assertEquals(336, CarWithMapIdentity.parse(resized.wire())?.baiduMapDpi)
+        assertNull(resized.copy(id = 0).baiduMapDpi)
         assertNull(select(window() + "\n" + window(14, big, "def")))
         assertNull(select(window(14, mini)))
         assertNull(select(window() + "\n" + window(14, big, "def")
@@ -235,7 +448,7 @@ class CarWithBaiduMapTest {
         assertNull(select(window() + "\nDUMP TIMEOUT"))
         assertNull(select(window(), displays + "\nDUMP TIMEOUT"))
         assertNull(select(window(), display(12).replace("mCurrentFocus=null", "")))
-        assertNull(xiaomiVisibleMapWindow(sources, displays.lines(), window().lines()) { 110309 })
+        assertNull(visibleProjectedMap(sources, displays.lines(), window().lines()) { 110309 })
     }
 
     @Test fun wireIdentityAndStaleSamplesAreBoundToProviderDisplayAndWindow() {
@@ -295,12 +508,12 @@ class CarWithBaiduMapTest {
         val windows = mutableListOf(window(), window().replace("280dpi", "336dpi"), window(14, big))
         val seen = mutableListOf<String>()
         fun read(): CarWithMapIdentity? {
-            val dump = xiaomiBaiduWindows { query ->
+            val dump = projectedWindows { query ->
                 seen += query
                 (prefix + displays + "\n" + windows.removeAt(0) + "\n mGlobalConfiguration={}\n mCurrentFocus=null").lines()
             } ?: return null
             assertFalse(dump.displays.any { "Window #" in it })
-            return xiaomiVisibleMapWindow(sources, dump.displays, dump.windows) { 10309 }?.first
+            return visibleProjectedMap(sources, dump.displays, dump.windows) { 10309 }?.first
         }
         val first = requireNotNull(read())
         assertNotEquals(first, read())
@@ -312,8 +525,8 @@ class CarWithBaiduMapTest {
         val prefix = "WINDOW MANAGER DISPLAY CONTENTS\n$displays\n"
         val old = window()
         val incoming = window(14, big, "def")
-        assertNull(xiaomiBaiduWindows { (prefix + old).lines() })
-        assertNull(xiaomiBaiduWindows { (prefix + old + "\n" + incoming.substringBefore("mHasSurface")).lines() })
+        assertNull(projectedWindows { (prefix + old).lines() })
+        assertNull(projectedWindows { (prefix + old + "\n" + incoming.substringBefore("mHasSurface")).lines() })
         assertNull(select(old + "\n" + incoming.substringBefore("isVisible")))
         assertNull(select(old + "\n" + incoming.substringBefore("mDisplayId")))
         assertNull(select(old + "\n  mActivityRecord.visibleRequested=false"))
@@ -327,7 +540,7 @@ class CarWithBaiduMapTest {
 
     @Test fun olderDumpLayoutGetsFreshSectionsButTimeoutCannotReuseAPartialAnswer() {
         val queries = mutableListOf<String>()
-        val compatible = requireNotNull(xiaomiBaiduWindows { section ->
+        val compatible = requireNotNull(projectedWindows { section ->
             queries += section
             when (section) {
                 "displays" -> displays.lines()
@@ -337,22 +550,22 @@ class CarWithBaiduMapTest {
         })
         assertEquals(listOf("visible-apps", "displays", "windows"), queries)
         assertEquals(window().lines(), compatible.windows)
-        assertNull(xiaomiBaiduWindows { null })
-        assertNull(xiaomiBaiduWindows { (displays + "\n" + window() + "\nDUMP TIMEOUT").lines() })
-        assertNull(xiaomiBaiduWindows { if (it == "windows") null else window().lines() })
+        assertNull(projectedWindows { null })
+        assertNull(projectedWindows { (displays + "\n" + window() + "\nDUMP TIMEOUT").lines() })
+        assertNull(projectedWindows { if (it == "windows") null else window().lines() })
     }
 
     @Test fun expiredWindowRequestsNeverCompleteOrStartAnotherFallback() {
         val combined = ("WINDOW MANAGER DISPLAY CONTENTS\n" + displays + "\n" + window()).lines()
         val queries = mutableListOf<String>()
         var live = true
-        assertNull(xiaomiBaiduWindows({ live }) {
+        assertNull(projectedWindows({ live }) {
             live = false
             combined
         })
-        assertNull(xiaomiBaiduWindows({ live }) { error("expired request") })
+        assertNull(projectedWindows({ live }) { error("expired request") })
         live = true
-        assertNull(xiaomiBaiduWindows({ live }) {
+        assertNull(projectedWindows({ live }) {
             queries.add(it)
             if (it == "displays") live = false
             window().lines()
@@ -362,10 +575,10 @@ class CarWithBaiduMapTest {
 
     @Test fun combinedDumpPreservesImeAndCompetingDisplayGuards() {
         fun choose(info: String, details: String): CarWithMapIdentity? {
-            val dump = requireNotNull(xiaomiBaiduWindows {
+            val dump = requireNotNull(projectedWindows {
                 ("WINDOW MANAGER DISPLAY CONTENTS\n" + info + "\n" + details + "\n mGlobalConfiguration={}").lines()
             })
-            return xiaomiVisibleMapWindow(sources, dump.displays, dump.windows) { 10309 }?.first
+            return visibleProjectedMap(sources, dump.displays, dump.windows) { 10309 }?.first
         }
         assertEquals(card, choose(displays, window())?.displayOnly())
         assertNull(choose(displays.replace("visible=false", "visible=true"), window()))
@@ -411,7 +624,7 @@ class CarWithBaiduMapTest {
         fun waits(vararg frames: String?): List<Long> {
             val delays = mutableListOf<Long>()
             var reads = 0
-            val result = ShellInstrumentMap.captureBaiduMirror({ delays += it }) { frames[reads++] }
+            val result = ShellInstrumentMap.captureContentMirror({ delays += it }) { frames[reads++] }
             assertEquals(frames.last(), result)
             assertEquals(frames.size, reads)
             return delays

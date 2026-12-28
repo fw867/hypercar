@@ -4,6 +4,10 @@ package io.github.hypercar.ui.screens
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import io.github.hypercar.R
+import io.github.hypercar.core.CarWithInstrumentMap
+import io.github.hypercar.carui.MapPresentation
+import io.github.hypercar.carui.MapPreview
+import io.github.hypercar.settings.InstrumentCrop
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -499,6 +503,50 @@ private fun InstrumentMapSwitch(source: String, connected: Boolean, shizukuState
 }
 
 @Composable
+private fun InstrumentCropSettings(source: String) {
+    var expanded by remember(source) { mutableStateOf(false) }
+    TextButton(onClick = { expanded = !expanded }) {
+        Text(stringResource(R.string.phone_cluster_crop), color = ElectricCyan)
+    }
+    if (!expanded) return
+    var region by remember(source) {
+        val current = when {
+            source == "car_ui" -> InstrumentCrop.select(MapPreview.currentInstrumentMap()?.presentation != MapPresentation.CARD)
+            HyperCarRepo.carWithInstrumentMapAllowed -> CarWithInstrumentMap.current()?.cropRegion
+            else -> null
+        }
+        mutableStateOf(current ?: InstrumentCrop.Full)
+    }
+    var steps by remember(region) { mutableStateOf(SettingsStore.instrumentCrop(region)) }
+    fun adjust(next: Int) {
+        SettingsStore.setInstrumentCrop(region, next)
+        steps = SettingsStore.instrumentCrop(region)
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        AdaptiveChoiceGroup(
+            options = listOf(InstrumentCrop.Card to stringResource(R.string.phone_cluster_card),
+                InstrumentCrop.Full to stringResource(R.string.phone_cluster_full)),
+            selected = region, onSelect = { region = it },
+            hint = stringResource(R.string.phone_cluster_crop_hint),
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { adjust(steps - 1) }, enabled = steps > -InstrumentCrop.LIMIT) {
+                Text(stringResource(R.string.phone_cluster_left))
+            }
+            Text(stringResource(R.string.phone_cluster_percent, steps / 2f), color = TextPrimary,
+                style = MaterialTheme.typography.titleSmall)
+            TextButton(onClick = { adjust(steps + 1) }, enabled = steps < InstrumentCrop.LIMIT) {
+                Text(stringResource(R.string.phone_cluster_right))
+            }
+        }
+        TextButton(onClick = { adjust(0) }, enabled = steps != 0, modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.phone_cluster_reset))
+        }
+    }
+}
+
+@Composable
 private fun InstrumentMusicOptions(connected: Boolean) {
     val saved = remember(SettingsRevision.value) { SettingsStore.instrumentMusicMode }
     AdaptiveChoiceGroup(
@@ -526,6 +574,7 @@ private fun ProjectionControlSwitches(source: String, connected: Boolean, shizuk
     val connectedNow by androidx.compose.runtime.rememberUpdatedState(connected)
     val self = source == "car_ui"
     if (SettingsStore.projectionTarget == ProjectionTarget.CarPlay) {
+        InstrumentCropSettings(source)
         Spacer(Modifier.height(if (self) 12.dp else 2.dp))
         InstrumentMusicOptions(connected)
     }

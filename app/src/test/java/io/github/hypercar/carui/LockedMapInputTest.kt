@@ -167,4 +167,85 @@ class LockedMapInputTest {
         val other = MapInputWatch()
         assertTrue(other.probe(other.begin(4), 4_000))
     }
+
+    @Test fun android14ProcessEvidenceIsBoundToBothProcessLifetimes() {
+        val dump = lost.replace("mapFrozen=false", "mapFrozen=process:2175:false")
+            .replace("imeFrozen=false", "imeFrozen=process:322:false")
+        val first = read(dump)
+        assertEquals(123, first.confirmedTask(read(dump)))
+        assertNull(first.confirmedTask(read(dump.replace(":2175:", ":2176:"))))
+        assertNull(first.confirmedTask(read(dump.replace(":322:", ":999:"))))
+        assertNull(first.confirmedTask(read(lost)))
+        for (bad in listOf("process:0:false", "process:x:false", "process:2175:unknown",
+            "process:2175:true", "process:2175:false:true", "unknown")) {
+            assertFalse(read(dump.replace("process:2175:false", bad)).lostFocus)
+            assertFalse(read(dump.replace("process:322:false", bad)).lostFocus)
+        }
+        val normal = read(focused.replace("mapFrozen=false", "mapFrozen=process:2175:false"))
+        assertFalse(normal.lostFocus)
+        assertFalse("2175" in normal.summary)
+    }
+
+    @Test fun projectedMusicAndMapMustNeverRepairEachOthersTaskOrPhoneEditor() {
+        val player = ProjectionInputTarget.media("com.luna.music")!!
+        val dump = lost.replace(pkg, player.packageName)
+        fun app(input: String) = LockedMapInput.parse(428, player, input)
+        val first = app(dump)
+        assertEquals(123, first.confirmedTask(app(dump)))
+        assertNull(first.confirmedTask(read(lost)))
+        assertFalse(app(lost).lostFocus)
+        assertFalse(app(dump.replace("ClientState{displayId=428}", "ClientState{displayId=0}")).lostFocus)
+        assertFalse(app(dump.replace("mCurTokenDisplayId=428", "mCurTokenDisplayId=431")).lostFocus)
+        assertFalse(app(dump.replace("FocusRequests:", "FocusRequests:\nFocusRequests:")).lostFocus)
+        assertFalse(app(focused.replace(pkg, player.packageName)).lostFocus)
+        assertFalse(app(focused.replace(pkg, player.packageName).replace("imeFrozen=false", "imeFrozen=true")
+            .replace("mIsImeShowing=false", "mIsImeShowing=true\nmImeInputTarget=$name")).keyboardOnMap)
+        assertFalse(player.packageName in first.summary)
+    }
+
+    @Test fun onlyValidatedPackagesAndSecondaryDisplaysCanEnterTheProbe() {
+        for (bad in listOf("", "a..b", "com.player/.View", "music player", "a;echo", "a\nb", "-x", "a".repeat(256)))
+            assertNull(ProjectionInputTarget.media(bad))
+        val target = ProjectionInputTarget.media("com.luna.music")!!
+        assertTrue(runCatching { LockedMapInput.probe(0, target) }.isFailure)
+        val command = LockedMapInput.probe(496, target)
+        assertTrue("cmd activity isfrozen" in command)
+        assertTrue("dumpsys -t 1 activity processes" in command)
+        assertTrue(" isFrozen=" in command)
+        assertTrue("frozen com.luna.music" in command)
+        assertFalse("keyevent" in command || "force-stop" in command || "monkey" in command)
+    }
+
+    @Test fun legacyHomeAndDirectHomeOnlyAcceptTheirSecondaryOutputs() {
+        for (home in listOf(494, DirectCarHome.OUTPUT_ID)) {
+            assertTrue(projectionInputDisplay(495, home))
+            assertTrue(projectionInputDisplay(496, home))
+            assertFalse(projectionInputDisplay(0, home))
+            assertFalse(projectionInputDisplay(home, home))
+            assertFalse(projectionInputDisplay(-1, home))
+        }
+        assertFalse(projectionInputDisplay(496, -1))
+        assertFalse(projectionInputDisplay(496, 0))
+    }
+
+    @Test fun completionSamplingIsBoundedAndNeverReplaysAnUncertainUp() {
+        val watch = MapInputWatch()
+        val seq = watch.begin(7)
+        assertTrue(watch.sampleUp(seq, 100))
+        assertFalse(watch.sampleUp(seq, 101))
+        val next = watch.begin(7)
+        assertFalse(watch.sampleUp(seq, 3100))
+        assertFalse(watch.sampleUp(next, 3099))
+        assertTrue(watch.sampleUp(next, 3100))
+        assertTrue(watch.sampleUp(watch.begin(8), 3101))
+        var calls = 0
+        assertEquals("OK pending", sendProjectionUp({ calls++; true },
+            { throw java.util.concurrent.TimeoutException() }, { error("replayed UP") }))
+        assertEquals(1, calls)
+        assertEquals("ERR map input unconfirmed_finish", sendProjectionUp({ calls++; true },
+            { error("lost binder reply") }, { error("replayed UP") }))
+        assertEquals(2, calls)
+        assertEquals("OK", sendProjectionUp({ false }, { error("not submitted") }, { calls++; "OK" }))
+        assertEquals(3, calls)
+    }
 }

@@ -1,5 +1,7 @@
 package io.github.hypercar.navigation
 
+import io.github.hypercar.carui.MapProvider
+
 internal data class CarPlusLinkTrip(val cue: NavigationCue, val epoch: Long, val startedAt: Long,
     val guidanceAt: Long, val lanesAt: Long?, val sameRoadJunctionChangedAt: Long?, val crossedAt: Long? = null,
     val selectedFromEpoch: Long? = null)
@@ -32,12 +34,38 @@ internal class CarWithNavigationState {
     private var afterSourceReset = false
     private companion object { const val REPLAY_MAX_AGE_MS = 90_000L }
     enum class Transition { MISSING, RESUMED, CANCELLED, ARRIVED }
-    @Synchronized fun begin(): Long { token = ++counter; clearRoute(sourceReset = true); return token }
+    private var mapPackage: String? = null
+    @Volatile var mapRevision = 0L
+        private set
+
+    // Discovery can briefly lose the window or move the same app to a new
+    // display. Only a verified change of app retires the gateway's turn.
+    @Synchronized fun observeMap(pkg: String, now: Long): Boolean {
+        val previous = mapPackage
+        mapPackage = pkg
+        if (previous == pkg) return false
+        if (previous == null) {
+            // The first window may arrive after Link already matched an early turn.
+            if (!allowsAmapLink()) {
+                trip.clear()
+                systemTrip.clear()
+                joinedLinkEpoch = null
+                joinedCarRoute = null
+                restartEpoch = null
+            }
+            return false
+        }
+        mapRevision++
+        lastCarStopAt = now
+        clearRoute(sourceReset = true)
+        return true
+    }
+    @Synchronized fun begin(): Long { token = ++counter; mapPackage = null; clearRoute(sourceReset = true); return token }
     @Synchronized fun accepts(sourceToken: Long): Boolean = sourceToken != 0L && sourceToken == token
     @Synchronized fun update(sourceToken: Long, cue: NavigationCue?, now: Long, startsRoute: Boolean = false,
-        replaySampledAt: Long? = null,
+        replaySampledAt: Long? = null, expectedMap: Long = mapRevision,
         transition: (Transition) -> Unit = {}): Boolean {
-        if (!accepts(sourceToken)) return false
+        if (!accepts(sourceToken) || expectedMap != mapRevision) return false
         // Replays seed an empty transport only. Reject them before changing the route
         // generation or the store's timestamp check could leave the two out of sync.
         if (replaySampledAt != null && (cue == null || routeGeneration != null ||
@@ -81,6 +109,8 @@ internal class CarWithNavigationState {
     }
     @Synchronized fun reset(sourceToken: Long, invalidateMap: () -> Unit = {}): Boolean {
         if (!accepts(sourceToken)) return false
+        mapPackage = null
+        mapRevision++
         invalidateMap()
         val hadRoute = routeGeneration != null
         clearRoute(sourceReset = true)
@@ -90,6 +120,7 @@ internal class CarWithNavigationState {
         // NavigationSources.clear also tears down the Link binding. The next
         // session can use its own early guidance and lanes from the outset.
         token = 0
+        mapPackage = null
         afterSourceReset = false
         clearRoute()
     }
@@ -112,6 +143,17 @@ internal class CarWithNavigationState {
         store.clear()
     }
     private fun replayCurrent(now: Long) = replaySampledAt?.let { it in (now - REPLAY_MAX_AGE_MS)..now } != false
+
+    // Keep the last verified app across brief card/fullscreen gaps. A missing
+    // binding alone is not evidence that the user switched back to AMap.
+    @Synchronized fun allowsAmapLink() = mapPackage == null || mapPackage == MapProvider.AMAP.packageName
+
+    @Synchronized fun gatewaySnapshot(now: Long): NavigationCue? =
+        if (replayCurrent(now)) store.snapshot(now) else null
+
+    @Synchronized fun liveGatewayTurn(now: Long): NavigationCue? =
+        if (replaySampledAt == null && !guidanceMissing && routeGeneration != null)
+            store.snapshot(now)?.takeIf { it.routeGeneration == routeGeneration } else null
     @Synchronized fun ownedRouteGeneration(now: Long): Long? = routeGeneration.takeIf { replayCurrent(now) }
 
     @Synchronized fun carPlusSnapshot(now: Long, link: CarPlusLinkTrip?, allowRouteContinuity: Boolean): NavigationCue? =
@@ -119,7 +161,8 @@ internal class CarWithNavigationState {
 
     private fun linkedSnapshot(now: Long, link: CarPlusLinkTrip?, allowRouteContinuity: Boolean,
         matcher: CarWithHudTrip): NavigationCue? {
-        val cue = if (replayCurrent(now)) store.snapshot(now) else null
+        val cue = gatewaySnapshot(now)
+        if (!allowsAmapLink()) return cue
         // A caller can have captured a Link snapshot just before a path/binding switch.
         // Ignore it without revoking the new junction's continuity.
         if (link != null) {
@@ -171,6 +214,7 @@ internal class CarWithNavigationState {
 
     @Synchronized fun systemHudSnapshot(now: Long, link: CarPlusLinkTrip?,
         log: ((String) -> Unit)? = null): NavigationCue? {
+        if (!allowsAmapLink()) return gatewaySnapshot(now)
         val cue = linkedSnapshot(now, link, true, systemTrip) ?: return null
         val outcome = when {
             link == null -> "no_link"
@@ -193,7 +237,8 @@ internal class CarWithNavigationState {
 
     @Synchronized fun snapshot(now: Long, link: ClusterRouteObservation? = null,
         allowRouteContinuity: Boolean = false): NavigationCue? {
-        val cue = if (replayCurrent(now)) store.snapshot(now) else null
+        val cue = gatewaySnapshot(now)
+        if (!allowsAmapLink()) return cue
         if (cue == null || replaySampledAt != null ||
             lastCarStopAt != Long.MIN_VALUE && (link?.confirmedStartedAt ?: Long.MIN_VALUE) <= lastCarStopAt ||
             afterSourceReset && (link?.guidanceAt ?: Long.MIN_VALUE) <= routeStartedAt) {

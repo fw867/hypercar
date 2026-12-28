@@ -16,7 +16,6 @@ import android.system.StructPollfd
 import android.view.SurfaceControl
 import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.core.CarWithMapIdentity
-import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.carui.dedicatedMapWindow
 import io.github.hypercar.carui.instrumentMapWindow
@@ -29,7 +28,7 @@ internal object ShellInstrumentMap {
     fun capture(
         context: Context, id: Int, width: Int, height: Int, areaWidth: Int, areaHeight: Int,
         fillBackground: Boolean, cropLeft: Int, cropTop: Int, pixels: SharedMemory, source: CarWithMapIdentity? = null,
-        provider: MapProvider = MapProvider.AMAP, bound: () -> Boolean,
+        provider: MapProvider? = MapProvider.AMAP, bound: () -> Boolean,
     ): IntArray? {
         if (id <= 0 || source != null && (source.id != id || source.type != 5)) return null
         val plan = InstrumentMapCapture.plan(width, height, areaWidth, areaHeight, fillBackground,
@@ -39,8 +38,8 @@ internal object ShellInstrumentMap {
         val trackedWindow = source?.windowToken != null || source?.amapWindowToken != null
         if (!bound()) return if (trackedWindow) intArrayOf() else null
         if (pixels.size != plan.byteCount) return null
-        if (!provider.supportsInstrumentMap || source != null && provider != source.mapProvider) return null
-        val pkg = provider.packageName
+        if (provider?.supportsInstrumentMap == false || source != null && provider != source.mapProvider) return null
+        val pkg = source?.layerPackage ?: provider?.packageName ?: return null
         val pm = context.packageManager
         val uid = pm.getApplicationInfo(pkg, 0).uid
         // Shared UIDs cannot distinguish other packages' layers.
@@ -57,7 +56,7 @@ internal object ShellInstrumentMap {
                     bound().also { current -> if (trackedWindow && !current) lostWindow = true }
                 }
             },
-            captureUid = { ownerUid -> captureLayers(id, plan, ownerUid, source?.xiaomiBaidu == true) },
+            captureUid = { ownerUid -> captureLayers(id, plan, ownerUid, source?.contentWindow == true) },
             publish = publish@{ image ->
                 if (image.rowBytes != image.width * 4) return@publish null
                 val buffer = pixels.mapReadWrite()
@@ -71,24 +70,26 @@ internal object ShellInstrumentMap {
         return if (lostWindow) intArrayOf() else result
     }
 
-    private fun mapWindow(context: Context, id: Int, source: CarWithMapIdentity?, provider: MapProvider, uid: Int,
+    private fun mapWindow(context: Context, id: Int, source: CarWithMapIdentity?, provider: MapProvider?, uid: Int,
         direct: Boolean, onWindowLost: () -> Unit): io.github.hypercar.carui.InstrumentMapWindow? {
-        if (source?.xiaomiBaidu == true) return ShellCarWithMap.currentBaiduWindow(context, source, onWindowLost)
-        if (source?.xiaomiAmap == true && source.amapWindowToken == null) return null
-        val displays = windowDump("displays", direct) ?: return null
+        if (source != null && source.id != id) return null
+        if (source?.contentWindow == true && !source.systemMapWindow)
+            return ShellCarWithMap.currentContentWindow(context, source, onWindowLost = onWindowLost)
+        if (provider == null) return null
+        if (source?.xiaomiAmap == true) {
+            val token = source.amapWindowToken ?: return null
+            if (!ShellCarWithMap.currentXiaomiAmap(source, false, onWindowLost)) return null
+            return io.github.hypercar.carui.InstrumentMapWindow(token, uid / 100_000)
+        }
+        // System CarLife+ needs two full sections, each with its own capture budget.
+        val displays = (if (source?.systemMapWindow == true) ShellCarWithMap.systemWindowDump("displays")
+            else windowDump("displays", direct)) ?: return null
         if (source == null) return dedicatedMapWindow(displays, id, provider, uid) { windowDump("windows") }
-        val current = if (source.windowToken != null || source.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES ||
-                source.ownerPackage == CarWithSourceProvider.Xiaomi.packageName && hasBaiduCarTask(displays)) {
-            if (source.id != id) return null
+        return if (source.windowToken != null || source.ownerPackage in StartupRequirements.SYSTEM_MAP_PACKAGES) {
             ShellCarWithMap.currentSystemWindow(context, source, displays, direct, onWindowLost)
         } else instrumentMapWindow(displays.asSequence(), id, provider) {
             windowDump("windows", direct)?.let { visibleInstrumentMapWindow(it, id) }
         }
-        if (current != null && source.amapWindowToken != null && current.token != source.amapWindowToken) {
-            onWindowLost()
-            return null
-        }
-        return current
     }
 
     internal fun windowDump(section: String, direct: Boolean = false): List<String>? =
@@ -108,13 +109,19 @@ internal object ShellInstrumentMap {
         return shell()
     }
 
-    private fun shellWindowDump(section: String): List<String>? {
-        val process = ProcessBuilder("/system/bin/timeout", "2", "/system/bin/dumpsys", "-t", "1", "window", section)
+    internal fun shellWindowDump(section: String, cancellation: WindowDumpCancellation? = null): List<String>? {
+        val command = listOf("/system/bin/dumpsys", "-t", "1", "window", section)
+        // A bounded worker must own the actual pipe writer, not the timeout wrapper.
+        val process = ProcessBuilder(if (cancellation == null) listOf("/system/bin/timeout", "2") + command else command)
             .redirectErrorStream(true).start()
         return try {
+            cancellation?.register { process.destroyForcibly() }
             val lines = process.inputStream.bufferedReader().use { it.readLines() }
             lines.takeIf { process.waitFor() == 0 }
-        } finally { process.destroy() }
+        } finally {
+            cancellation?.release()
+            process.destroy()
+        }
     }
 
     private fun windowService() = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
@@ -149,7 +156,7 @@ internal object ShellInstrumentMap {
         }
     }
 
-    private fun captureLayers(id: Int, plan: InstrumentMapCapture, uid: Int, baidu: Boolean): Bitmap? {
+    private fun captureLayers(id: Int, plan: InstrumentMapCapture, uid: Int, contentWindow: Boolean): Bitmap? {
         val binder = windowService()
         val windowApi = Class.forName("android.view.IWindowManager")
         val wm = Class.forName("android.view.IWindowManager\$Stub").getMethod("asInterface", IBinder::class.java)
@@ -171,7 +178,7 @@ internal object ShellInstrumentMap {
             builderType.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, plan.scale)
             val args = filteredArgs(builder, uid)
             val capture = api.getMethod("captureLayers", argsType)
-            val shot = if (baidu) captureBaiduMirror { capture.invoke(null, args) }
+            val shot = if (contentWindow) captureContentMirror { capture.invoke(null, args) }
                 else captureLatchedMirror { capture.invoke(null, args) }
             if (shot == null) return null
             val shotType = shot.javaClass
@@ -195,7 +202,7 @@ internal object ShellInstrumentMap {
 
     // A Xiaomi mirror often commits within one refresh. Try it early while
     // retaining the same 40 ms wait budget and the original UID-filtered mirror.
-    internal inline fun <T> captureBaiduMirror(waitMs: (Long) -> Unit = { Thread.sleep(it) }, capture: () -> T?): T? {
+    internal inline fun <T> captureContentMirror(waitMs: (Long) -> Unit = { Thread.sleep(it) }, capture: () -> T?): T? {
         capture()?.let { return it }
         waitMs(12)
         capture()?.let { return it }

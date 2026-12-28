@@ -171,7 +171,9 @@ internal class WifiIap2Protocol(
     private val receiverTripCache = if (profileId in setOf("bmw_id85", "bmw_id6", "bmw_id9"))
         RouteGuidanceSession.ReceiverTripCache() else null
     private val includeJunctionGeometry = profileId == "audi_mib3"
-    private var navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry, log = log)
+    private fun newNavigationSession() = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry,
+        ccnc = profileId == HeadUnitProfiles.HYUNDAI_CCNC_ID, log = log)
+    private var navigation = newNavigationSession()
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = callSample, observeCalls = { callStateSource?.setSubscribed(it) }, wifi = true, clock = callClock,
@@ -322,7 +324,7 @@ internal class WifiIap2Protocol(
             verifiedMfiKey = null
             authenticated = false
             subscriptions.reset()
-            navigation = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry, log = log)
+            navigation = newNavigationSession()
             phase = "LINK"
             // Replacing an unconfirmed offer must not extend the initial handshake indefinitely.
             awaitingFreshSyn = trigger != Iap2LinkEngine.SYN_REPLACEMENT

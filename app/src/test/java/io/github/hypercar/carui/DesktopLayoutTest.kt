@@ -19,18 +19,37 @@ class DesktopLayoutTest {
         getJSONObject(slot).put(if (portrait) "portraitBox" else "box", JSONArray(box))
     }
 
-    @Test fun menuAvoidsFloatingDockOnWidePortraitAndSideLayouts() {
-        for ((w, h, dock) in listOf(
-            Triple(2736, 800, DisplayRect(1680, 640, 1024, 144)),
-            Triple(540, 960, DisplayRect(8, 10, 524, 90)),
-            Triple(1280, 480, DisplayRect(12, 8, 88, 464)),
-            Triple(1280, 480, DisplayRect(1140, 8, 88, 464)),
-        )) {
-            val page = dock.menuBesideDock(w, h)
-            assertNull(page.intersect(dock))
-            assertEquals(page, page.intersect(DisplayRect(0, 0, w, h)))
-            assertTrue(page.width * page.height > w * h * .75)
-        }
+    @Test fun menuAndFullscreenReserveOnlyTheRailAndKeepHomeDockUnchanged() {
+        val json = JSONObject(root.resolve("builtin/desktops/lagoon.json").readText())
+        fun parse() = ThemeFormat.parse(json.toString().toByteArray())
+        val original = parse()
+        val fallback = requireNotNull(original.sideDockLayout(1280, 480, 1f))
+        assertEquals(DisplayRect(10, 10, 88, 460), fallback.rail)
+        assertEquals(DisplayRect(98, 0, 1182, 480), fallback.page)
+        assertSame(original.widgets[DesktopSlot.DOCK], fallback.appearance)
+        val side = JSONObject("""{"box":[10,20,72,960],"material":"tide","buttonSize":72}""")
+        json.put("sideDock", side)
+        val pack = parse()
+        assertEquals(original.resolve(2736, 800, 1.66f), pack.resolve(2736, 800, 1.66f))
+        val wide = requireNotNull(pack.sideDockLayout(2736, 800, 1.66f))
+        assertEquals(DisplayRect(27, 16, 197, 768), wide.rail)
+        assertEquals(DisplayRect(224, 0, 2512, 800), wide.page)
+        assertSame(pack.widgets.getValue(DesktopSlot.DOCK).material, wide.appearance.material)
+        assertEquals(72, wide.appearance.buttonSize)
+        side.put("box", JSONArray("[850,20,100,960]"))
+        assertEquals(fallback, parse().sideDockLayout(1280, 480, 1f))
+        side.put("buttonSize", 47)
+        assertTrue(runCatching { parse() }.isFailure)
+    }
+
+    @Test fun sidebarUsesPortraitBoxOnlyInPortrait() {
+        val json = JSONObject(root.resolve("builtin/desktops/gt_vertical.json").readText())
+        json.put("api", 2).put("sideDock", JSONObject("""{"box":[10,20,72,960],"portraitBox":[10,10,180,980]}"""))
+        val pack = ThemeFormat.parse(json.toString().toByteArray())
+        val tall = requireNotNull(pack.sideDockLayout(540, 960, 1f))
+        assertEquals(DisplayRect(5, 9, 97, 941), tall.rail)
+        assertEquals(DisplayRect(102, 0, 438, 960), tall.page)
+        assertEquals(104, pack.sideDockLayout(1280, 480, 1f)?.page?.x)
     }
 
     @Test fun onlyAnOverlappingOpenPaneRefitsTheTextureInsideTheClearArea() {

@@ -30,6 +30,7 @@
     <string name="car_switch_music_source">Switch music source</string>
     <string name="car_open_in_music_card">Open in music card</string>
     <string name="car_expand_projected_app">Expand projected app</string>
+    <string name="car_map_fullscreen">Open fullscreen map</string>
     <string name="car_playing">Playing</string>
     <string name="car_show_lyrics">Show lyrics</string>
     <string name="car_show_track">Show track info</string>

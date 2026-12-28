@@ -16,10 +16,10 @@ class ClusterMapVideoStateTest {
         val active = state.observe(ClusterNavigationRoute.Status(1, true, turn), true, true, false)
         assertTrue(active.routeActive)
         assertNotNull(active.cue)
-        val baidu = active.forCarWithWindow(baidu = true)
+        val baidu = active.forCarWithWindow(contentWindow = true)
         assertEquals(active.copy(routeActive = false, cue = null), baidu)
-        assertSame(active, active.forCarWithWindow(baidu = false))
-        assertSame(baidu, baidu.forCarWithWindow(baidu = true))
+        assertSame(active, active.forCarWithWindow(contentWindow = false))
+        assertSame(baidu, baidu.forCarWithWindow(contentWindow = true))
     }
 
     @Test fun autoAndPhoneUseIndependentRouteHistoryButKeepTheSameStreamRound() {
@@ -73,6 +73,17 @@ class ClusterMapVideoStateTest {
         assertTrue(restored.ready && !restored.routeActive)
         assertNull(restored.cue)
         assertTrue(restored.revision > guiding.revision)
+    }
+
+    @Test fun lateWindowRecoveryRequiresReadyBaiduBinding() {
+        val state = ClusterMapVideoState()
+        val live = state.observe(idle, true, true, false, true)
+        assertEquals(0L, live.nativeFields(1, 7)[6])
+        assertEquals(1L, live.nativeFields(1, 7, contentWindow = true)[6])
+        assertEquals(0L, live.nativeFields(0, 7, contentWindow = true)[6])
+        val missing = state.observe(idle, true, false, false, true)
+        assertEquals(0L, missing.nativeFields(1, 7, true, true)[6])
+        assertEquals(3L, missing.nativeFields(1, 7, true, true)[4])
     }
 
     @Test fun onlyAnActiveUnboundCarWithOrCarPlusMapGetsTheExtendedDisplayWait() {

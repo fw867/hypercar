@@ -105,6 +105,17 @@ class VideoAudioPreferenceTest {
         }
     }
 
+    @Test fun automaticVideoYieldsToFreshPlaybackEvenWithoutDrivingAudioConsent() {
+        val player = NowPlaying(packageName = "com.netease.cloudmusic", playing = true, playbackRun = 3)
+        val handoff = VideoMusicHandoff(player)
+        for (pref in VideoAudioPreference.values()) {
+            assertFalse(handoff.shouldYieldToMusic(player.copy(positionMs = 2000), true, pref))
+            assertTrue(handoff.shouldYieldToMusic(player.copy(playbackRun = 4), true, pref))
+            assertFalse(handoff.shouldYieldToMusic(player.copy(packageName = "com.phoenix.read"), true, pref))
+            assertEquals(pref.enabled, handoff.shouldYieldToMusic(player.copy(playbackRun = 4), false, pref))
+        }
+    }
+
     @Test fun onlyNewMusicPlaybackTakesOverFromTheVideo() {
         val player = NowPlaying(packageName = "com.tencent.qqmusic", playing = true, playbackRun = 3)
         val handoff = VideoMusicHandoff(player)

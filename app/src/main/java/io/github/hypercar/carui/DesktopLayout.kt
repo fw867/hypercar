@@ -2,15 +2,22 @@ package io.github.hypercar.carui
 
 import kotlin.math.ceil
 
-// Theme slots are relative to the safe area. A floating Dock can sit on any
-// edge or in the middle, so choose the largest unobstructed page rectangle.
-internal fun DisplayRect.menuBesideDock(width: Int, height: Int): DisplayRect =
-    listOf(
-        DisplayRect(0, 0, width, y),
-        DisplayRect(0, bottom, width, height - bottom),
-        DisplayRect(0, 0, x, height),
-        DisplayRect(right, 0, width - right, height),
-    ).maxBy { it.width.toLong() * it.height }
+internal data class SideDockLayout(val rail: DisplayRect, val page: DisplayRect, val appearance: WidgetBox)
+
+// Both rectangles are relative to the receiver's safe area. Never let an
+// unsuitable sidebar on a different aspect ratio obscure the page or its controls.
+internal fun DesktopPack.sideDockLayout(width: Int, height: Int, density: Float): SideDockLayout? {
+    val home = widgets[DesktopSlot.DOCK] ?: return null
+    val custom = sideDock?.rect(width, height)?.takeIf {
+        it.width >= maxOf(86, sideDock.buttonSize) * density && it.height >= 200 * density &&
+            width - it.right >= 240 * density
+    }
+    val margin = ceil(10 * density).toInt()
+    val rail = custom ?: DisplayRect(margin, margin, ceil(88 * density).toInt(), height - margin * 2)
+    if (rail.height <= 0 || width - rail.right < 240 * density) return null
+    val page = DisplayRect(rail.right, 0, width - rail.right, height)
+    return SideDockLayout(rail, page, if (custom != null) requireNotNull(sideDock) else home)
+}
 
 /**
  * Find a contiguous, touchable map area around the vehicle. Even a transparent widget

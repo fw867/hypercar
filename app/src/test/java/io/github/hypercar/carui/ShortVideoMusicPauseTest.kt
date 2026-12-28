@@ -19,20 +19,34 @@ class ShortVideoMusicPauseTest {
         assertFalse(canPausePlayback(null))
     }
 
-    @Test fun pausesOtherPlayingSessionsWhenTheSelectedPlayerIsPaused() {
+    @Test fun delayedPauseNeverFollowsTheOnlyNewlyPlayingSession() {
         val selected = Session(1, false)
         val playing = Session(2, true)
         val video = Session(3, false)
-        assertEquals(listOf(playing), shortVideoPauseTargets(
-            listOf(selected, playing, video, playing.copy()), selected, Session::token, Session::activeLocalMusic,
-        ))
+        fun targets(active: List<Session>, original: Session?) =
+            shortVideoPauseTargets(active, original, Session::token, Session::activeLocalMusic)
+        assertTrue(targets(listOf(selected, playing, video, playing.copy()), selected).isEmpty())
+        assertTrue(targets(listOf(playing), selected.copy(activeLocalMusic = true)).isEmpty())
+        assertTrue(targets(listOf(playing), null).isEmpty())
+        assertTrue(targets(emptyList(), playing).isEmpty())
+        assertEquals(listOf(playing), targets(listOf(playing.copy(), playing), playing))
     }
 
     @Test fun retainsSelectedPlayerAsFallbackWhenSessionLookupFails() {
         val selected = Session(1, true)
         assertEquals(listOf(selected), shortVideoPauseTargets(
-            emptyList(), selected, Session::token, Session::activeLocalMusic,
+            null, selected, Session::token, Session::activeLocalMusic,
         ))
+    }
+
+    @Test fun ambiguousPlaybackDoesNotPauseUnrelatedSessions() {
+        val first = Session(1, true)
+        val selected = Session(2, true)
+        val active = listOf(first, selected)
+        fun targets(current: Session?) = shortVideoPauseTargets(active, current, Session::token, Session::activeLocalMusic)
+        assertEquals(listOf(selected), targets(selected))
+        assertTrue(targets(null).isEmpty())
+        assertTrue(targets(Session(3, true)).isEmpty())
     }
 
     @Test fun pausesOnlyTheTokenObservedOnTheReusedProjectedTask() {

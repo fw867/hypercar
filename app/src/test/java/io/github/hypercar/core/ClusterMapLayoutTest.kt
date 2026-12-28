@@ -1,6 +1,8 @@
 package io.github.hypercar.core
 
 import io.github.hypercar.carui.DisplayRect
+import io.github.hypercar.carui.MapProvider
+import io.github.hypercar.settings.InstrumentCrop
 import io.github.hypercar.spike.InstrumentMapCapture
 import org.junit.Assert.*
 import org.junit.Test
@@ -91,13 +93,97 @@ class ClusterMapLayoutTest {
         }
     }
 
+    @Test fun carWithCentersBothMapsAtOneTimesWithoutExposingEdges() {
+        fun check(w: Int, h: Int, dpi: Int?, guiding: Boolean, marker: Float, full: Boolean = true, baidu: Boolean = true) {
+            val region = InstrumentCrop.select(full)
+            val provider = if (baidu) MapProvider.BAIDU else MapProvider.AMAP
+            val inset = layout.carWithInset(w, h, region, provider, dpi, guiding)
+            val plan = requireNotNull(layout.capture(w, h, false, false, inset))
+            val fit = layout.placement(plan, w, h, false, false, inset, alignProjected = true)
+            val x = (marker - plan.left - plan.width / 2f) * fit.scale + fit.offsetX + view.width / 2f
+            assertEquals(820f, x, 2f)
+            assertTrue(plan.left >= 0 && plan.left + plan.width <= w)
+            assertTrue(plan.width * fit.scale >= view.width + 2f * kotlin.math.abs(fit.offsetX) - .01f)
+            val fallback = requireNotNull(plan.fallback(w, h))
+            val bh = (960f * h / w).toInt()
+            val crop = requireNotNull(fallback.visibleCrop(960, bh))
+            val legacyScale = fit.canvasScale(view, crop.width, crop.height)
+            val legacyX = (marker * 960f / w - crop.x - crop.width / 2f) * legacyScale + fit.offsetX + 960f
+            assertEquals(820f, legacyX, 4f)
+        }
+        check(2732, 800, 280, false, 1645f)
+        check(2732, 800, 280, true, 1611f)
+        check(2732, 800, null, false, 1587f, baidu = false)
+        check(2732, 800, null, true, 1713f, baidu = false)
+        check(1924, 766, 280, false, 1241f, full = false)
+        check(1924, 766, 280, true, 962f, full = false)
+        for (active in listOf(false, true)) {
+            check(1924, 766, 336, active, 962f, full = false)
+            check(1924, 766, null, active, 962f, full = false, baidu = false)
+            check(1500, 766, null, active, 750f, full = false)
+            for (region in InstrumentCrop.entries) {
+                assertEquals(0f, layout.carWithInset(800, 1200, region, MapProvider.BAIDU, 336, active), 0f)
+                assertEquals(0f, ClusterMapLayout(view, view).carWithInset(2732, 800, region, MapProvider.BAIDU, 336, active), 0f)
+            }
+        }
+    }
+
+    @Test fun projectedCardUsesWindowAspectRegardlessOfPixelScale() {
+        assertEquals(InstrumentCrop.Full, InstrumentCrop.projected(1366, 400, 2732, 800))
+        assertEquals(InstrumentCrop.Card, InstrumentCrop.projected(1924, 766, 2732, 800))
+        assertEquals(InstrumentCrop.Card, InstrumentCrop.projected(962, 383, 2732, 800))
+        assertEquals(InstrumentCrop.Full, InstrumentCrop.projected(1924, 766, 0, 0))
+    }
+
+    @Test fun manualTrimKeepsGenericGuidanceAndMovesBothWaysWhenCropIsPinned() {
+        val base = layout.trimmedInset(2732, 1026, true, 0f, 0)
+        assertEquals(683f, base, .01f)
+        assertEquals(base - 27.32f, layout.trimmedInset(2732, 1026, true, 0f, -1), .01f)
+        val centered = ClusterMapLayout(view, view)
+        for (steps in listOf(-25, 0, 25)) {
+            val plan = requireNotNull(centered.capture(1920, 900, false, trimSteps = steps))
+            val fit = centered.placement(plan, 1920, 900, false, false, trimSteps = steps)
+            assertEquals(960f, 960f + 1920f * steps / 200f * fit.scale + fit.offsetX, 1f)
+            assertTrue(plan.width * fit.scale >= view.width + 2f * kotlin.math.abs(fit.offsetX) - .01f)
+        }
+    }
+
+    @Test fun instrumentOffsetIsSharedByLayoutAndIndependentOfZoom() {
+        assertEquals(listOf("cluster_card_x", "cluster_full_x"), InstrumentCrop.entries.map { it.key })
+        assertEquals(InstrumentCrop.Card, InstrumentCrop.select(false))
+        assertEquals(InstrumentCrop.Full, InstrumentCrop.select(true))
+        for (provider in MapProvider.entries) for (full in listOf(false, true)) {
+            val region = InstrumentCrop.select(full)
+            val w = if (full) 2732 else 1924
+            val h = if (full) 800 else 766
+            for (scale in 4..19) for (guiding in listOf(false, true)) {
+                val dpi = if (provider == MapProvider.BAIDU) maxOf(160, scale * 28) else null
+                val base = layout.carWithInset(w, h, region, provider, dpi, guiding)
+                if (full) assertEquals(layout.carWithInset(w, h, region, provider, 280, guiding), base, 0f)
+                if (provider == MapProvider.GOOGLE || provider == MapProvider.YANDEX) assertEquals(0f, base, 0f)
+                for (steps in -26..26) {
+                    val plan = requireNotNull(layout.capture(w, h, false, guiding, base, steps))
+                    val shift = layout.trimmedInset(w, w - plan.width, false, base, steps)
+                    assertEquals(steps.coerceIn(-25, 25) * w / 100f, shift - base, .001f)
+                    val fit = layout.placement(plan, w, h, false, guiding, base, alignProjected = true, trimSteps = steps)
+                    assertTrue(plan.left >= 0 && plan.left + plan.width <= w)
+                    assertTrue(plan.width * fit.scale >= view.width + 2f * kotlin.math.abs(fit.offsetX) - .01f)
+                    assertTrue(plan.height * fit.scale >= view.height + 2f * kotlin.math.abs(fit.offsetY) - .01f)
+                    val marker = (w + shift) / 2f
+                    val x = view.width / 2f + (marker - plan.left - plan.width / 2f) * fit.scale + fit.offsetX
+                    assertEquals("$provider $region $scale $guiding $steps", 820f, x, 1.1f)
+                }
+            }
+        }
+    }
+
     @Test fun carPlusAlignmentPaddingCannotChangeTheCenterOrJumpBetweenZoomLimits() {
         for (active in listOf(false, true)) {
             var previous: ClusterMapLayout.Placement? = null
             for (w in 1504..1512) {
                 val inset = layout.carPlusInset(w, 754, 280, active)
                 val plan = requireNotNull(layout.capture(w, 754, false, active, inset))
-                val fit = layout.placement(plan, w, 754, false, active, inset, carPlus = true)
+                val fit = layout.placement(plan, w, 754, false, active, inset, alignProjected = true)
                 val x = (w / 2f - plan.left - plan.width / 2f) * fit.scale + fit.offsetX + view.width / 2f
                 assertEquals(820f, x, 4f)
                 previous?.let {
@@ -114,13 +200,13 @@ class ClusterMapLayoutTest {
             for (active in listOf(false, true)) {
                 val inset = layout.carPlusInset(w, h, 280, active)
                 val plan = requireNotNull(layout.capture(w, h, false, active, inset))
-                val fit = layout.placement(plan, w, h, false, active, inset, carPlus = true)
+                val fit = layout.placement(plan, w, h, false, active, inset, alignProjected = true)
                 val fallback = requireNotNull(plan.fallback(w, h))
                 for (legacy in listOf(false, true)) {
                     val bw = if (legacy) 960 else plan.width
                     val bh = if (legacy) (960f * h / w).toInt() else plan.height
                     val crop = if (legacy) requireNotNull(fallback.visibleCrop(bw, bh)) else null
-                    val log = layout.carPlusAlignment(plan, w, inset, fit, bw, bh, crop)
+                    val log = layout.projectedAlignment(plan, w, inset, fit, bw, bh, crop)
                     fun field(name: String) = log.substringAfter("$name=").substringBefore(' ').toFloat()
                     assertEquals(820f, field("targetX"), 0f)
                     assertEquals(820f, field("estimatedX"), if (legacy) 3f else 1f)

@@ -3,6 +3,10 @@ package io.github.hypercar.core
 import android.graphics.Bitmap
 import android.os.IBinder
 import android.os.SystemClock
+import io.github.hypercar.carui.CarDisplayLayout
+import io.github.hypercar.navigation.CarWithNavigation
+import io.github.hypercar.navigation.HudSourceWrites
+import io.github.hypercar.settings.InstrumentCrop
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.spike.InstrumentMapCapture
@@ -15,6 +19,15 @@ import java.util.concurrent.atomic.AtomicLong
 internal object CarWithInstrumentMap {
     class Binding internal constructor(internal val ticket: CarWithMapBindingState.Binding<IBinder>) {
         val generation get() = ticket.generation
+        val cropRegion get() = ticket.source.let { source ->
+            val view = CarDisplayLayout.state.value?.view
+            if (source.boundXiaomiWindow) InstrumentCrop.select(source.xiaomiParent)
+            else InstrumentCrop.projected(source.width, source.height,
+                view?.width ?: 0, view?.height ?: 0)
+        }
+        // StatusBarNotification.postTime uses wall time. A delivery queued before
+        // this window was verified cannot prove that it belongs to the window.
+        val boundAtMillis = System.currentTimeMillis()
     }
     private val state = CarWithMapBindingState<IBinder>()
     private val foreground = CarWithForegroundEntry()
@@ -180,9 +193,12 @@ internal object CarWithInstrumentMap {
                     else -> "CarLife+"
                 }
                 val observation = CarWithMapObservation.parse(fields, owner)
-                val source = observation.source?.takeUnless { it.xiaomiAmap && it.amapWindowToken == null }
+                val source = observation.source?.takeUnless { it.xiaomiAmap && (it.amapWindowToken == null || it.surfaceKey == null) }
+                val changedMap = source?.takeIf { (it.boundXiaomiWindow || it.systemMapWindow) &&
+                    published?.ticket?.source != it }
+                    ?.let { it.layerPackage ?: it.mapProvider?.packageName }
                 if (revisions.get() != request || HyperCarRepo.verifyInstrumentMapAccess() !== access) return@execute
-                synchronized(lifecycle) {
+                fun commit() = synchronized(lifecycle) {
                     if (revisions.get() != request || !active || SpikeShell.mapServiceBinder !== binder ||
                         HyperCarRepo.instrumentMapAccess !== access) return@synchronized
                     // Complete the request so its timeout does not retire a successful observation.
@@ -213,12 +229,22 @@ internal object CarWithInstrumentMap {
                         missingSince = null
                         val ticket = state.update(source, binder, access)
                         if (published?.ticket !== ticket) {
+                            if (changedMap != null) CarWithNavigation.onVerifiedMap(changedMap, SystemClock.elapsedRealtime())
                             published = Binding(ticket)
                             val density = if (source.boundCarPlusMap) " dpi=${source.carPlusDpi ?: "unknown"}" else ""
-                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height}$density windowBound=${source.windowToken != null || source.boundXiaomiWindow} focused=${observation.focused} waitMs=$waitMs map=${source.mapProvider.name}")
+                            val proof = when {
+                                source.dedicatedMiniMap -> "dedicated"
+                                source.contentWindow -> "visible_surface"
+                                else -> "ucar"
+                            }
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height}$density " +
+                                "windowBound=${source.windowToken != null || source.boundXiaomiWindow} focused=${observation.focused} " +
+                                "waitMs=$waitMs map=${source.mapProvider?.name ?: "dedicated"} proof=$proof")
                         }
                     }
                 }
+                // Same lock order as navigation reset. No shell calls while publishing.
+                if (changedMap != null) HudSourceWrites.publish { commit() } else commit()
             } finally { probes.finish(request) }
         }
     }

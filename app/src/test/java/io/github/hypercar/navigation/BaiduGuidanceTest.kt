@@ -56,6 +56,14 @@ class BaiduGuidanceTest {
         assertEquals(3900L, BaiduGuidance.enrich(turn, legacy, 1000)?.remainingTimeSeconds)
     }
 
+    @Test fun carWithPanelMustProveRoadEvenWhenTurnIconMatches() {
+        val noRoad = fields.minus("nsdk_rg_v2_guide_panel_next_road_name") +
+            ("nsdk_rg_v2_guide_panel_turn_icon" to "左转")
+        assertNotNull(BaiduGuidance.enrich(turn, noRoad, 1000))
+        assertNull(BaiduGuidance.enrich(turn, noRoad, 1000, requireRoad = true))
+        assertNotNull(BaiduGuidance.enrich(turn, fields, 1000, requireRoad = true))
+    }
+
     @Test fun lastMinuteUsesOnlyTheMatchingArrivalClock() {
         val now = java.time.LocalDateTime.of(2026, 1, 1, 23, 59, 35)
             .atZone(java.time.ZoneId.systemDefault()).toEpochSecond()

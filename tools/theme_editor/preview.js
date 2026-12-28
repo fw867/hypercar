@@ -1,3 +1,112 @@
+// Mirror ThemeRenderBudget in normalized coordinates, separately for each page.
+function themeBudget(theme, sidebar = false) {
+  let passes = 0,
+    covered = 0,
+    animated = 0,
+    layers = 0,
+    motions = 0;
+  function account(key, p, art) {
+    const area = (b) => (b ? b[2] * b[3] : 0);
+    const size = Math.max(area(p.box), area(p.portraitBox));
+    const m = theme.materials?.[p.material];
+    let cost = 0;
+    if (m) {
+      cost = 1;
+      if (m.blur > 0) cost++;
+      if (m.refraction > 0) cost++;
+      if (m.texture && m.texture !== "none") cost++;
+      if (
+        (m.highlight && (m.highlight.intensity ?? 0.25) > 0) ||
+        m.motion === "pulse"
+      )
+        cost++;
+      if (m.motion === "sweep") cost++;
+      if (m.border && (m.border.width ?? 1) > 0) cost++;
+      if (m.innerGlow) cost += 4;
+      if (m.shadow > 0) cost += 3;
+      if (m.motion) {
+        animated += size;
+        motions++;
+      }
+    } else {
+      const rim = (p.border ?? 1) > 0 ? 1 : 0;
+      if (key === "map" || key === "app" || p.finish === "clear") cost = rim;
+      else cost = (p.finish ?? "glass") === "glass" ? 5 : 1 + rim;
+    }
+    passes += cost;
+    covered += size * cost;
+    if (!art) return;
+    const [w, h] = art.viewBox;
+    layers += art.layers.length;
+    for (const layer of art.layers) {
+      const points = (layer.path.match(/\d+/g) || []).map(Number);
+      let left = w,
+        right = 0,
+        top = h,
+        bottom = 0;
+      for (let i = 0; i < points.length; i += 2) {
+        left = Math.min(left, points[i]);
+        right = Math.max(right, points[i]);
+        top = Math.min(top, points[i + 1]);
+        bottom = Math.max(bottom, points[i + 1]);
+      }
+      covered += Math.ceil((size * (right - left) * (bottom - top)) / (w * h));
+    }
+  }
+  if (sidebar) {
+    if (theme.sideDock) account("sideDock", theme.sideDock);
+  } else {
+    for (const [key, p] of Object.entries(theme.widgets || {})) account(key, p);
+    for (const art of theme.illustrations || []) account(null, art.panel, art);
+  }
+  const reasons = [];
+  if (passes > 64) reasons.push("材质绘制超过 64 次");
+  if (covered > 8000000) reasons.push("累计绘制面积超过 8 屏");
+  if (animated > 1000000) reasons.push("动效面积超过 1 屏");
+  if (layers > 96) reasons.push("矢量图超过 96 层");
+  return { passes, covered, animated, layers, motions, reasons };
+}
+
+function simplifiedPanel(p, m) {
+  if (!m)
+    return {
+      ...p,
+      border: 0,
+      finish: (p.finish ?? "glass") === "glass" ? "matte" : p.finish,
+    };
+  const fill = m.background;
+  const day = fill.color ?? fill.colors[0];
+  return {
+    ...p,
+    finish: "matte",
+    border: 0,
+    opacity: fill.opacity ?? 100,
+    day,
+    night: fill.nightColor ?? fill.nightColors?.[0] ?? day,
+  };
+}
+
+// Reuse two small tiles while dragging panels on high-resolution screens.
+const textures = new Map();
+function textureTile(kind) {
+  if (!textures.has(kind)) {
+    const tile = document.createElement("canvas");
+    tile.width = tile.height = 64;
+    const c = tile.getContext("2d");
+    let seed = 7;
+    const step = kind === "brushed" ? 64 : 1;
+    for (let y = 0; y < 64; y++)
+      for (let x = 0; x < 64; x += step) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        c.fillStyle = seed & 256 ? "white" : "black";
+        c.globalAlpha = (seed % 22) / 255;
+        c.fillRect(x, y, step, 1);
+      }
+    textures.set(kind, tile);
+  }
+  return textures.get(kind);
+}
+
 // Dimensions are pixels inside the simulated safe area.
 function fillPaint(c, f, w, h, dark) {
   const colors = (dark &&
@@ -29,7 +138,7 @@ function fillPaint(c, f, w, h, dark) {
   colors.forEach((color, i) => g.addColorStop(i / (colors.length - 1), color));
   return g;
 }
-function paint(canvas, theme, boxes, dark, image, dp) {
+function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
   const c = canvas.getContext("2d"),
     W = canvas.width,
     H = canvas.height,
@@ -212,17 +321,52 @@ function paint(canvas, theme, boxes, dark, image, dp) {
     rect(0, 0, W, H, 0, fillPaint(c, layer, W, H, dark));
     c.globalAlpha = 1;
   }
-  for (const [key, p, [x, y, w, h], art] of boxes) {
+  if (boxes[0]?.[0] === "sideDock") {
+    const [x, , w] = boxes[0][2],
+      left = x + w,
+      width = W - left;
+    if (width > 0) {
+      rect(left, 0, width, H, 0, dark ? "#142338cc" : "#f6fbffcf");
+      text(
+        "菜单与全屏应用区域",
+        left + width / 2,
+        H / 2 - 16 * dp,
+        24 * dp,
+        ink,
+        600,
+        width * 0.9,
+      );
+      text(
+        width + " × " + H + " px",
+        left + width / 2,
+        H / 2 + 18 * dp,
+        18 * dp,
+        accent,
+        500,
+        width * 0.9,
+      );
+    }
+  }
+  for (const [key, source, [x, y, w, h], art] of boxes) {
+    if (simplified && art) continue;
     c.save();
     c.translate(x, y);
-    let m = theme.materials?.[p.material],
-      r = (p.radius ?? m?.radius ?? (key === "map" ? 0 : 20)) * dp;
+    const material = theme.materials?.[source.material],
+      m = simplified ? null : material,
+      p = simplified ? simplifiedPanel(source, material) : source,
+      r =
+        (source.radius ??
+          (material ? (material.radius ?? 20) : key === "map" ? 0 : 20)) * dp;
     let s = Math.min(w, h),
       font = (p.font ?? 100) / 100;
     const shape = new Path2D();
     shape.roundRect(0, 0, w, h, r);
     c.clip(shape);
-    if (m || p.finish !== "clear") {
+    const frameOnly =
+      key === "map" ||
+      key === "app" ||
+      (key === "music" && !(theme.insetCover ?? theme.style === "minimal"));
+    if (!frameOnly && (m || p.finish !== "clear")) {
       c.globalAlpha = m
         ? (m.background.opacity ?? 100) / 100
         : p.finish === "solid"
@@ -230,7 +374,7 @@ function paint(canvas, theme, boxes, dark, image, dp) {
           : (p.opacity ?? 86) / 100;
       c.fillStyle = m
         ? fillPaint(c, m.background, w, h, dark)
-        : p[mode] || (dark ? "#132338" : "#f6fbff");
+        : p[mode] || (dark ? "#101926" : "#f4f8ff");
       c.fill(shape);
       c.globalAlpha = 1;
       for (const [radius, color] of [
@@ -247,7 +391,7 @@ function paint(canvas, theme, boxes, dark, image, dp) {
         c.restore();
       }
       if (m?.highlight || (!m && (!p.finish || p.finish === "glass"))) {
-        c.globalAlpha = m?.highlight?.intensity ?? 0.16;
+        c.globalAlpha = m ? (m.highlight.intensity ?? 0.25) : 0.16;
         rect(
           0,
           0,
@@ -258,7 +402,7 @@ function paint(canvas, theme, boxes, dark, image, dp) {
             c,
             {
               colors: ["#ffffff", "#ffffff00", "#ffffff55"],
-              angle: m?.highlight?.angle ?? 75,
+              angle: m?.highlight?.angle ?? 90,
             },
             w,
             h,
@@ -266,11 +410,10 @@ function paint(canvas, theme, boxes, dark, image, dp) {
         );
         c.globalAlpha = 1;
       }
-      if (m?.texture === "brushed")
-        for (let j = 0; j < h; j += 3) rect(0, j, w, 1, 0, "#ffffff0a");
-      if (m?.texture === "grain")
-        for (let j = 0; j < (w * h) / 16; j++)
-          rect((j * 83.71) % w, (j * 59.41) % h, 1.5, 1.5, 0, "#ffffff18");
+      if (m?.texture === "brushed" || m?.texture === "grain") {
+        c.fillStyle = c.createPattern(textureTile(m.texture), "repeat");
+        c.fillRect(0, 0, w, h);
+      }
     }
     if (art) {
       let [vw, vh] = art.viewBox,
@@ -289,26 +432,26 @@ function paint(canvas, theme, boxes, dark, image, dp) {
           map(w, h);
           break;
         case "clock":
-          text("09:41", w / 2, h * 0.42, s * 0.46 * font, ink, 600, w * 0.96);
           text(
-            "12 月 27 日   周日",
+            "09:41",
             w / 2,
-            h * 0.79,
-            s * 0.17 * font,
-            accent,
-            500,
-            w * 0.92,
+            h / 2,
+            Math.min(h * 0.46, w / 3.6, 54 * dp) * font,
+            ink,
+            600,
+            w * 0.96,
           );
           break;
         case "weather": {
           let n = p.days || 1;
-          if (w < 56 * dp * n || h < 90 * dp) n = 1;
+          const icons = p.icons && w >= (n * 36 + 16) * dp && h >= 36 * dp;
+          if (!icons && (w < 56 * dp * n || h < 90 * dp)) n = 1;
           for (let j = 0; j < n; j++) {
             let a = w / n,
               b = Math.min(a, h),
               left = (j + 0.5) * a;
             text(
-              (p.icons ? ["☀ ", "☁ ", "☂ "][j % 3] : "") + (23 - j) + "°",
+              (icons ? ["☀ ", "☁ ", "☂ "][j % 3] : "") + (23 - j) + "°",
               left,
               h * 0.4,
               b * 0.36 * font,
@@ -372,14 +515,18 @@ function paint(canvas, theme, boxes, dark, image, dp) {
           );
           break;
         }
+        case "sideDock":
         case "dock": {
-          const horizontal = theme.horizontalDock,
+          const horizontal = key === "dock" && theme.horizontalDock,
             icons = ["⌂", "➤", "♫", "☎", "⚙", "⠿"];
           icons.forEach((ic, j) => {
             let a = (j + 0.5) / icons.length,
-              b = Math.min(s, (horizontal ? w : h) / icons.length),
+              b =
+                key === "sideDock"
+                  ? (p.buttonSize ?? 60) * dp
+                  : Math.min(s, (horizontal ? w : h) / icons.length),
               cx = horizontal ? a * w : w / 2,
-              cy = horizontal ? h / 2 : a * h;
+              cy = horizontal ? h / 2 : Math.max(a * h, (j + 0.5) * b);
             if (j === 1)
               rect(
                 cx - b * 0.34,
@@ -455,7 +602,7 @@ function paint(canvas, theme, boxes, dark, image, dp) {
     c.restore();
   }
   const active = boxes.find(([key]) => key === "music" || key === "app");
-  const handle = active[1].collapseHandle;
+  const handle = active?.[1].collapseHandle;
   if (handle?.box && handle.visible !== false) {
     const [x, y, w, h] = pixels(handle.box, W, H);
     rect(x, y, w, h, Math.min(w, h) / 2, dark ? "#142339" : "#f8fbff");

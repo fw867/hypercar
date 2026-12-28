@@ -93,8 +93,9 @@ private val Muted = Color(0xFFB4B5C5)
 private val CardShape = RoundedCornerShape(22.dp)
 private val DockSideWidth = 88.dp
 private val DockBottomHeight = 72.dp
-private val DockButtonSize = 60.dp
-private val DockIconSize = 48.dp
+private val LocalDockButtonSize = compositionLocalOf { 60.dp }
+private val DockIconSize: Dp @Composable get() = LocalDockButtonSize.current * .8f
+private val DockGlyphSize: Dp @Composable get() = LocalDockButtonSize.current * (26f / 60)
 private val DockStatusIconWidth = 28.dp
 private val DockStatusIconHeight = 14.dp
 private val DockStatusLabelGap = 4.dp
@@ -280,7 +281,8 @@ private fun CarHomeContent(
         desktop?.handle(slot, safe.width, safe.height, density.density)
     }
     val canCollapse = split == null && (desktop == null || handle != null)
-    val dockOpensFullscreen = split != null || independent && !canCollapse
+    // Fixed theme slots may leave no collapsible pane, even on standard CarPlay output.
+    val dockOpensFullscreen = split != null || desktop != null
     var manuallyCollapsed by remember(homeSession, canCollapse) { mutableStateOf(false) }
     val badgeEnabled = canCollapse && receiver.session == homeSession && CarUiSettings.navigationMusicCard
     val guidance = if (badgeEnabled) activeDesktopGuidance() else null
@@ -304,8 +306,10 @@ private fun CarHomeContent(
         // preview only changes the local crop and must not cancel its own drag.
         if (currentHome()) CarUiCaster.cancelHomeLayoutTouches()
         onDispose { }
-    } else LaunchedEffect(collapsed, expandedPane, desktop?.slots, desktop?.pack?.horizontalDock) {
-        CarUiCaster.cancelHomeLayoutTouches()
+    } else DisposableEffect(collapsed, expandedPane, mapVisible, desktop?.slots, desktop?.pack?.horizontalDock) {
+        // Retire the old page before the fullscreen request captures its input stamp.
+        if (currentHome()) CarUiCaster.cancelHomeLayoutTouches()
+        onDispose { }
     }
     fun ownsMusicCard() = selection === presentedSelection && projectionOwner === currentOwner &&
         CarReceiverUi.state.value.session == receiver.session
@@ -357,9 +361,9 @@ private fun CarHomeContent(
             settings = false
             about = false
         }
-        if (canCollapse) {
+        if (!dockOpensFullscreen) {
             setPaneCollapsed(true)
-        } else if (dockOpensFullscreen) {
+        } else {
             if (limits.blockMapApp) CarReceiverUi.showDestination(CarUiDestination.MAPS)
             else {
                 musicPicker = false
@@ -391,7 +395,7 @@ private fun CarHomeContent(
     // Music started from the phone or a hardware key bypasses the Dock and picker.
     // Observe playback runs, not metadata, position updates or navigation audio.
     val handoff = remember(projectionOwner) { video?.let { VideoMusicHandoff(music) } }
-    val musicStarted = videoAudio.enabled && handoff?.musicStarted(music) == true
+    val musicStarted = handoff?.shouldYieldToMusic(music, automatic = autoProjection != null, audio = videoAudio) == true
     if (musicStarted) SideEffect {
         if (ownsMusicCard()) {
             leaveVideoForMusic()
@@ -558,20 +562,22 @@ private fun CarHomeContent(
         ))
       }
       val dashboard = desktop?.takeIf { mapVisible }
-      val menuDesktop = desktop?.takeIf { menuOpen && !limits.nonMusicLists && destination == null }
-      val dockHost = dashboard ?: menuDesktop
-      val bottomDock = dockHost?.pack?.horizontalDock ?: (drivingArrangement.dockEdge == CarDockEdge.BOTTOM)
+      val sidebar = remember(desktop, mapVisible, safe, density.density) {
+          if (mapVisible) null else desktop?.pack?.sideDockLayout(safe.width, safe.height, density.density)
+      }
+      val dockRect = sidebar?.rail ?: dashboard?.get(DesktopSlot.DOCK)
+      val dockLook = sidebar?.appearance ?: dashboard?.look(DesktopSlot.DOCK)
+      val bottomDock = sidebar == null && (dashboard?.pack?.horizontalDock ?: (drivingArrangement.dockEdge == CarDockEdge.BOTTOM))
       val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT
       val dockOuterMargin = 10.dp
       val dockBottomMargin = 8.dp
-      val lightPhase = LocalPanelPhase.current
       val appearance = dashboard?.look(slot)
       val compact = dashboard != null && dashboard[slot].height < 328 * density.density
       val pane: @Composable (Modifier) -> Unit = { modifier ->
           // A reused home can serve a new receiver. Only the video guard pins the original session.
           MusicCard(receiver.session, music, musicCardApps, displayedPackage, musicLabel, musicIcon,
               modifier, musicPicker, ::openMusicPicker,
-              onClosePicker = { musicPicker = false }, limits = limits, lightPhase = lightPhase,
+              onClosePicker = { musicPicker = false }, limits = limits,
               appearance = appearance,
               compact = compact,
               lyricsHosted = dashboard?.slots?.containsKey(DesktopSlot.LYRICS) == true &&
@@ -599,7 +605,8 @@ private fun CarHomeContent(
           Box(bounds(safe).zIndex(if (mapVisible) 0f else -1f), contentAlignment = AbsoluteAlignment.TopLeft) {
               HomeSplitRow(Modifier.inSlot(split.frame), safe.width, drivingArrangement.mapOnRight,
                   map = { modifier, interactive ->
-                      MapCard(modifier.carGlassFrame(22.dp), limits.blockMapApp, interactive, themed = true)
+                      MapCard(modifier.carGlassFrame(22.dp), limits.blockMapApp, interactive, themed = true,
+                          onFullscreen = enterMap)
                   },
                   music = pane, visible = mapVisible, desktop = split, session = receiver.session,
                   onRatio = { if (currentHome()) CarUiSettings.updateHomeMusicRatio(it) })
@@ -621,13 +628,14 @@ private fun CarHomeContent(
               }
               MapCard(mapFrame, limits.blockMapApp, themed = desktop != null,
                   interactive = mapVisible, controls = controls,
-                  viewport = dashboard?.mapViewport(slot, folded, controls))
+                  viewport = dashboard?.mapViewport(slot, folded, controls),
+                  onFullscreen = enterMap.takeIf { dockOpensFullscreen })
           }
       }
       Box(bounds(safe), contentAlignment = AbsoluteAlignment.TopLeft) {
-        val dockWidth = with(density) { (dockHost?.get(DesktopSlot.DOCK)?.width ?: safe.width).toDp() }
+        val dockWidth = with(density) { (dockRect?.width ?: safe.width).toDp() }
         val dockPosition = when {
-            dockHost != null -> Modifier.inSlot(dockHost[DesktopSlot.DOCK]).zIndex(3f)
+            dockRect != null -> Modifier.inSlot(dockRect).zIndex(3f)
             bottomDock -> Modifier
                 .align(Alignment.BottomCenter)
                 .padding(start = dockOuterMargin, end = dockOuterMargin, bottom = dockBottomMargin)
@@ -644,11 +652,12 @@ private fun CarHomeContent(
                 .width(DockSideWidth)
                 .fillMaxHeight()
         }
-            val dockSurface = if (dockHost == null) dockPosition
-                .carGlass(if (bottomDock) 24.dp else 28.dp, CarGlass.Dock)
-                .dockLight(horizontal = bottomDock, phase = lightPhase)
-            else dockPosition.widgetSurface(dockHost.look(DesktopSlot.DOCK)).shieldMap()
-                .then(if (bottomDock) Modifier else Modifier.verticalScroll(rememberScrollState()))
+        val dockSurface = if (dockLook == null) dockPosition
+            .carGlass(if (bottomDock) 24.dp else 28.dp, CarGlass.Dock)
+            .dockLight(horizontal = bottomDock)
+        else dockPosition.widgetSurface(dockLook).shieldMap()
+            .then(if (bottomDock) Modifier else Modifier.verticalScroll(rememberScrollState()))
+        CompositionLocalProvider(LocalDockButtonSize provides (sidebar?.appearance?.buttonSize ?: 60).dp) {
             DockItems(bottomDock,
                 dockSurface
                     .padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 10.dp)
@@ -657,7 +666,7 @@ private fun CarHomeContent(
                     .then(if (bottomDock) Modifier.horizontalScroll(rememberScrollState())
                         .widthIn(min = (dockWidth - 24.dp - dockOuterMargin * 2).coerceAtLeast(0.dp)) else Modifier),
             ) { flexibleSpace ->
-                // The fixed 88dp rail must fit HH:mm and the full 100% indicator.
+                // Keep HH:mm and the full 100% indicator inside the narrowest supported rail.
                 if (!bottomDock && density.fontScale > 1f) {
                     CompositionLocalProvider(LocalDensity provides Density(density.density, 1f)) {
                         CarDockStatus(horizontal = false)
@@ -666,7 +675,7 @@ private fun CarHomeContent(
                 DockHairlineDivider(horizontal = bottomDock)
                 DockItems(
                     horizontal = bottomDock,
-                    modifier = if (bottomDock || dockHost != null) Modifier else flexibleSpace,
+                    modifier = if (bottomDock || dockLook != null) Modifier else flexibleSpace,
                     spacing = if (bottomDock) 10.dp else 0.dp,
                     evenlySpaced = !bottomDock,
                 ) {
@@ -771,7 +780,7 @@ private fun CarHomeContent(
                                     imageVector = Icons.Rounded.Mic,
                                     contentDescription = carString(R.string.car_voice_assistant),
                                     tint = if (voiceActive) White else CarColors.dockAccent,
-                                    modifier = Modifier.size(26.dp),
+                                    modifier = Modifier.size(DockGlyphSize),
                                 )
                             }
                         }
@@ -787,7 +796,7 @@ private fun CarHomeContent(
                     }
                 }
                 if (bottomDock) Spacer(flexibleSpace)
-                // 底部「更多应用 / 返回首页」统一为 48dp 液态玻璃圆角胶囊，与上方图标视觉体量对齐
+                // 「更多应用 / 返回首页」与上方图标使用同一尺寸。
                 val onHome = homePage && !expandedPane
                 if (!limits.nonMusicLists || !onHome) {
                     DockHairlineDivider(horizontal = bottomDock)
@@ -813,18 +822,18 @@ private fun CarHomeContent(
                                 imageVector = if (onHome) Icons.Rounded.Apps else Icons.Rounded.Home,
                                 contentDescription = if (onHome) carString(R.string.car_more_apps) else carString(R.string.car_return_home),
                                 tint = if (apps) CarAccent else CarInk,
-                                modifier = Modifier.size(26.dp),
+                                modifier = Modifier.size(DockGlyphSize),
                             )
                         }
                     }
                 }
             }
+        }
             // Reserve the dock edge inside the receiver's safe rectangle.
             val appMargin = if (expandedPane && projectingWeChat) 0.dp else 22.dp
             val dockInset = DockSideWidth + dockOuterMargin + if (expandedPane && projectingWeChat) 0.dp else 14.dp
-            val pageFrame = if (menuDesktop != null) {
-                val page = menuDesktop[DesktopSlot.DOCK].menuBesideDock(safe.width, safe.height)
-                Modifier.inSlot(page).padding(horizontal = appMargin, vertical = cardVerticalInset)
+            val pageFrame = if (sidebar != null) {
+                Modifier.inSlot(sidebar.page)
             } else if (dashboard != null) Modifier.fillMaxSize() else Modifier.fillMaxSize().absolutePadding(
                 left = if (bottomDock || dockOnRight) appMargin else dockInset,
                 right = if (!bottomDock && dockOnRight) dockInset else appMargin,
@@ -839,7 +848,7 @@ private fun CarHomeContent(
                     }
                 } else if (destination == CarUiDestination.MUSIC || destination == CarUiDestination.NOW_PLAYING) {
                     MusicCard(receiver.session, music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
-                        musicPicker, ::openMusicPicker, { musicPicker = false }, limits, lightPhase, onSelectApp = ::selectMusicSource)
+                        musicPicker, ::openMusicPicker, { musicPicker = false }, limits, onSelectApp = ::selectMusicSource)
                 } else if (settings && !limits.nonMusicLists) {
                     val candidates = remember(musicApps, videoApps, customApps) {
                         musicCardCandidates(musicApps, videoApps, customApps)
@@ -1106,7 +1115,7 @@ private fun DockAction(
         scaleY = pressScale
     }
     Box(
-        modifier = Modifier.size(DockButtonSize).then(modifier).clickable(interactionSource = interaction,
+        modifier = Modifier.size(LocalDockButtonSize.current).then(modifier).clickable(interactionSource = interaction,
             indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1149,7 +1158,7 @@ private fun DockButton(
                 modifier = visual.background(color),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(icon, label, tint = White, modifier = Modifier.size(26.dp))
+                Icon(icon, label, tint = White, modifier = Modifier.size(DockGlyphSize))
             }
         }
     }
@@ -1166,7 +1175,7 @@ private fun mapReadyForBadge(): Boolean {
 
 @Composable
 private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean, themed: Boolean,
-    controls: DisplayRect? = null, viewport: DisplayRect? = null) {
+    controls: DisplayRect? = null, viewport: DisplayRect? = null, onFullscreen: (() -> Unit)? = null) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
     val provider by MapPreview.projectedProvider.collectAsStateWithLifecycle()
@@ -1216,6 +1225,15 @@ private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean, 
             MapController.LockState.LOCKED -> carString(R.string.car_map_locked)
             MapController.LockState.RECOVERING -> carString(R.string.car_map_recovering)
             MapController.LockState.RETRY -> carString(R.string.car_map_retry_needed)
+        }
+        if (onFullscreen != null && !limited && !pausedForLock && message.isEmpty() && cardRetry == null && frozen == null) {
+            // Keep single tap, double-tap zoom, drag and pinch on the live map native.
+            Box(overlay, contentAlignment = AbsoluteAlignment.BottomRight) {
+                IconButton(onClick = onFullscreen, modifier = Modifier.padding(10.dp).size(48.dp)
+                    .carGlass(14.dp, CarGlass.Popup)) {
+                    Icon(Icons.Rounded.Fullscreen, carString(R.string.car_map_fullscreen), tint = CarInk)
+                }
+            }
         }
         if (!limited && message.isEmpty() && frozen != null && frozen === MapPreview.currentProjectionOutput()) {
             Box(overlay, contentAlignment = Alignment.TopCenter) {
@@ -1419,7 +1437,6 @@ private fun MusicCard(
     onOpenPicker: () -> Unit,
     onClosePicker: () -> Unit,
     limits: UiLimits,
-    lightPhase: FloatState,
     appearance: WidgetBox? = null,
     compact: Boolean = false,
     lyricsHosted: Boolean = false,
@@ -1629,7 +1646,7 @@ private fun MusicCard(
                 // Both pages share the full-width scrub area, including the time labels.
                 Column(Modifier.fillMaxWidth().then(seek)) {
                     Canvas(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 7.dp).height(4.dp)
-                        .then(if (burning) Modifier.progressEmber(progress, lightPhase) else Modifier)
+                        .then(if (burning) Modifier.progressEmber(progress, panelLightPhase()) else Modifier)
                         .then(if (etched) Modifier.etchedTrack() else Modifier)) {
                         drawRoundRect(ink.copy(alpha = .18f), cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f))
                         if (progress > 0) drawRoundRect(played,

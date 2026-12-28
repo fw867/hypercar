@@ -9,6 +9,30 @@ class ThemeRenderBudgetTest {
     private val catalog = ThemeFormat.catalog(root.resolve("catalog-v2.json").readBytes())
     private val lagoon = catalog.single { it.pack.id == "lagoon" }.pack
     private val music = lagoon.widgets.getValue(DesktopSlot.MUSIC)
+
+    @Test fun sidebarHasAnIndependentBudgetAndNeverChangesTheExport() {
+        val raw = org.json.JSONObject(root.resolve("builtin/desktops/lagoon.json").readText())
+        val side = org.json.JSONObject("""{"box":[8,20,780,960],"buttonSize":72,"material":"tide"}""")
+        raw.put("sideDock", side)
+        val theme = ThemeTransfer.fromFile(raw.toString().toByteArray())
+        val pack = theme.pack
+        assertTrue(pack.simplifySidebar)
+        assertFalse(pack.simplifyHome)
+        val rendered = pack.forRendering()
+        assertSame(pack.widgets, rendered.widgets)
+        assertFalse(rendered.simplifiedEffects)
+        assertNull(rendered.sideDock?.material)
+        assertEquals(72, rendered.sideDock?.buttonSize)
+        assertEquals(pack.sideDockLayout(2736, 800, 1.66f)?.page, rendered.sideDockLayout(2736, 800, 1.66f)?.page)
+        assertEquals(theme, ThemeTransfer.fromLink(ThemeTransfer.link(theme)))
+        val narrow = pack.copy(sideDock = pack.sideDock!!.copy(width = 72))
+        assertSame(narrow, narrow.forRendering())
+        val heavy = narrow.copy(widgets = narrow.widgets + (DesktopSlot.CLOCK to music.copy(width = 950, height = 980)))
+        assertTrue(heavy.simplifyHome)
+        assertSame(narrow.sideDock, heavy.forRendering().sideDock)
+        assertTrue(narrow.copy(sideDock = narrow.sideDock!!.copy(
+            portraitBox = DisplayRect(0, 0, 850, 990))).simplifySidebar)
+    }
     private fun exceeds(boxes: List<WidgetBox>) = ThemeRenderBudget.exceeds(
         DesktopSlot.entries.filter { it != DesktopSlot.MAP && it != DesktopSlot.APP }.zip(boxes).toMap(), emptyList())
 

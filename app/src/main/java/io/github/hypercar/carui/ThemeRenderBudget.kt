@@ -79,16 +79,19 @@ internal object ThemeRenderBudget {
     }
 }
 
+// At most one fill per panel, without changing its geometry or input targets.
+private fun WidgetBox.simplified(): WidgetBox {
+    val fill = material?.background ?: return copy(border = 0,
+        finish = if (finish == PanelFinish.GLASS) PanelFinish.MATTE else finish)
+    return copy(material = null, finish = PanelFinish.MATTE, day = fill.colors.first(),
+        night = fill.night.first(), opacity = fill.opacity, border = 0)
+}
+
 internal fun DesktopPack.forRendering(): DesktopPack {
     if (!simplifiedEffects) return this
-    return copy(illustrations = emptyList(), widgets = widgets.mapValues { (_, box) ->
-        val material = box.material
-        // Without rims or effects the eight non-projection widgets cost at
-        // most one fill each, even when all of them overlap.
-        if (material == null) box.copy(border = 0,
-            finish = if (box.finish == PanelFinish.GLASS) PanelFinish.MATTE else box.finish)
-        else box.copy(material = null, finish = PanelFinish.MATTE,
-            day = material.background.colors.first(), night = material.background.night.first(),
-            opacity = material.background.opacity, border = 0)
-    })
+    return copy(
+        illustrations = if (simplifyHome) emptyList() else illustrations,
+        widgets = if (simplifyHome) widgets.mapValues { it.value.simplified() } else widgets,
+        sideDock = if (simplifySidebar) sideDock?.simplified() else sideDock,
+    )
 }

@@ -181,8 +181,8 @@ internal class MapCardInputState {
 
 }
 
-/** The GPU texture is usable only after Baidu's task is confirmed on this output. */
-internal class BaiduMapAccess(val current: () -> Boolean) {
+/** Only share a texture once the map task is confirmed on this output. */
+internal class MapTaskAccess(val current: () -> Boolean) {
     val boundAtMillis = System.currentTimeMillis()
     @Volatile var confirmed = false
         private set
@@ -190,21 +190,38 @@ internal class BaiduMapAccess(val current: () -> Boolean) {
     fun confirm() {
         if (current()) confirmed = true
     }
+
+    // Scoped to this attachment. A lost/replaced task invalidates its texture,
+    // not the map display or the UID-filtered still-frame fallback.
+    @Volatile var frameFloorNs = Long.MIN_VALUE
+        private set
+    private var lastTask: Int? = null
+    private var lastQuery = Long.MIN_VALUE
+
+    @Synchronized fun verifyTask(task: Int, startedNs: Long, finishedNs: Long): Boolean {
+        if (!confirmed || !current() || startedNs <= lastQuery) return false
+        lastQuery = startedNs
+        val valid = task > 0 && finishedNs - startedNs in 0..120_000_000L
+        if (!valid || lastTask != null && lastTask != task) frameFloorNs = finishedNs
+        lastTask = if (valid) task else 0
+        return valid
+    }
 }
 
 /** Publishes the routed map display independently of card touch input. */
 internal class InstrumentMapSource {
     class Binding(val displayId: Int, val width: Int, val height: Int, val presentation: MapPresentation,
-                  val provider: MapProvider = MapProvider.AMAP, val baidu: BaiduMapAccess? = null,
+                  val provider: MapProvider = MapProvider.AMAP, val access: MapTaskAccess? = null,
                   private val appLayout: MapPresentation = presentation, private val displayDpi: Int? = null) {
         val generation = nextGeneration.incrementAndGet()
-        val authorized get() = provider != MapProvider.BAIDU || baidu?.current?.invoke() == true
-        val gpuAllowed get() = authorized && (provider != MapProvider.BAIDU || baidu?.confirmed == true)
+        val baidu get() = access.takeIf { provider == MapProvider.BAIDU }
+        val authorized get() = !provider.needsMapTaskCheck || access?.current?.invoke() == true
+        val gpuAllowed get() = authorized && (!provider.needsMapTaskCheck || access?.confirmed == true)
         // Only the AMap layout has a measured left-hand maneuver panel.
         val hasGuidancePanel get() = provider.supportsAmapOutputs && appLayout == MapPresentation.FULLSCREEN
         // A desktop card may run the full phone UCar UI on a smaller surface.
         val phoneUCarDpi get() = displayDpi?.takeIf { provider == MapProvider.AMAP && hasGuidancePanel && it > 0 }
-        fun renewed() = Binding(displayId, width, height, presentation, provider, baidu, appLayout, displayDpi)
+        fun renewed() = Binding(displayId, width, height, presentation, provider, access, appLayout, displayDpi)
     }
 
     private val lock = StampedLock()
@@ -224,12 +241,12 @@ internal class InstrumentMapSource {
 
     fun bind(displayId: Int, width: Int, height: Int, presentation: MapPresentation,
              nativeLayout: Boolean, provider: MapProvider? = MapProvider.AMAP,
-             baidu: BaiduMapAccess? = null, appLayout: MapPresentation = presentation, displayDpi: Int? = null,
+             access: MapTaskAccess? = null, appLayout: MapPresentation = presentation, displayDpi: Int? = null,
              cardVisible: () -> Boolean) = update {
         val binding = if (displayId > 0 && width > 0 && height > 0 &&
             provider != null && provider.instrumentSource(nativeLayout) &&
             (presentation == MapPresentation.FULLSCREEN || cardVisible())
-        ) Binding(displayId, width, height, presentation, provider, baidu, appLayout, displayDpi).takeIf { it.authorized } else null
+        ) Binding(displayId, width, height, presentation, provider, access, appLayout, displayDpi).takeIf { it.authorized } else null
         fullscreenOutput = binding?.takeIf { presentation == MapPresentation.FULLSCREEN }
         binding
     }
@@ -251,9 +268,9 @@ internal class InstrumentMapSource {
 
     /** The display and layout may survive a switch to a different native engine. */
     fun renewProjection() = update { binding ->
-        // Baidu has a fresh task query per engine. Do not carry the old query
+        // Task-checked maps have a fresh query per engine. Do not carry the old query
         // ticket across a reconnect, even while temporarily hidden for lock.
-        if (binding?.provider == MapProvider.BAIDU) {
+        if (binding?.provider?.needsMapTaskCheck == true) {
             fullscreenOutput = null
             null
         } else binding?.renewed()

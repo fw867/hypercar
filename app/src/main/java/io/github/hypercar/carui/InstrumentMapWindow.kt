@@ -1,21 +1,17 @@
 package io.github.hypercar.carui
 
 private val displayHeader = Regex("""Display: mDisplayId=(\d+)\b""")
-private const val MAP_WINDOW = """Window\{([0-9a-fA-F]+) u(\d+) com\.autonavi\.minimap/com\.autonavi\.map\.activity\.UcarMapActivity\}"""
-private val mapFocus = Regex("""\bmCurrentFocus=$MAP_WINDOW""")
-private const val AUTO_WINDOW = """Window\{([0-9a-fA-F]+) u(\d+) com\.autonavi\.amapauto/com\.autonavi\.amapauto\.MainMapActivity\}"""
-private val autoFocus = Regex("""\bmCurrentFocus=$AUTO_WINDOW""")
-private val baiduFocus = Regex("""\bmCurrentFocus=Window\{([0-9a-fA-F]+) u(\d+) com\.baidu\.BaiduMap/${Regex.escape(MapProvider.BAIDU_MAP_ACTIVITY)}\}""")
+private val displayProviders = MapProvider.entries.filter { it.supportsInstrumentMap }.associateBy { "hypercar-map-${it.id}" }
+internal fun instrumentMapProvider(displayName: String) = displayProviders[displayName]
 
-internal fun instrumentMapProvider(displayName: String) = when (displayName) {
-    "hypercar-map-amap" -> MapProvider.AMAP
-    "hypercar-map-amap_auto" -> MapProvider.AMAP_AUTO
-    "hypercar-map-baidu" -> MapProvider.BAIDU
-    else -> null
+private class MapWindowPattern(provider: MapProvider) {
+    private val component = Regex.escape("${provider.packageName}/${provider.mapActivity}")
+    private val window = """Window\{([0-9a-fA-F]+) u(\d+) $component\}"""
+    val focus = Regex("""\bmCurrentFocus=$window""")
+    val header = Regex("""^\s*Window #\d+ $window:""")
 }
+private val patterns = MapProvider.entries.associateWith(::MapWindowPattern)
 private val windowHeader = Regex("""^\s*Window #\d+ Window\{""")
-private val mapWindowHeader = Regex("""^\s*Window #\d+ $MAP_WINDOW:""")
-private val autoWindowHeader = Regex("""^\s*Window #\d+ $AUTO_WINDOW:""")
 private val windowOwner = Regex("""^\s*mOwnerUid=(\d+)\b.*?\s+package=([\w.]+)(?:\s|$)""")
 private val windowDisplay = Regex("""^\s*mDisplayId=(\d+)\b""")
 private val imeVisibility = Regex("""\btype=ime\b.*?\bvisible=(true|false)\b""")
@@ -44,12 +40,7 @@ internal fun instrumentMapWindow(lines: Sequence<String>, displayId: Int,
 }
 
 private fun focusedMapWindow(current: String, provider: MapProvider): InstrumentMapWindow? {
-    val focus = when (provider) {
-        MapProvider.AMAP -> mapFocus
-        MapProvider.AMAP_AUTO -> autoFocus
-        MapProvider.BAIDU -> baiduFocus
-        else -> return null
-    }
+    val focus = patterns.getValue(provider).focus
     return focus.find(current)?.let { match ->
         match.groupValues[2].toIntOrNull()?.let { InstrumentMapWindow(match.groupValues[1], it) }
     }
@@ -61,11 +52,7 @@ internal fun dedicatedMapWindow(displays: List<String>, id: Int, provider: MapPr
                                 windows: () -> List<String>?): InstrumentMapWindow? {
     val current = instrumentMapFocus(displays.asSequence(), id) ?: return null
     if (current != "mCurrentFocus=null") return focusedMapWindow(current, provider)
-    val expected = when (provider) {
-        MapProvider.AMAP -> mapWindowHeader
-        MapProvider.AMAP_AUTO -> autoWindowHeader
-        else -> return null
-    }
+    val expected = patterns.getValue(provider).header
     val lines = windows() ?: return null
     if (lines.any { "DUMP TIMEOUT" in it }) return null
     val headers = lines.indices.filter { windowHeader.containsMatchIn(lines[it]) }
@@ -114,7 +101,7 @@ internal fun visibleMapSurface(fields: List<String>): Boolean =
 
 /** Only identifies the UCar activity. Its display and visibility must be checked on the same record. */
 internal fun ucarWindowHeader(line: String): InstrumentMapWindow? {
-    val match = mapWindowHeader.find(line) ?: return null
+    val match = patterns.getValue(MapProvider.AMAP).header.find(line) ?: return null
     return InstrumentMapWindow(match.groupValues[1], match.groupValues[2].toIntOrNull() ?: return null)
 }
 

@@ -1,10 +1,41 @@
 package io.github.hypercar.spike
 
 import android.view.MotionEvent
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 
 class ShellMapTouchStateTest {
+    @Test fun sampledUpRemainsBusyThroughSubmissionAndCannotBeReplayedAfterLostReply() {
+        val state = ShellMapTouchState<Any>()
+        val old = Any()
+        val next = Any()
+        val surface = Any()
+        assertTrue(state.dispatch(old, 1, MotionEvent.ACTION_DOWN, { true }, surface) { true })
+        var calls = 0
+        val failure = runCatching {
+            state.dispatch(old, 1, MotionEvent.ACTION_UP, { true }, surface, finish = true) {
+                assertTrue(state.busy)
+                val competing = FutureTask<Boolean> {
+                    state.dispatch(next, 2, MotionEvent.ACTION_DOWN, { true }, surface) { error("overtook UP") }
+                }
+                Thread(competing).start()
+                assertFalse(competing.get(2, TimeUnit.SECONDS))
+                calls++
+                error("reply lost")
+            }
+        }
+        assertEquals("reply lost", failure.exceptionOrNull()?.message)
+        assertFalse(state.busy)
+        assertTrue(state.dispatch(next, 2, MotionEvent.ACTION_DOWN, { true }, surface) { true })
+        assertFalse(state.dispatch(old, 1, MotionEvent.ACTION_UP, { true }, surface, finish = true) { calls++; true })
+        assertTrue(state.busy)
+        assertFalse(state.dispatch(next, 2, MotionEvent.ACTION_UP, { false }, surface, finish = true) { calls++; true })
+        assertEquals(1, calls)
+        assertFalse(state.busy)
+    }
+
     @Test fun mapTouchAndFocusRefuseThePhoneAnotherPanelAndMissingIsolation() {
         assertFalse(mapTouchTarget(0, 0, "hypercar-map-amap"))
         assertFalse(mapTouchTarget(8, 0, "hypercar-map-amap"))
@@ -82,5 +113,37 @@ class ShellMapTouchStateTest {
         assertFalse(state.dispatch(owner, 5L, MotionEvent.ACTION_DOWN, { true }) { false })
         assertFalse(state.dispatch(owner, 5L, MotionEvent.ACTION_MOVE, { true }) { error("unexpected move") })
         assertFalse(state.dispatch(owner, 5L, MotionEvent.ACTION_UP, { true }) { error("unexpected up") })
+    }
+
+    @Test fun android14HomeCannotBeConfusedWithAnAppOrMapEvenIfAllThreeAreOn() {
+        for (media in listOf(true, false)) {
+            assertFalse(projectionTouchTarget(494, 494, "hypercar-d1", media))
+            assertFalse(projectionTouchTarget(496, 0, "hypercar-media-card", media))
+            assertFalse(projectionTouchTarget(0, 0, "hypercar-map-amap", media))
+            assertEquals(media, projectionTouchTarget(496, 496, "hypercar-media-card", media))
+            assertEquals(!media, projectionTouchTarget(495, 495, "hypercar-map-amap", media))
+        }
+        assertTrue(mapFocusDisplay(495, 495, 0xb88))
+        assertFalse(mapFocusDisplay(495, 495, 0x188))
+        assertEquals(2, projectionTouchMode(MotionEvent.ACTION_UP, true))
+        assertEquals(1, projectionTouchMode(MotionEvent.ACTION_UP, false))
+        assertEquals(1, projectionTouchMode(MotionEvent.ACTION_DOWN, true))
+        assertEquals(0, projectionTouchMode(MotionEvent.ACTION_MOVE, true))
+    }
+
+    @Test fun changingSurfaceRetiresOldUpAndCancelOnTheSameDisplay() {
+        for (edge in listOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_MOVE)) {
+            val state = ShellMapTouchState<Any>()
+            val old = Any()
+            val fresh = Any()
+            val replacement = Any()
+            assertTrue(state.dispatch(old, 10, MotionEvent.ACTION_DOWN, { true }, Any()) { true })
+            assertFalse(state.dispatch(old, 10, edge, { true }, replacement) { error("stale event") })
+            assertFalse(state.busy)
+            assertTrue(state.dispatch(fresh, 10, MotionEvent.ACTION_DOWN, { true }, replacement) { true })
+            assertFalse(state.dispatch(old, 10, MotionEvent.ACTION_CANCEL, { true }, replacement) { error("old cancel") })
+            assertTrue(state.dispatch(fresh, 10, MotionEvent.ACTION_UP, { true }, replacement) { true })
+            assertFalse(state.dispatch(fresh, 10, MotionEvent.ACTION_UP, { true }, replacement) { error("double up") })
+        }
     }
 }

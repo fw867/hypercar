@@ -36,6 +36,7 @@ internal class RouteGuidanceSession(
     private val history: HudReplayHistory = HudReplayHistory(),
     private val receiverTripCache: ReceiverTripCache? = null,
     private val includeJunctionGeometry: Boolean = false,
+    private val ccnc: Boolean = false,
     private val log: (String) -> Unit,
 ) {
     private class Subscription(val source: Boolean, val support: Boolean) {
@@ -226,6 +227,10 @@ internal class RouteGuidanceSession(
     private fun segmentDistance(cue: NavigationCue?): Long? =
         cue?.takeIf { it.state == 1 && it.maneuver != null && maneuverSupported }?.distanceMeters
 
+    private fun previewFor(cue: NavigationCue?) =
+        cue?.takeIf { it.state == 1 && it.maneuver != null }?.upcomingManeuver
+            ?.takeIf { it.distanceFromPreviousMeters in 0..0xffff_ffffL && it.maneuver in 0..53 }
+
     private fun acceptsManeuver(component: Int) = maneuverTextLimits[component]?.maneuverCapacity != 0
 
     private fun acceptsLanes(component: Int) =
@@ -263,7 +268,7 @@ internal class RouteGuidanceSession(
         sampledInstruction = current?.instruction
         sampledSignal = current?.hudSignal?.text
         sampledTrip = tripFields(current)
-        val preview = current?.takeIf { it.state == 1 && it.maneuver != null }?.upcomingManeuver
+        val preview = previewFor(current)
         if (sampledPreview != preview) {
             sampledPreview = preview
             dirty = true
@@ -331,7 +336,7 @@ internal class RouteGuidanceSession(
         }
         if (receiveSupport == false) return emptyList()
         if (subscribers.isEmpty()) { published = false; previous = null; publishedComponents.clear(); return emptyList() }
-        if (enabled) io.github.hypercar.navigation.BaiduNavigation.requestTrip(cue)
+        if (enabled) io.github.hypercar.navigation.BaiduNavigation.requestTrip(cue, hud = true)
         val current = hudCue(cue).takeIf { enabled }
         // Box 0x6317c..0x6323c stores the subscription without inventing an initial
         // navigation state. Still clear a route once when a previously published source ends.
@@ -434,7 +439,7 @@ internal class RouteGuidanceSession(
                         liveEnabled == enabled && route == routeGuidance(live) &&
                             (id != 0x5202 || current?.instruction == live?.instruction) &&
                             (!signalOnly || current?.hudSignal?.text == live?.hudSignal?.text) &&
-                            (!checksPreview || preview == live?.takeIf { it.state == 1 && it.maneuver != null }?.upcomingManeuver) &&
+                            (!checksPreview || preview == previewFor(live)) &&
                             canReplay() &&
                             (!referencesLanes || source == laneGuidance(live)) &&
                             (reset == null || reset.hasFieldsMissingFrom(liveTrip)) &&
@@ -534,9 +539,14 @@ internal class RouteGuidanceSession(
             val written = subscription.maneuverWritten
             if (maneuver != null && (signalOnly || (!replayOnly && maneuver != written?.base) || replayPrimary)) {
                 val limits = maneuverTextLimits[component]
+                // ccNC draws its own left/right arrow next to a narrow description (#581).
+                // Keep the original publication identity for replay and late-write checks.
+                val instruction = if (ccnc && current?.generatedTurnLabel != null &&
+                    (current.maneuver == 1 || current.maneuver == 2) && current.nextRoad.isNotBlank()
+                ) current.nextRoad else maneuver.instruction
                 val description = if (signalOnly) {
                     if (written == null || maneuver != written.base) continue
-                    val decorated = signalDescription(maneuver.instruction, sampledSignal, limits?.instruction ?: 513)
+                    val decorated = signalDescription(instruction, sampledSignal, limits?.instruction ?: 513)
                     if (decorated == null && written.signal == null) continue
                     // Throttle countdown ticks only. A different light color supersedes the written one.
                     if (decorated != null && written.signal?.color == current.hudSignal?.color &&
@@ -545,7 +555,7 @@ internal class RouteGuidanceSession(
                 } else null
                 add(0x5202, concat(
                     Iap2Csm.u16(0, component), Iap2Csm.u16(1, 0),
-                    textField(2, description ?: maneuver.instruction, limits?.instruction ?: 513, allowEmpty = true) ?: byteArrayOf(),
+                    textField(2, description ?: instruction, limits?.instruction ?: 513, allowEmpty = true) ?: byteArrayOf(),
                     Iap2Csm.u8(3, current!!.maneuver!!),
                     textField(4, current.nextRoad, limits?.nextRoad ?: 513) ?: byteArrayOf(),
                     maneuverGeometryFields(current.maneuver!!),
@@ -657,11 +667,11 @@ internal class RouteGuidanceSession(
         }
         if (signalOnly && frames.isNotEmpty()) log("HUD: queued signal description updates=${frames.size}")
         if (needsInactive || replayOnly) return frames
-        val carLifeDistances = if (cue?.usesMatchedTrip == true) {
+        val tripDistances = if (ccnc || cue?.usesMatchedTrip == true) {
             " segment_m=${sampledTrip.segment} route_remaining_m=${sampledTrip.distance}"
         } else ""
         val previewStatus = sampledPreview?.let { " preview=${it.maneuver} preview_components=${subscribers.keys.filter(::acceptsPreview)}" }.orEmpty()
-        log("HUD: QUEUED components=${subscribers.keys} state=${current?.state ?: 0} maneuver=${current?.maneuver} frames=${frames.size} heartbeat=$heartbeat$carLifeDistances$previewStatus; awaiting vehicle display validation")
+        log("HUD: QUEUED components=${subscribers.keys} state=${current?.state ?: 0} maneuver=${current?.maneuver} frames=${frames.size} heartbeat=$heartbeat$tripDistances$previewStatus; awaiting vehicle display validation")
         previous = baseCue
         previousEnabled = enabled
         published = current != null

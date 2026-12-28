@@ -8,6 +8,26 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class MapCardInputStateTest {
+    @Test fun lostTaskRejectsPendingTextureEvenIfTheSameMapReturns() {
+        var current = true
+        val access = MapTaskAccess { current }
+        access.confirm()
+        assertTrue(access.verifyTask(7, 1, 2))
+        assertEquals(Long.MIN_VALUE, access.frameFloorNs)
+        assertFalse(access.verifyTask(0, 4, 5))
+        assertFalse(access.verifyTask(7, 3, 6))
+        assertTrue(access.verifyTask(7, 7, 8))
+        assertEquals(8L, access.frameFloorNs)
+        assertTrue(access.verifyTask(7, 9, 10))
+        assertEquals(8L, access.frameFloorNs)
+        assertTrue(access.verifyTask(8, 11, 12))
+        assertEquals(12L, access.frameFloorNs)
+        assertFalse(access.verifyTask(8, 13, 121_000_013))
+        current = false
+        assertFalse(access.verifyTask(8, 122_000_000, 123_000_000))
+        assertEquals(121_000_013L, access.frameFloorNs)
+    }
+
     @Test fun keyboardHintToleratesJitterButNotDragPinchOrCancellation() {
         val state = MapCardInputState()
         state.bind(Any(), 44, 800, 400)
@@ -66,8 +86,8 @@ class MapCardInputStateTest {
     @Test fun baiduOnlySharesConfirmedAuthorizedMapSurfacesAndRetiresOldWrites() {
         val source = InstrumentMapSource()
         var live = true
-        val access = BaiduMapAccess { live }
-        fun bind(id: Int, mode: MapPresentation, ticket: BaiduMapAccess?, visible: Boolean = true) {
+        val access = MapTaskAccess { live }
+        fun bind(id: Int, mode: MapPresentation, ticket: MapTaskAccess?, visible: Boolean = true) {
             source.bind(id, 800, 480, mode, true, MapProvider.BAIDU, ticket) { visible }
         }
         bind(0, MapPresentation.CARD, access)
@@ -81,7 +101,7 @@ class MapCardInputStateTest {
         assertFalse(card.gpuAllowed)
         access.confirm()
         assertTrue(card.gpuAllowed)
-        bind(8, MapPresentation.FULLSCREEN, BaiduMapAccess { live }, visible = false)
+        bind(8, MapPresentation.FULLSCREEN, MapTaskAccess { live }, visible = false)
         val full = checkNotNull(source.current)
         assertEquals(0L, source.tryAcquire(card))
         assertFalse(full.gpuAllowed)
@@ -89,7 +109,7 @@ class MapCardInputStateTest {
         checkNotNull(full.baidu).confirm()
         source.renewProjection()
         assertNull(source.current)
-        val next = BaiduMapAccess { live }
+        val next = MapTaskAccess { live }
         bind(8, MapPresentation.FULLSCREEN, next, visible = false)
         val rebound = checkNotNull(source.current)
         assertEquals(MapProvider.BAIDU, rebound.provider)
@@ -117,7 +137,7 @@ class MapCardInputStateTest {
             assertTrue(cards.install(first))
             val visible = cards.outputVisibility(MapPresentation.CARD)
             val firstJob = observer
-            val old = BaiduMapAccess { firstJob.isActive && visible() }
+            val old = MapTaskAccess { firstJob.isActive && visible() }
             source.bind(8, 700, 400, MapPresentation.CARD, true, MapProvider.BAIDU, old, cardVisible = visible)
             val original = checkNotNull(source.current)
             source.setPausedForLock(true)
@@ -137,7 +157,7 @@ class MapCardInputStateTest {
 
             observer = Job()
             val nextVisible = cards.outputVisibility(MapPresentation.CARD)
-            val fresh = BaiduMapAccess { observer.isActive && nextVisible() }
+            val fresh = MapTaskAccess { observer.isActive && nextVisible() }
             source.bind(8, 600, 400, MapPresentation.CARD, true, MapProvider.BAIDU, fresh, cardVisible = nextVisible)
             fresh.confirm()
             if (!resize) assertFalse(cards.retire(first.texture))
@@ -153,11 +173,11 @@ class MapCardInputStateTest {
         val source = InstrumentMapSource()
         val cards = MapCardTargets<Any>(source)
         val texture = Any()
-        fun attach(width: Int): BaiduMapAccess {
+        fun attach(width: Int): MapTaskAccess {
             val target = checkNotNull(cards.show(texture, width, 400, resize = cards.visible != null))
             assertTrue(cards.install(target))
             val visible = cards.outputVisibility(MapPresentation.CARD)
-            val access = BaiduMapAccess(visible)
+            val access = MapTaskAccess(visible)
             source.bind(8, width, 400, MapPresentation.CARD, true, MapProvider.BAIDU, access, cardVisible = visible)
             return access
         }
@@ -191,8 +211,8 @@ class MapCardInputStateTest {
         val cards = MapCardTargets<Any>(InstrumentMapSource())
         val first = checkNotNull(cards.show(Any(), 700, 400, resize = false))
         assertTrue(cards.install(first))
-        val fullscreen = BaiduMapAccess(cards.outputVisibility(MapPresentation.FULLSCREEN))
-        val card = BaiduMapAccess(cards.outputVisibility(MapPresentation.CARD))
+        val fullscreen = MapTaskAccess(cards.outputVisibility(MapPresentation.FULLSCREEN))
+        val card = MapTaskAccess(cards.outputVisibility(MapPresentation.CARD))
         val next = checkNotNull(cards.show(Any(), 600, 400, resize = false))
         assertTrue(cards.install(next))
         cards.hide(next.texture)
@@ -203,11 +223,30 @@ class MapCardInputStateTest {
         assertTrue(fullscreen.confirmed)
     }
 
+    @Test fun ordinaryMapLayoutsNeedFreshTaskProofBeforeSharingTheTexture() {
+        for (provider in listOf(MapProvider.GOOGLE, MapProvider.YANDEX)) {
+            val source = InstrumentMapSource()
+            var visible = true
+            val access = MapTaskAccess { visible }
+            source.bind(8, 800, 400, MapPresentation.CARD, false, provider, access) { visible }
+            val binding = checkNotNull(source.current)
+            assertNull(binding.baidu)
+            assertFalse(binding.gpuAllowed)
+            access.confirm()
+            assertTrue(binding.gpuAllowed)
+            visible = false
+            assertFalse(binding.authorized)
+            source.renewProjection()
+            assertNull(source.current)
+            assertEquals(0L, source.tryAcquire(binding))
+        }
+    }
+
     @Test fun baiduReusedDisplayDoesNotInheritAnOutstandingTaskCheckAcrossReconnectOrLock() {
         val source = InstrumentMapSource()
         for (layout in MapPresentation.entries) {
             var engine = 10
-            val oldAccess = BaiduMapAccess { engine == 10 }
+            val oldAccess = MapTaskAccess { engine == 10 }
             source.bind(8, 1200, 480, layout, true, MapProvider.BAIDU, oldAccess) { true }
             val old = checkNotNull(source.current)
             source.setPausedForLock(true)
@@ -216,7 +255,7 @@ class MapCardInputStateTest {
             source.setPausedForLock(false)
             source.setFullscreenLayoutReady(true)
             assertNull(source.current)
-            val newAccess = BaiduMapAccess { engine == 11 }
+            val newAccess = MapTaskAccess { engine == 11 }
             source.bind(8, 1200, 480, layout, true, MapProvider.BAIDU, newAccess) { true }
             val live = checkNotNull(source.current)
             oldAccess.confirm()

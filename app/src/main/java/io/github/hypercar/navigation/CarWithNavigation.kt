@@ -1,6 +1,7 @@
 package io.github.hypercar.navigation
 
 import android.os.SystemClock
+import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.core.CarWithInstrumentMap
 import io.github.hypercar.core.StatusStrings
 import io.github.hypercar.session.HyperCarRepo
@@ -13,6 +14,7 @@ internal object CarWithNavigation {
 
     fun prepareConfig(json: String): String {
         val token = HudSourceWrites.publish {
+            BaiduNavigation.clearCarWith()
             CarWithInstrumentMap.invalidate()
             state.begin()
         }
@@ -21,14 +23,24 @@ internal object CarWithNavigation {
     }
 
     fun clear() = HudSourceWrites.publish {
+        BaiduNavigation.clearCarWith()
         CarWithInstrumentMap.invalidate()
         state.clear()
     }
 
+    // Called under HudSourceWrites before publishing the new instrument binding.
+    fun onVerifiedMap(pkg: String, now: Long) {
+        if (state.observeMap(pkg, now)) BaiduNavigation.clearCarWith()
+    }
+
     fun receive(sourceToken: Long, json: String) {
+        val mapRevision = state.mapRevision
         if (!state.accepts(sourceToken)) return
         if (json == "{\"reset\":true}") {
-            if (HudSourceWrites.publish { state.reset(sourceToken, CarWithInstrumentMap::invalidate) }) HyperCarRepo.log("HUD: CarWith route=source_reset")
+            if (HudSourceWrites.publish { state.reset(sourceToken) {
+                    BaiduNavigation.clearCarWith()
+                    CarWithInstrumentMap.invalidate()
+                } }) HyperCarRepo.log("HUD: CarWith route=source_reset")
             return
         }
         val update = if (HyperCarRepo.carWithHudNavigationAllowed && json != "null") runCatching {
@@ -43,14 +55,16 @@ internal object CarWithNavigation {
         var transition: CarWithNavigationState.Transition? = null
         val loggedCue = HudSourceWrites.publish {
             if (!HyperCarRepo.carWithHudNavigationAllowed) {
-                state.reset(sourceToken)
+                state.reset(sourceToken, BaiduNavigation::clearCarWith)
                 return@publish null
             }
             val cue = update?.second
             val now = SystemClock.elapsedRealtime()
             if (!state.update(sourceToken, cue, now, startsRoute = update?.first == 1,
-                    replaySampledAt = update?.third) { transition = it } ||
-                cue == null) return@publish null
+                    replaySampledAt = update?.third, expectedMap = mapRevision) { transition = it }) return@publish null
+            if (HyperCarRepo.xiaomiInstrumentMapSelected)
+                BaiduNavigation.carWithTurn(state.liveGatewayTurn(now), now)
+            if (cue == null) return@publish null
             // A transport reset retires discovery. Only a current, live navigation event
             // may re-arm it. The observer keeps its own cadence and verifies access off-thread.
             if (cue.state == 1 && update.third == null && HyperCarRepo.xiaomiInstrumentMapSelected)
@@ -69,7 +83,15 @@ internal object CarWithNavigation {
         val now = SystemClock.elapsedRealtime()
         val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
         val continuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed
-        val cue = if (forHud && HyperCarRepo.systemCarLifeBmwHudTripAllowed) {
+        val binding = if (HyperCarRepo.carWithInstrumentMapAllowed) CarWithInstrumentMap.current() else null
+        val cue = if (forHud && binding != null && binding.ticket.source.xiaomiBaidu &&
+            HyperCarRepo.xiaomiInstrumentMapSelected) {
+            state.liveGatewayTurn(now)?.let { BaiduNavigation.carWithSnapshot(binding, it, now) }
+        } else if ((binding != null && binding.ticket.source.mapProvider != MapProvider.AMAP) || !state.allowsAmapLink()) {
+            // Both HUD and type 111 use the gateway turn. Unknown layers also
+            // must not read or seed the background phone AMap matcher.
+            state.gatewaySnapshot(now)
+        } else if (forHud && HyperCarRepo.systemCarLifeBmwHudTripAllowed) {
             state.systemHudSnapshot(now, AmapLinkNavigation.systemHudTrip(now)) { HyperCarRepo.log(it) }
         } else if (HyperCarRepo.carPlusLinkTripAllowed) {
             state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now, forHud), continuity)

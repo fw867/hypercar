@@ -1263,7 +1263,7 @@ object HyperCarRepo {
         selfNavigationProvider == io.github.hypercar.carui.MapProvider.AMAP_AUTO
     internal val selfInstrumentProvider get() = if (selfMapSession)
         selfNavigationProvider?.takeIf {
-            it.supportsInstrumentMap && (it != io.github.hypercar.carui.MapProvider.BAIDU ||
+            it.supportsInstrumentMap && (!it.needsMapTaskCheck ||
                 sessionCarSource == "car_ui" && sessionCarSource == SettingsStore.carSource)
         } else null
     internal val selfInstrumentMapAllowed get() = selfInstrumentProvider != null
@@ -1274,8 +1274,8 @@ object HyperCarRepo {
     }
     internal val xiaomiInstrumentMapSelected: Boolean get() = sessionCarSource == "carwith" &&
         carWithEntries.provider(connectionAttemptId) == CarWithSourceProvider.Xiaomi
-    internal val projectedInstrumentMapSelected: Boolean get() = sessionCarSource == "carwith" &&
-        carWithEntries.provider(connectionAttemptId) != null
+    internal val projectedInstrumentMapSelected: Boolean get() =
+        carWithEntries.mapOwner(connectionAttemptId, sessionInstrumentMapEnabled) != null
 
     internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed &&
         carWithEntries.mapOwner(connectionAttemptId, sessionInstrumentMapEnabled) != null

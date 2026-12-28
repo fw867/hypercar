@@ -271,10 +271,18 @@ object SpikeShell {
             else it.touchMapCard(displayId, event, admission)
         }
 
-    internal fun restoreMapFocus(expected: IBinder, id: Int, taskId: Int, issuedMs: Long, current: () -> Boolean): String {
+    internal fun touchProjection(expected: IBinder, id: Int, event: MotionEvent, media: Boolean,
+                                 finish: Boolean, admission: IMapCardTouchAdmission): String =
+        call("touchProjection") {
+            if (id <= 0 || it.asBinder() !== expected) "ERR display owner changed"
+            else it.touchProjection(displayOwner, id, event, media, finish, admission)
+        }
+
+    internal fun restoreProjectionFocus(expected: IBinder, id: Int, taskId: Int, pkg: String, media: Boolean,
+                                        issuedMs: Long, current: () -> Boolean): String {
         val shell = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return "stale"
         if (id <= 0 || taskId <= 0 || !current()) return "stale"
-        return runCatching { shell.restoreMapFocus(displayOwner, id, taskId, issuedMs, projectionAdmission(current)) }
+        return runCatching { shell.restoreProjectionFocus(displayOwner, id, taskId, pkg, media, issuedMs, projectionAdmission(current)) }
             .getOrElse { "unconfirmed_${it.javaClass.simpleName}" }
     }
 
@@ -289,6 +297,11 @@ object SpikeShell {
         call("prepareProjection") {
             if (it.asBinder() !== owner) "ERR display owner changed" else it.prepareProjection(retainedMapName)
         }
+
+    internal fun currentInstrumentTask(id: Int, mapId: String): Int {
+        val bound = currentBinding()?.service ?: return 0
+        return runCatching { bound.currentInstrumentTask(displayOwner, id, mapId) }.getOrDefault(0)
+    }
 
     internal fun captureInstrumentMap(id: Int, w: Int, h: Int, plan: InstrumentMapCapture): android.graphics.Bitmap? {
         val shell = service ?: return null
@@ -307,6 +320,14 @@ object SpikeShell {
                 else -> bound.observeSystemCarLifeMap(owner)
             }
         }.getOrNull().takeIf { mapServiceBinder === expected }
+    }
+
+    internal fun readCarWithBaiduGuidance(expected: IBinder, source: CarWithMapIdentity): String? {
+        if (!source.xiaomiBaidu || !source.verifiedXiaomiHost() || WechatCalls.notice.value != null ||
+            android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
+        val bound = mapService()?.takeIf { it.asBinder() === expected } ?: return null
+        return runCatching { bound.readCarWithBaiduGuidance(processHost, source.wire()) }.getOrNull()
+            ?.takeIf { mapServiceBinder === expected && WechatCalls.notice.value == null }
     }
 
     internal fun matchesCarWithMapWindow(expected: IBinder, source: CarWithMapIdentity): Boolean {
@@ -491,7 +512,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 51)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 53)
         }
         SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
         // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the

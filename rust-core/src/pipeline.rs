@@ -39,8 +39,18 @@ impl PendingAacReplacement {
     }
 }
 
+// Only the AIBox bootstrap enables this diagnostic. An RTSP ACK, a TCP
+// write and receiver-reported FPS are three different observations.
+#[derive(Clone, Debug)]
+pub(crate) struct AiBoxDiagnostics {
+    pub hint: &'static str,
+    pub feedback: Option<(crate::video_feedback::FeedbackTarget, &'static str, Option<f64>)>,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Pipeline {
+    #[serde(skip)]
+    pub(crate) aibox: Option<AiBoxDiagnostics>,
     pub video_requested_fps: u32,
     pub display_max_fps: Option<u32>,
     /// Main video frame writes per second in the most recent sampling window.
@@ -216,7 +226,7 @@ impl Pipeline {
     }
 
     pub fn new() -> Self {
-        Self { screen_source:None, keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, video_projection_failed:false, screen_config_size:None, viewport_projection:None, viewport_revision:0, external_video_epoch:0, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
+        Self { aibox:None,screen_source:None, keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, video_projection_failed:false, screen_config_size:None, viewport_projection:None, viewport_revision:0, external_video_epoch:0, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
             m2pro_verified:false,screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
             wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
             video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,main_video_projection_trace:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,
@@ -238,19 +248,41 @@ impl Pipeline {
         else if self.video_source_units == 0 { "waiting_source" }
         else { "waiting_first_write" }
     }
+    fn aibox_stage(&self) -> &'static str {
+        if self.video_stream == "FAILED" { return "transport_failed"; }
+        if self.screen_owned == Some(false) { return "waiting_screen_owner"; }
+        let Some(writes) = self.main_video_writes.upgrade() else { return "waiting_transport"; };
+        if writes.load(Ordering::Relaxed) > 0 { return "sent_display_unconfirmed"; }
+        if self.video_source_units == 0 { "waiting_source" } else { "waiting_first_write" }
+    }
+
     pub fn summary(&self) -> String {
         let stage = self.startup_stage();
         let declared = self.display_max_fps.map_or_else(|| "undeclared".into(), |fps| fps.to_string());
         let actual = self.video_actual_fps.map_or_else(|| "pending".into(), |fps| format!("{fps:.1}"));
-        format!("PIPELINE#{}: control={} record={} resources={} screen_setup={} video_tcp_ready={} wifi_iap2={} screen_phone={:?} video={} source_units={} tcp_frames={} startup={stage} requested_fps={} declared_max_fps={declared} effective_fps={} actual_tcp_fps={actual} audio_ready={} audio_codec={} audio_kbps={} rtp_packets={} signal_packets={} requestUI={} rebuilds={} timing=[{}] tcp=[{}] activation_gaps=[{}] receiver_display=unknown receiver_audio=unknown",
+        let mut line = format!("PIPELINE#{}: control={} record={} resources={} screen_setup={} video_tcp_ready={} wifi_iap2={} screen_phone={:?} video={} source_units={} tcp_frames={} startup={stage} requested_fps={} declared_max_fps={declared} effective_fps={} actual_tcp_fps={actual} audio_ready={} audio_codec={} audio_kbps={} rtp_packets={} signal_packets={} requestUI={} rebuilds={} timing=[{}] tcp=[{}] activation_gaps=[{}] receiver_display=unknown receiver_audio=unknown",
             self.generation,self.control_ready,self.record_accepted,self.resources_accepted,self.screen_setup_accepted,self.video_channel_ready,self.wifi_iap2,self.screen_owned,self.video_stream,
             self.video_source_units,self.video_frames_written,self.video_requested_fps,self.effective_fps(),self.audio_ready,self.audio_codec,self.audio_kbps,self.audio_packets_written,
             self.audio_signal_packets,self.ui_requests,self.screen_rebuilds,self.timing.summary(),
-            self.video_tcp.as_ref().map(|s|s.summary()).unwrap_or_else(||"not sampled".into()),self.activation_gaps())
+            self.video_tcp.as_ref().map(|s|s.summary()).unwrap_or_else(||"not sampled".into()),self.activation_gaps());
+        if let Some(diag) = &self.aibox {
+            let (stats, fps) = diag.feedback.as_ref()
+                .filter(|(target, ..)| target.matches(self))
+                .map_or(("pending", None), |(_, state, fps)| (*state, *fps));
+            let rfps = fps.map_or_else(|| "unknown".to_owned(), |n| format!("{n:.1}"));
+            line.push_str(&format!(" AIBox[stage={} hint={} feedback={stats} receiver_fps={rfps}]",
+                self.aibox_stage(), diag.hint));
+        }
+        line
     }
     pub fn stage_key(&self) -> String {
-        format!("{}:{}:{:?}:{}:{}:{}:{}",self.control_ready,self.wifi_iap2,self.screen_owned,self.video_stream,
-            self.audio_ready,self.ui_requests,self.screen_rebuilds)
+        let mut key = format!("{}:{}:{:?}:{}:{}:{}:{}",self.control_ready,self.wifi_iap2,self.screen_owned,self.video_stream,
+            self.audio_ready,self.ui_requests,self.screen_rebuilds);
+        if let Some(diag) = &self.aibox {
+            key.push_str(self.aibox_stage());
+            key.push_str(diag.hint);
+        }
+        key
     }
 }
 

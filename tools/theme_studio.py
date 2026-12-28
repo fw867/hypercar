@@ -97,7 +97,7 @@ def import_theme(raw):
                 used.add(name)
                 images[mode] = b64(data)
             check(used == set(names), "ZIP 清单")
-            theme["api"] = 2 if "materials" in theme else 1
+            theme["api"] = 2 if "materials" in theme or "sideDock" in theme else 1
     else:
         if raw.startswith(PREFIX.encode()):
             check(len(raw) <= 45000, "链接长度")

@@ -50,13 +50,47 @@ internal class MediaCardProjection(
     private val paneSizes = MusicPaneSizes(packageName)
     val waitForPlayerBounds = isMusicPlayer || shortVideo
 
-    private val input = ProjectionSurfaceInput<Request>(active = ::sessionCurrent) { id, frame, downTime ->
+    private val independentInput = CarUiCaster.usesIndependentOutput
+    private val inputWatch = MapInputWatch()
+    private val touchQueue = ProjectionTouchQueue(scope)
+    private val input = ProjectionSurfaceInput<Request>(active = ::sessionCurrent, send = ::sendTouch)
+
+    private fun sendTouch(id: Int, frame: CarTouchFrame, downTime: Long): Boolean {
+        if (!independentInput) return touchQueue.enqueue(frame, downTime) { beginTouch(id) }
+        // Browser/Yadea don't receive the CarPlay press generation.
         val event = frame.obtain(downTime, SystemClock.uptimeMillis())
-        try {
-            val target = display?.takeIf { it.id == id }
+        return try {
+            val target = display?.takeIf { it.id == id && id > 0 && CarUiCaster.usesIndependentOutput }
             runCatching { target?.owner?.touchEvent(id, event)?.startsWith("OK") == true }.getOrDefault(false)
         } finally { event.recycle() }
     }
+
+    private fun beginTouch(id: Int): ProjectionTouch? {
+        val target = display?.takeIf { it.id == id && id > 0 } ?: return null
+        val view = attachment?.takeIf { it.displayId == id } ?: return null
+        val request = view.request
+        val visible = request.pane.admission(CarReceiverUi.state.value) ?: return null
+        val page = MapController.touchPageStamp()
+        val layout = MapController.stablePageRequest(page) ?: return null
+        val grant = ShizukuTools.currentGrant ?: return null
+        val press = CarUiCaster.latestCarPress
+        val pkg = ProjectionInputTarget.media(packageName) ?: return null
+        val owner = target.owner.asBinder()
+        // Captured on DOWN. Binder admission must not take the pane mutex or call the service.
+        return ProjectionTouch(app, owner, id, pkg, if (request.inMusicCard) "CARD" else "FULLSCREEN",
+            page, inputWatch) {
+            val receiver = CarReceiverUi.state.value
+            visible.current(receiver) && !CarUiCaster.usesIndependentOutput && CarUiCaster.running &&
+                CarHomeWindow.current === home && home.displayId == CarUiCaster.currentDisplayId &&
+                attachment === view && display === target && windowViewport.value === view.viewport &&
+                view.surface.isValid && !request.texture.isReleased && error.value == null &&
+                isCurrent(request) && !videoRestricted(request) && !surfaceHandoff.isPending(request.texture) &&
+                MapController.stablePageRequest(page) === layout && ShizukuTools.currentGrant === grant &&
+                receiver.allowsMediaPower(receiverSession, page, packageName, dialer, request.inMusicCard) &&
+                press?.invoke() != false
+        }.takeIf { it.isCurrent() }
+    }
+
     private val desired get() = input.desired
     private enum class CloseReason { UserDismissed, MusicCardDismissed, ViewDisposed }
     @Volatile private var closeReason: CloseReason? = null
@@ -69,7 +103,7 @@ internal class MediaCardProjection(
     private var displayLease: MediaCardHandoffs.Lease? = null
     private var tasksBeforeLaunch: List<MediaTaskWindow.Task>? = null
     @Volatile private var projectedPlayback: ProjectedPlayback<MediaSession.Token>? = null
-    private var playbackObservation: Job? = null
+    @Volatile private var playbackObservation: Job? = null
     private var window = MediaCardWindowState()
     private var weChatTabletFailed = false
     private val launchGuard = ProjectionLaunchGuard()
@@ -507,23 +541,28 @@ internal class MediaCardProjection(
         val frame = CarTouchFrame.fromView(event, viewWidth, viewHeight, viewport.size.width, viewport.size.height,
             viewport.region, fitted) ?: return
         if (input.touch(display.request, display.displayId, frame, event.downTime) && frame.masked == MotionEvent.ACTION_UP) {
-            observePlaybackAfterTouch(display)
+            observeProjectedPlayback(display)
         }
     }
 
-    private fun observePlaybackAfterTouch(view: Attachment) {
+    @Synchronized
+    private fun observeProjectedPlayback(view: Attachment, opening: Boolean = false) {
+        if (!isCurrent(view.request) || attachment?.request !== view.request) return
         val playback = projectedPlayback?.takeIf { it.needsObservation } ?: return
-        if (playbackObservation?.isActive == true) return
+        if (opening) playbackObservation?.cancel() else if (playbackObservation?.isActive == true) return
         playbackObservation = scope.launch {
-            // A player may publish its MediaSession only after a projected play control is used.
-            delay(350)
-            changes.withLock {
-                fun active() = isCurrent(view.request) && projectedPlayback === playback && displayId == view.displayId
-                if (!active()) return@withLock
-                val tasks = MediaTaskWindow.snapshot { ShizukuTools.exec(it, 2_000, ::active) } ?: return@withLock
-                val task = MediaTaskWindow.exclusiveProjectedTask(tasks, view.displayId, packageName) ?: return@withLock
-                val tokens = MusicBridge.projectedTokens(app, packageName) ?: return@withLock
-                if (active()) playback.observe(task.id, tokens)
+            // Autoplay can publish a session after the first frame without any touch.
+            // Do not hold the surface handoff mutex while waiting on the shell.
+            fun active() = isCurrent(view.request) && projectedPlayback === playback &&
+                attachment?.request === view.request && displayId == view.displayId && playback.needsObservation
+            repeat(if (opening) 2 else 1) { attempt ->
+                delay(if (attempt == 0) 350L else 1_000L)
+                if (!active()) return@launch
+                val token = MusicBridge.projectedTokens(app, packageName)?.singleOrNull() ?: return@repeat
+                val tasks = MediaTaskWindow.snapshot { ShizukuTools.exec(it, 2_000, ::active) } ?: return@repeat
+                val task = MediaTaskWindow.exclusiveProjectedTask(tasks, view.displayId, packageName) ?: return@launch
+                val tokens = MusicBridge.projectedTokens(app, packageName) ?: return@repeat
+                if (active() && tokens.singleOrNull() == token) playback.observe(task.id, tokens)
             }
         }
     }
@@ -667,6 +706,7 @@ internal class MediaCardProjection(
         fun active() = attached() && isCurrent(request)
         if (!attached()) return
         val surface = attachment?.surface ?: return
+        if (shortVideo && active()) attachment?.let { observeProjectedPlayback(it, opening = true) }
         scope.launch {
             // A temporary restriction may vanish before Compose disposes this view.
             // Stop only when the producer retires, skip power checks while hidden.
@@ -865,6 +905,8 @@ internal class MediaCardProjection(
         display = null
         displayLease = null
         tasksBeforeLaunch = null
+        playbackObservation?.cancel()
+        playbackObservation = null
         projectedPlayback = null
         window = MediaCardWindowState()
         val surface = attachment?.surface

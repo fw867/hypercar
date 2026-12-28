@@ -48,6 +48,7 @@ internal data class WidgetBox(
     val gtDial: Boolean = false,
     val portraitBox: DisplayRect? = null,
     val material: PanelMaterial? = null,
+    val buttonSize: Int = 60,
 ) {
     val bounds get() = DisplayRect(x, y, width, height)
     fun bounds(portrait: Boolean) = if (portrait && portraitBox != null) portraitBox else bounds
@@ -62,12 +63,16 @@ internal data class DesktopPack(
     val dayAccent: Color = style.day.accent, val nightAccent: Color = style.night.accent,
     val illustrations: List<ThemeIllustration> = emptyList(),
     val wallpaper: ThemeWallpaper? = null,
+    val sideDock: WidgetBox? = null,
 ) {
     val supportsPortrait get() = widgets[DesktopSlot.MAP]?.portraitBox != null
     // A native split has no fixed coordinates. Keep API 1 catalogs readable by older clients.
     // The id selects geometry only, never the theme's source or import permissions.
     val classicSplit get() = widgets.isEmpty() && (id == "classic_split" || id.startsWith("photo_classic_split_"))
-    val simplifiedEffects = ThemeRenderBudget.exceeds(widgets, illustrations)
+    internal val simplifyHome = ThemeRenderBudget.exceeds(widgets, illustrations)
+    internal val simplifySidebar = sideDock != null &&
+        ThemeRenderBudget.exceeds(mapOf(DesktopSlot.DOCK to sideDock), emptyList())
+    val simplifiedEffects get() = simplifyHome || simplifySidebar
 
     fun canCollapse(slot: DesktopSlot, portrait: Boolean = false): Boolean {
         if (slot != DesktopSlot.MUSIC && slot != DesktopSlot.APP) return false
@@ -153,11 +158,13 @@ internal object ThemeFormat {
         return DisplayRect(x, y, w, h)
     }
 
-    private fun widget(o: JSONObject, slot: DesktopSlot?, materials: Map<String, PanelMaterial>): WidgetBox {
+    private fun widget(o: JSONObject, slot: DesktopSlot?, materials: Map<String, PanelMaterial>,
+                       sidebar: Boolean = false): WidgetBox {
         val allowed = when (slot) {
             DesktopSlot.APP, DesktopSlot.MUSIC -> fields + "collapseHandle"
             DesktopSlot.WEATHER -> fields + setOf("days", "icons")
             DesktopSlot.SPEED, DesktopSlot.COMPASS -> fields + "dial"
+            DesktopSlot.DOCK -> if (sidebar) fields - "font" + "buttonSize" else fields
             null -> fields - "font"
             else -> fields
         }
@@ -177,7 +184,8 @@ internal object ThemeFormat {
         return WidgetBox(x, y, w, h, finish, radius, o.number("opacity", 0..100, 86),
             o.number("border", 0..4, 1), o.color("day", Color(0xFFF4F8FF), true),
             o.color("night", Color(0xFF101926), false), o.number("font", 70..150, 100), handle, days, o.flag("icons", false), gtDial,
-            if (o.has("portraitBox")) o.rect("portraitBox") else null, material)
+            if (o.has("portraitBox")) o.rect("portraitBox") else null, material,
+            o.number("buttonSize", 48..88, 60))
     }
 
     private fun illustrations(o: JSONObject, widgets: Map<DesktopSlot, WidgetBox>,
@@ -215,8 +223,9 @@ internal object ThemeFormat {
 
     private fun pack(o: JSONObject): DesktopPack {
         val v2 = o.number("api", 1..2) == 2
-        o.only(if (v2) header + setOf("materials", "wallpaper") else header)
-        if (v2) require(o.has("materials") || o.has("wallpaper"))
+        val extensions = setOf("materials", "wallpaper", "sideDock")
+        o.only(if (v2) header + extensions else header)
+        if (v2) require(extensions.any(o::has))
         val materials = if (o.has("materials")) MaterialFormat.parse(o.getJSONObject("materials")) else emptyMap()
         val wallpaper = if (o.has("wallpaper")) MaterialFormat.wallpaper(o.getJSONObject("wallpaper")) else null
         val style = DesktopStyle.entries.first { it.id == o.text("style", 16) }
@@ -227,19 +236,25 @@ internal object ThemeFormat {
                 slot to widget(obj.getJSONObject(key), slot, materials)
             }.also { require(it.keys.containsAll(mandatory)) }
         }
-        if (widgets.values.any { it.portraitBox != null }) {
+        val art = illustrations(o, widgets, materials)
+        val sideDock = if (o.has("sideDock")) {
+            require(widgets.isNotEmpty())
+            widget(o.getJSONObject("sideDock"), DesktopSlot.DOCK, materials, sidebar = true)
+        } else null
+        val homePanels = widgets.values + art.map { it.panel }
+        // The sidebar replaces the desktop, so it never runs concurrently with home effects.
+        require(homePanels.count { it.material?.motion != null } <= 3)
+        val panels = homePanels + listOfNotNull(sideDock)
+        if (panels.any { it.portraitBox != null }) {
             require(mandatory.all { widgets.getValue(it).portraitBox != null })
         }
-        val art = illustrations(o, widgets, materials)
-        val panels = widgets.values + art.map { it.panel }
-        require(panels.count { it.material?.motion != null } <= 3)
         require(materials.values.all { m -> panels.any { it.material === m } })
         return DesktopPack(o.text("id", 40).also { require(identifier.matches(it)) },
             o.text("name", 32), o.text("author", 48), o.number("version", 1..999999),
             o.text("description", 180), style, widgets, o.flag("horizontalDock", false),
             o.flag("insetCover", style == DesktopStyle.MINIMAL),
             o.color("dayAccent", style.day.accent, false), o.color("nightAccent", style.night.accent, true),
-            art, wallpaper)
+            art, wallpaper, sideDock)
     }
 
     fun parse(bytes: ByteArray): DesktopPack {

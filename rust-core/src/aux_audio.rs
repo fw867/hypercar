@@ -1515,13 +1515,16 @@ impl Session {
             let returned = generation != handled;
             handled = generation;
             if returned { deferred_return = None; }
+            // A duplicate return can wake us just before resume. Don't consume
+            // that playback change on a wake we are about to ignore.
+            if !returned && !playback_changed && !grant_changed { continue; }
             let wants_playback = !playback.borrow_and_update().stopped;
             if !returned {
                 let has_pending = {
                     let pipeline = self.params.pipeline.lock();
                     pipeline.rejected_audio_recovery.is_some() || pipeline.pending_aac_replacement.is_some()
                 };
-                if !(playback_changed || grant_changed) || !(has_pending || deferred_return.is_some()) { continue; }
+                if !has_pending && deferred_return.is_none() { continue; }
                 if wants_playback && !grant_changed {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     // Use the most recent source state if playback stopped during backoff.
@@ -1542,9 +1545,14 @@ impl Session {
                     pipeline.pending_aac_replacement,
                     pipeline.record_accepted && pipeline.control_trace_id == Some(self.control.trace_id()))
             };
+            let desktop = crate::airplay::effective_desktop(&self.params, &self.info);
             let local_restart = active_session && crate::airplay::declares_media(&self.info, codec)
-                && crate::airplay::uses_bmw_box_aac_restart(&self.params,
-                    crate::airplay::effective_desktop(&self.params, &self.info));
+                && crate::airplay::requires_aac_teardown_before_setup(&self.params, desktop);
+            // Never fall through to a live replacement on an unconfirmed ccNC session.
+            if self.params.ccnc_startup() && !desktop && !local_restart {
+                deferred_return = None;
+                continue;
+            }
             if returned && input.playing_generation().is_none() && pending.is_none() && candidate.is_none() {
                 deferred_return = old_sender.as_ref().filter(|sender| local_restart || sender.port_refusal.is_some())
                     .map(|sender| (generation, sender.target));
@@ -1552,7 +1560,12 @@ impl Session {
             let grant = {
                 let modes = self.resource.modes.lock();
                 let Some(media_epoch) = modes.media_rebuild_epoch() else { continue; };
-                if (returned || deferred_return.is_some()) && !self.control.main_audio_return_is_current(generation, media_epoch) {
+                // ccNC can publish local ownership before the modesChanged ACK.
+                // A playback wake after TEARDOWN must not authorize a SETUP for
+                // that new epoch; its confirmation will wake this loop again.
+                let pending_ccnc = pending.is_some() && self.params.ccnc_startup() && !desktop;
+                if (returned || deferred_return.is_some() || pending_ccnc)
+                    && !self.control.main_audio_return_is_current(generation, media_epoch) {
                     deferred_return = None;
                     continue;
                 }
@@ -1605,6 +1618,8 @@ impl Session {
                 let paused = pause_realtime_for_recovery(commands, old, &grant).await;
                 drop(transition);
                 if paused {
+                    crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{} profile={} retiring type=102 stream={} before SETUP",
+                        self.control.trace_id(), self.params.head_unit_profile, old.stream_id));
                     self.recover_rejected_realtime(commands, codec, &grant, old, stop, input, false).await;
                 }
                 continue;
@@ -1624,7 +1639,7 @@ impl Session {
             crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} unborrow={generation} setup type=102 codec={codec:?}"));
             let mut output = match crate::airplay::negotiate_realtime_audio(
                 &self.control, &self.factory, Some(&self.shared), &self.params, false, &self.info, codec,
-                Some(RealtimeReplacementSetup { exclude_id: old.stream_id, deadline: None }),
+                Some(RealtimeReplacementSetup { exclude_id: old.stream_id, deadline: None, check: None }),
             ).await {
                 Ok(output) => output,
                 Err(error) => {
@@ -1682,7 +1697,7 @@ impl Session {
         crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} replacing live type=102 codec={codec:?}"));
         let mut output = match crate::airplay::negotiate_realtime_audio(
             &self.control, &self.factory, Some(&self.shared), &self.params, false, &self.info, codec,
-            Some(RealtimeReplacementSetup { exclude_id: old.stream_id,
+            Some(RealtimeReplacementSetup { exclude_id: old.stream_id, check: None,
                 deadline: Some(tokio::time::Instant::now() + Duration::from_secs(2)) }),
         ).await {
             Ok(output) => output,
@@ -1752,8 +1767,14 @@ impl Session {
     async fn lock_rejected_realtime<'a>(&self, stop: &'a Stop, retired: ClockTarget)
         -> Option<tokio::sync::MutexGuard<'a, MainAudioTransition>> {
         let transition = stop.main_transition.lock().await;
-        if stop.requested.load(Ordering::Acquire) || self.control.is_closed() || transition.call_media_paused
-            || !self.params.pipeline.lock().rejected_audio_recovery.is_some_and(|state| state.retired == retired) {
+        if stop.requested.load(Ordering::Acquire) || self.control.is_closed() || transition.call_media_paused {
+            return None;
+        }
+        let pipeline = self.params.pipeline.lock();
+        if !pipeline.rejected_audio_recovery.is_some_and(|state| state.retired == retired) ||
+            (self.params.ccnc_startup() && (!pipeline.record_accepted ||
+                pipeline.control_trace_id != Some(self.control.trace_id()) ||
+                pipeline.main_audio_stream_type.is_some() || pipeline.main_audio_feedback.is_some())) {
             return None;
         }
         Some(transition)
@@ -1782,9 +1803,18 @@ impl Session {
             }
             let Some(transition) = self.lock_rejected_realtime(stop, retired).await else { return; };
             if !may_restore() { return; }
+            let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                let Some(modes) = grant.modes.try_lock() else {
+                    return Some(Err(std::io::ErrorKind::ResourceBusy.into()));
+                };
+                if stop.requested.load(Ordering::Acquire) || !grant.is_current(&modes) { return None; }
+                let _playing = input.playback_guard(generation?)?;
+                self.control.while_session_live(write)
+            };
             let mut output = match crate::airplay::negotiate_realtime_audio(
                 &self.control, &self.factory, Some(&self.shared), &self.params, false, &self.info, codec,
                 Some(RealtimeReplacementSetup { exclude_id: retired.stream_id,
+                    check: self.params.ccnc_startup().then_some(&check as crate::rtsp::CheckedWrite<'_>),
                     deadline: Some(tokio::time::Instant::now() + Duration::from_secs(2)) }),
             ).await {
                 Ok(output) => output,
@@ -1795,6 +1825,7 @@ impl Session {
                         self.clean_rejected_realtime(retired, stream, stop).await;
                     }
                     crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} scoped recovery SETUP failed attempt={attempt}: {error:?}"));
+                    if !may_restore() { return; }
                     continue;
                 }
             };
@@ -1853,9 +1884,11 @@ impl Session {
             crate::emit_log(&format!("AUDIO-REBUILD: RTSP#{rtsp} type102 cleanup unconfirmed stream={stream}: {error}"));
             return false;
         }
-        if let Some(recovery) = self.params.pipeline.lock().rejected_audio_recovery.as_mut().filter(|r| pending(r)) {
-            recovery.cleanup_stream = None;
-        }
+        let mut pipeline = self.params.pipeline.lock();
+        let Some(recovery) = pipeline.rejected_audio_recovery.as_mut().filter(|r| pending(r)) else {
+            return false;
+        };
+        recovery.cleanup_stream = None;
         true
     }
 

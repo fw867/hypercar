@@ -19,8 +19,6 @@ import androidx.compose.ui.unit.dp
 import io.github.hypercar.ui.components.liquidSurface
 import kotlin.math.*
 
-internal val LocalPanelPhase = staticCompositionLocalOf<FloatState> { mutableFloatStateOf(0f) }
-
 private fun axis(size: Size, angle: Int): Pair<Offset, Offset> {
     val a = Math.toRadians(angle.toDouble())
     val dir = Offset(cos(a).toFloat(), sin(a).toFloat())
@@ -56,6 +54,11 @@ private fun grain(stripes: Boolean): Brush {
 private val fine by lazy { grain(false) }
 private val stripes by lazy { grain(true) }
 
+private fun PanelMaterial.sheen(area: Size): Brush {
+    val (a, b) = axis(area, angle)
+    return Brush.linearGradient(listOf(Color.White.copy(alpha = highlight), Color.Transparent), a, b)
+}
+
 /** Created in drawWithCache on the head unit. The phone preview uses the same fills and rim. */
 internal class PanelPaint(private val spec: PanelMaterial, private val area: Size, dark: Boolean,
     radius: Int, unit: Float) {
@@ -63,28 +66,16 @@ internal class PanelPaint(private val spec: PanelMaterial, private val area: Siz
     private val background = spec.background.brush(area, dark)
     private val border = spec.border?.brush(area, dark)
     private val edge = Stroke(spec.width * unit * 2)
-    private val sheen = if (spec.highlight > 0) {
-        val (a, b) = axis(area, spec.angle)
-        Brush.linearGradient(listOf(Color.White.copy(alpha = spec.highlight), Color.Transparent), a, b)
-    } else null
+    private val sheen = if (spec.highlight > 0 && spec.motion != "pulse") spec.sheen(area) else null
     private val glow = if (spec.glow != null) List(4) { Stroke(spec.glowRadius * unit * (it + 1) / 2) } else emptyList()
     private val shadow = if (spec.shadow > 0) List(3) { Stroke(spec.shadow * unit * (it + 1) / 1.5f) } else emptyList()
-    private val sweep = if (spec.motion == "sweep") Brush.linearGradient(
-        listOf(Color.Transparent, Color.White.copy(.13f), Color.Transparent),
-        Offset.Zero, Offset(area.width * .38f, area.height * .08f)) else null
-
-    fun behind(scope: DrawScope, phase: Float = 0f) = with(scope) {
+    fun behind(scope: DrawScope) = with(scope) {
         drawRoundRect(background, size = area, cornerRadius = corner)
-        val t = (phase * spec.speed) % 1f
-        val pulse = if (spec.motion == "pulse") (.5 - .5 * cos(t * 2 * PI)).toFloat() else 1f
-        sheen?.let { drawRoundRect(it, size = area, cornerRadius = corner, alpha = pulse) }
-        if (spec.motion == "pulse" && sheen == null)
-            drawRoundRect(Color.White, size = area, cornerRadius = corner, alpha = pulse * .12f)
+        sheen?.let { drawRoundRect(it, size = area, cornerRadius = corner) }
         when (spec.texture) {
             "grain" -> drawRoundRect(fine, size = area, cornerRadius = corner)
             "brushed" -> drawRoundRect(stripes, size = area, cornerRadius = corner)
         }
-        if (sweep != null) translate(left = area.width * (t * 2 - .65f)) { drawRect(sweep, size = area) }
         for (stroke in shadow) drawRoundRect(Color.Black, size = area, cornerRadius = corner, style = stroke, alpha = .055f)
         if (spec.glow != null) for (stroke in glow)
             drawRoundRect(spec.glow, size = area, cornerRadius = corner, style = stroke, alpha = .11f)
@@ -96,21 +87,59 @@ internal class PanelPaint(private val spec: PanelMaterial, private val area: Siz
     }
 }
 
+// A changing phase invalidates just the highlight's display list. The clipped
+// background and the nested text, vector paths and controls keep their recordings.
+private fun Modifier.panelMotion(spec: PanelMaterial, phase: FloatState) =
+    graphicsLayer().drawWithCache {
+        if (size.isEmpty()) return@drawWithCache onDrawBehind {}
+        val sweep = spec.motion == "sweep"
+        val brush = when {
+            sweep -> Brush.linearGradient(listOf(Color.Transparent, Color.White.copy(.13f), Color.Transparent),
+                Offset.Zero, Offset(size.width * .38f, size.height * .08f))
+            spec.highlight > 0f -> spec.sheen(size)
+            else -> SolidColor(Color.White.copy(.12f))
+        }
+        onDrawBehind {
+            val t = (phase.floatValue * spec.speed) % 1f
+            if (sweep) {
+                translate(left = size.width * (t * 2 - .65f)) { drawRect(brush, size = size) }
+            } else {
+                drawRect(brush, alpha = (.5 - .5 * cos(t * 2 * PI)).toFloat())
+            }
+        }
+    }.graphicsLayer()
+
 @Composable
 internal fun Modifier.materialSurface(spec: PanelMaterial, radius: Int, frameOnly: Boolean): Modifier {
     val dark = CarDark
-    val phase = LocalPanelPhase.current
-    val surface = if (!frameOnly && (spec.blur > 0 || spec.refraction > 0f))
+    if (frameOnly) {
+        // Map/app textures own their pixels. Do not prepare glass, motion or background brushes.
+        val clipped = clip(RoundedCornerShape(radius.dp))
+        val rim = spec.border ?: return clipped
+        if (spec.width <= 0f) return clipped
+        return clipped.drawWithCache {
+            if (size.isEmpty()) return@drawWithCache onDrawBehind {}
+            val brush = rim.brush(size, dark)
+            val stroke = Stroke(spec.width * density * 2)
+            val corner = CornerRadius(min(radius * density, size.minDimension / 2))
+            onDrawWithContent {
+                drawContent()
+                drawRoundRect(brush, cornerRadius = corner, style = stroke)
+            }
+        }
+    }
+    val surface = if (spec.blur > 0 || spec.refraction > 0f)
         liquidSurface(radius.dp, Color.Transparent, Color.Transparent, frosted = spec.blur > 0,
             refract = spec.refraction > 0f, frostAlpha = spec.blur / 32f, refractionStrength = spec.refraction,
             opticsOnly = true)
     else clip(RoundedCornerShape(radius.dp))
-    return surface.drawWithCache {
+    val panel = surface.drawWithCache {
         val paint = if (size.isEmpty()) null else PanelPaint(spec, size, dark, radius, density)
         onDrawWithContent {
-            if (!frameOnly) paint?.behind(this, if (spec.motion == null) 0f else phase.floatValue)
+            paint?.behind(this)
             drawContent()
             paint?.rim(this)
         }
     }
+    return if (spec.motion == null) panel else panel.panelMotion(spec, panelLightPhase())
 }

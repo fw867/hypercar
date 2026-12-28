@@ -127,7 +127,7 @@ def material(m):
 
 def validate(item):
     check(value_count(item) <= 4096, "theme value count")
-    extra = {"materials", "wallpaper"} if item["api"] == 2 else set()
+    extra = {"materials", "wallpaper", "sideDock"} if item["api"] == 2 else set()
     check(BASE <= item.keys() <= BASE | extra | {"horizontalDock", "insetCover", "widgets", "dayAccent", "nightAccent", "illustrations"}, "fields")
     check(item["style"] in {"liquid", "crystal", "minimal"}, "style")
     check(type(item["api"]) is int and item["api"] in (1, 2) and (not extra or extra & item.keys()), "api")
@@ -159,11 +159,16 @@ def validate(item):
         check(widgets and isinstance(art, list) and 1 <= len(art) <= 4, "illustrations")
         check(sum(drawing(a, widgets) for a in art) <= 512, "drawing budget")
         panels.extend((None, a["panel"]) for a in art)
+    if "sideDock" in item:
+        check(widgets, "sideDock requires widgets")
+        panels.append(("sideDock", item["sideDock"]))
     if any("portraitBox" in p for _, p in panels):
         check(all("portraitBox" in widgets[k] for k in REQUIRED), "incomplete portrait layout")
     used = [p["material"] for _, p in panels if "material" in p]
     check(set(used) == set(materials), "material references")
-    check(sum("motion" in materials[k] for k in used) <= 3, "motion budget")
+    # The side rail replaces the home screen, so motion budgets are per page.
+    check(sum("motion" in materials[p["material"]] for name, p in panels
+              if name != "sideDock" and "material" in p) <= 3, "motion budget")
     for name, widget in panels:
         allowed = {"box", "portraitBox", "finish", "radius", "border", "opacity", "font", "day", "night"}
         if "material" in widget:
@@ -172,6 +177,11 @@ def validate(item):
             bounds(widget["portraitBox"])
         if name is None:
             allowed.remove("font")
+        if name == "sideDock":
+            allowed.remove("font")
+            allowed.add("buttonSize")
+            size = widget.get("buttonSize", 60)
+            check(type(size) is int and 48 <= size <= 88, "buttonSize")
         if name in ("speed", "compass"):
             allowed.add("dial")
             check(widget.get("dial", "standard") in ("gt", "standard"), "dial")

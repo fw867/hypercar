@@ -674,7 +674,7 @@ enum MapRecovery {
 }
 
 #[derive(Clone, Copy, Default)]
-struct MapStatus { round: u64, active: bool, ready: bool, card: u64, guidance: u64, scene: u64, recovery: MapRecovery, permission_revision: u64 }
+struct MapStatus { round: u64, active: bool, ready: bool, card: u64, guidance: u64, scene: u64, recovery: MapRecovery, permission_revision: u64, content_window: bool }
 impl MapStatus {
     fn ready_round(self) -> Option<u64> { (self.active && self.ready).then_some(self.round) }
 }
@@ -758,7 +758,7 @@ trait MapSource: Send + Sync + 'static {
     fn is_current(&self) -> bool { true }
     fn verification_gate(&self) -> Option<&Arc<tokio::sync::Semaphore>> { None }
     fn verify_write(&self) -> bool { true }
-    fn baidu_window_required(&self) -> bool { false }
+    fn content_window_required(&self) -> bool { false }
     fn carwith_amap(&self) -> bool { false }
     fn supports_card_rebind(&self) -> bool { false }
     fn rebind_card(&self, _card: u64) -> bool { false }
@@ -778,13 +778,14 @@ impl Drop for Encoder {
 impl Encoder {
     fn map_status() -> MapStatus {
         let Some(bridge) = crate::TRANSCODER_BRIDGE.read().clone() else { return MapStatus::default(); };
-        let [packed, card, guidance, scene, recovery, permission_revision] = crate::with_env(|env| env.with_local_frame(4, |env| {
+        let [packed, card, guidance, scene, recovery, permission_revision, content_window] = crate::with_env(|env| env.with_local_frame(4, |env| {
             let observation = env.call_method(bridge.as_obj(), "clusterMapObservation", "()[J", &[])?.l()?;
-            let mut fields = [0_i64; 6];
+            let mut fields = [0_i64; 7];
             env.get_long_array_region(&JLongArray::from(observation), 0, &mut fields)?;
             Ok(fields.map(|value| value as u64))
         })).unwrap_or_default();
         MapStatus { round: packed >> 2, active: packed & 2 != 0, ready: packed & 1 != 0, card, guidance, scene, permission_revision,
+            content_window: content_window == 1,
             recovery: match recovery {
                 0 => MapRecovery::None,
                 2 => MapRecovery::Binding,
@@ -811,8 +812,8 @@ impl MapSource for Encoder {
     fn verify_write(&self) -> bool {
         crate::with_env(|env| env.call_method(self.0.as_obj(), "verifyCardWrite", "()Z", &[])?.z()) == Some(true)
     }
-    fn baidu_window_required(&self) -> bool {
-        crate::with_env(|env| env.call_method(self.0.as_obj(), "baiduWindowRequired", "()Z", &[])?.z()) == Some(true)
+    fn content_window_required(&self) -> bool {
+        crate::with_env(|env| env.call_method(self.0.as_obj(), "contentWindowRequired", "()Z", &[])?.z()) == Some(true)
     }
     fn carwith_amap(&self) -> bool {
         crate::with_env(|env| env.call_method(self.0.as_obj(), "isCarWithAmap", "()Z", &[])?.z()) == Some(true)
@@ -903,6 +904,7 @@ struct Request {
     #[cfg(test)]
     probe_written_at: Arc<std::sync::OnceLock<Instant>>,
     first_idr_recovery_request: Option<Instant>,
+    late_map_request: Option<Instant>,
     stream_retry_request: Option<Instant>,
     map_options: Option<u8>,
     presentations: Vec<(String, Presentation)>,
@@ -942,11 +944,17 @@ impl Request {
     }
 
     fn request_first_idr_recovery(&mut self, received_at: Instant) -> bool {
-        if self.first_idr_recovery_request.is_some() || !self.has_live_grant() ||
+        if !self.has_live_grant() ||
             self.first_idr_written.load(Ordering::Acquire) ||
             self.grant_since.is_none_or(|at| received_at < at + BMW_FIRST_IDR_WINDOW) {
             return false;
         }
+        // An early duplicate while the map is missing must not burn the
+        // receiver's one explicit retry after automatic discovery expires.
+        let late = self.grant_since.is_some_and(|at| received_at >= at + MAP_SERVICE_RECOVERY)
+            && self.late_map_request.is_none();
+        if late { self.late_map_request = Some(received_at); }
+        if self.first_idr_recovery_request.is_some() { return late; }
         self.first_idr_recovery_request = Some(received_at);
         true
     }
@@ -976,6 +984,73 @@ fn id85_delivery_deadline(original: Option<Instant>, setup_at: Instant, ready_at
 
 fn before_first_idr_deadline(deadline: Option<Instant>) -> bool {
     deadline.is_none_or(|at| Instant::now() < at)
+}
+
+// An early showUI may be the only request the receiver sends. Remember a
+// missing projected window, never a socket or an encoder. A transient mini-map
+// can disappear during preflight. Only an allocation spends the late retry.
+#[derive(Default)]
+struct LateMapWindow {
+    waiting: Option<(u64, u64)>,
+    consumed: Option<u64>,
+    window: Option<(u64, u64, u64, Instant)>,
+    // One confirmed rejection retry per selection, not per sampled card.
+    rejected: Option<(u64, tokio::time::Instant)>,
+    exhausted_show: Option<u64>,
+}
+
+impl LateMapWindow {
+    fn retry_rejected(&mut self, request: &Request, round: u64) -> bool {
+        let show = request.show_revision;
+        if !request.has_live_grant() || request.first_idr_written.load(Ordering::Acquire) ||
+            self.consumed == Some(show) {
+            return false;
+        }
+        if self.rejected.is_some_and(|(id, _)| id == show) {
+            // A different card token is not a new receiver selection.
+            self.exhausted_show = Some(show);
+            return false;
+        }
+        self.waiting = Some((show, round));
+        self.rejected = Some((show, tokio::time::Instant::now() + Duration::from_millis(500)));
+        true
+    }
+
+    fn owns_recovery(&self, request: &Request, map: MapStatus) -> bool {
+        map.content_window && self.waiting == Some((request.show_revision, map.round))
+    }
+
+    fn observe(&mut self, request: &Request, map: Option<MapStatus>) {
+        if !request.has_live_grant() || request.first_idr_written.load(Ordering::Acquire) {
+            self.waiting = None;
+            self.window = None;
+        } else if let Some(m) = map.filter(|m| m.active && !m.ready && m.recovery == MapRecovery::CarWithDisplay) {
+            self.waiting = Some((request.show_revision, m.round));
+        }
+    }
+
+    fn deadline(&self, request: &Request, map: MapStatus, main: u64, now: Instant) -> Option<Instant> {
+        let start = request.grant_since?;
+        if !request.has_live_grant() || request.first_idr_written.load(Ordering::Acquire) ||
+            self.exhausted_show == Some(request.show_revision) ||
+            !self.owns_recovery(request, map) || map.card == 0 || map.ready_round().is_none() ||
+            now < start + BMW_FIRST_IDR_WINDOW { return None; }
+        if self.consumed == Some(request.show_revision) {
+            return self.window.and_then(|(show, connection, round, end)|
+                (show == request.show_revision && main == connection && map.round == round && now < end).then_some(end));
+        }
+        let end = if now > start + MAP_SERVICE_RECOVERY {
+            let at = request.late_map_request?;
+            if at < start + MAP_SERVICE_RECOVERY || at > now || now >= at + BMW_FIRST_IDR_RECOVERY_WAIT { return None; }
+            (now + BMW_FIRST_IDR_WINDOW).min(at + BMW_FIRST_IDR_RECOVERY_WAIT)
+        } else { now + BMW_FIRST_IDR_WINDOW };
+        Some(end)
+    }
+
+    fn allocated(&mut self, show: u64, main: u64, round: u64, late_end: Option<Instant>) {
+        self.consumed = Some(show);
+        self.window = late_end.map(|end| (show, main, round, end));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1029,6 +1104,7 @@ impl Selection {
             request.grant_since = Some(self.received_at);
             request.first_idr_written = Arc::new(AtomicBool::new(false));
             request.first_idr_recovery_request = None;
+            request.late_map_request = None;
             request.stream_retry_request = None;
             request.keyframe_baseline = request.keyframe;
             request.show_revision = request.show_revision.wrapping_add(1);
@@ -1861,6 +1937,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
     let mut first_write_retry = None;
     let mut recovery_window = None;
     let mut recovered_show = None;
+    let mut late_map = LateMapWindow::default();
     let mut selection_notice = None;
     let mut reported_no_selection = false;
     let mut probed = false;
@@ -1916,6 +1993,7 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
             }
         }
         let status = (suggestion_target.is_some() || pending_cleanup.is_some() || desired.has_live_grant()).then(map_status);
+        late_map.observe(&desired, status);
         if let Some(mut idle) = idle_probe.take() {
             let previous_main = idle.origin.main;
             let ready = idle.main_ready(&session, &desired, status);
@@ -2324,9 +2402,14 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                 show == desired.show_revision && scope.is_none_or(|(connection, source_round)|
                     main == Some(connection) && round == source_round)
             };
-            if recovering && main.is_some() && !recovery_window.as_ref().is_some_and(recovery_matches) {
+            // A duplicate show during discovery must not create a second, unscoped
+            // recovery window, even if it arrived before the first usable sample.
+            let window_wait = status.is_some_and(|map| late_map.owns_recovery(&desired, map));
+            if recovering && main.is_some() && !window_wait &&
+                !recovery_window.as_ref().is_some_and(recovery_matches) &&
+                !late_map.window.is_some_and(|(show, ..)| show == desired.show_revision) {
+                let now = Instant::now();
                 if let Some(at) = desired.first_idr_recovery_request {
-                    let now = Instant::now();
                     let end = at + BMW_FIRST_IDR_RECOVERY_WAIT;
                     if now < end {
                         recovery_window = Some((desired.show_revision, end.min(now + BMW_FIRST_IDR_WINDOW), None));
@@ -2336,10 +2419,15 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                 }
             }
             let first_deadline = if recovering {
-                recovery_window.filter(recovery_matches).map(|(_, end, _)| end).or(initial_deadline)
+                recovery_window.filter(recovery_matches)
+                    .filter(|&(_, end, _)| !window_wait || Instant::now() < end)
+                    .map(|(_, end, _)| end)
+                    .or_else(|| late_map.deadline(&desired, status?, main?, Instant::now()))
+                    .or(initial_deadline)
             } else { initial_deadline };
             let attempt = main
                 .map(|connection| (connection, desired.show_revision, round, card))
+                .filter(|_| late_map.exhausted_show != Some(desired.show_revision))
                 .filter(|_| before_first_idr_deadline(first_deadline));
             let failure = failed_attempt.filter(|(failed, _)| Some(*failed) == attempt);
             // Dynamic IDC23 UUIDs use request_stream_retry, just like other
@@ -2351,6 +2439,11 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
             retry_at = first_write_retry.and_then(|(retried, at)| {
                 (attempt == Some(retried) && at > tokio::time::Instant::now()).then_some(at)
             });
+            if let Some((show, at)) = late_map.rejected {
+                if show == desired.show_revision && at > tokio::time::Instant::now() {
+                    retry_at = Some(retry_at.map_or(at, |other| other.max(at)));
+                }
+            }
             if let (None, Some(attempt @ (main_connection, ..))) = (retry_at, attempt) {
                 let started_at = Instant::now();
                 let options = desired.map_options.unwrap_or_default();
@@ -2377,12 +2470,36 @@ async fn run<S: MapSource>(displays: Vec<Display>, session: Arc<ScreenSession>, 
                         failed_attempt = None;
                         crate::emit_log(&format!("CLUSTER: retrying type111 after receiver request uuid={}", display.uuid));
                     }
-                    if recovering && before_first_idr_deadline(first_deadline) {
-                        recovered_show = Some(desired.show_revision);
+                    let recovery_attempt = recovering && before_first_idr_deadline(first_deadline);
+                    if recovery_attempt && window_wait {
+                        crate::emit_log(&format!("CLUSTER: late projected map sampled show={} card={card} checking type111 SETUP",
+                            desired.show_revision));
                     }
                     let mut retired = None;
-                    if let Err(e) = stream(&d,&session,&rx,grant,main_connection,encoder,round,
-                        desired.show_revision,StreamStart::Setup { first, binding },first_deadline,map_status,&mut retired).await {
+                    let result = stream(&d,&session,&rx,grant,main_connection,encoder,round,
+                        desired.show_revision,StreamStart::Setup { first, binding },first_deadline,map_status,&mut retired).await;
+                    // A disappearing window can veto the sample before SETUP.
+                    // Do not spend the delayed opportunity on that preflight.
+                    let allocated = retired.is_some() || desired.first_idr_written.load(Ordering::Acquire);
+                    let rejected = initial_deadline.is_some() && status.is_some_and(|map| map.content_window) &&
+                        matches!(&result, Err(StreamError::SetupRejected(_)));
+                    if !allocated && rejected && late_map.retry_rejected(&desired, round) {
+                        // No slot exists to tear down. Re-sample the live window after
+                        // backoff, including when the original three seconds expire.
+                        crate::emit_log(&format!("CLUSTER: projected type111 SETUP explicitly rejected show={} round={round}; retry once after 500ms", desired.show_revision));
+                        continue;
+                    }
+                    // An uncertain outcome may still have allocated on the receiver.
+                    // Never re-arm discovery while that allocation might be live.
+                    let reserved = allocated || (result.is_err() && !rejected);
+                    if reserved {
+                        late_map.allocated(desired.show_revision, main_connection, round,
+                            first_deadline.filter(|_| recovery_attempt && window_wait));
+                    }
+                    if recovery_attempt && (reserved || rejected || !window_wait) {
+                        recovered_show = Some(desired.show_revision);
+                    }
+                    if let Err(e) = result {
                         // The failed stream belongs to this card. The receiver's showUI
                         // remains valid for a replacement card until it is explicitly revoked.
                         if !recovering && !receiver_retry && e.is_startup_retryable() && before_first_idr_deadline(first_deadline) &&
@@ -2636,6 +2753,7 @@ fn with_current_main_modes(session: &ScreenSession, connection: u64,
 enum StreamError {
     VideoWrite(io::Error),
     FirstIdrDeadline,
+    SetupRejected(u16),
     Other(String),
 }
 
@@ -2652,6 +2770,7 @@ impl StreamError {
         match self {
             Self::VideoWrite(error) => error.to_string(),
             Self::FirstIdrDeadline => "no usable first IDR on the instrument TCP connection".into(),
+            Self::SetupRejected(status) => format!("SETUP status {status}"),
             Self::Other(error) => error.clone(),
         }
     }
@@ -3407,7 +3526,15 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                         return Err(error.to_string().into());
                     }
                 };
-                if response.status()!=200 { return Err(format!("SETUP status {}",response.status()).into()); }
+                let status = response.status();
+                if status != 200 {
+                    // A timeout, server error, malformed reply or conflicting stream
+                    // description is not proof that the receiver left the slot free.
+                    if (400..500).contains(&status) && status != 408 && response.body.is_empty() {
+                        return Err(StreamError::SetupRejected(status));
+                    }
+                    return Err(format!("SETUP status {status}").into());
+                }
                 let setup_late = bmw_instrument && response.received_at >= setup_reply_deadline;
                 let allocation = pending_cleanup.insert(RetiredStream {
                     connection: conn, late_setup: None, recover_after_timeout: setup_late, sender_until_teardown: None,
@@ -3873,7 +4000,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
             performance.observe((map.card, scene), &written, picture);
             let unverified = matches!(&written, Ok(MapWrite::Unverified)) && source_card.is_some() && grant_current();
             let amap_missed = unverified && encoder.carwith_amap();
-            if unverified && (amap_missed || encoder.baidu_window_required()) {
+            if unverified && (amap_missed || encoder.content_window_required()) {
                 // No bytes attempted. Never retry this image after a missing CarWith window
                 // proof. Share the display-loss deadline until a fresh IDR reaches the peer.
                 if !rebind.carwith {
@@ -4042,7 +4169,7 @@ mod tests {
     const AUX: &str = "acabed80-3883-435c-9260-19128a4c1a79";
     const BMW_MAP_URL: &str = "maps:/car/instrumentcluster/map?showCompass=user&showETA=yes&showSpeedLimit=no";
 
-    fn ready_map() -> MapStatus { MapStatus { round: 0, active: true, ready: true, card: 1, guidance: 1, scene: 0, recovery: MapRecovery::None, permission_revision: 1 } }
+    fn ready_map() -> MapStatus { MapStatus { round: 0, active: true, ready: true, card: 1, guidance: 1, scene: 0, recovery: MapRecovery::None, permission_revision: 1, content_window: false } }
 
     fn declared(d: Vec<Value>) -> Option<Display> {
         Display::declared(&Value::dict(vec![("displays",Value::array(d))]))
@@ -7879,7 +8006,7 @@ mod tests {
         impl<const IS_AMAP: bool> MapSource for WindowMap<IS_AMAP> {
             fn supports_card_rebind(&self) -> bool { true }
             fn verification_gate(&self) -> Option<&Arc<tokio::sync::Semaphore>> { Some(&self.gate) }
-            fn baidu_window_required(&self) -> bool { !IS_AMAP }
+            fn content_window_required(&self) -> bool { !IS_AMAP }
             fn carwith_amap(&self) -> bool { IS_AMAP }
             fn sample(&self, request: Sample) -> Option<Vec<u8>> {
                 let marker = match request {
@@ -8573,6 +8700,184 @@ mod tests {
         assert_eq!(rx.borrow().keyframe, 1);
         assert!(commands.dispatch("forceKeyFrame", &keyframe, now + Duration::from_millis(6)));
         assert_eq!(rx.borrow().keyframe, 2);
+    }
+
+    #[test]
+    fn projected_rejection_budget_follows_selection_not_the_sampled_window() {
+        let start = Instant::now();
+        let ingress = Arc::new(Ingress::default());
+        let rx = ingress.attach(BMW_IC_UUID.into(), start, Request::default());
+        let commands = Commands { ids: vec![BMW_IC_UUID.into()], ingress: Some(ingress) };
+        let show = command(BMW_IC_UUID, BMW_MAP_URL);
+        let map = MapStatus { content_window: true, ..ready_map() };
+        let mut wait = LateMapWindow::default();
+        assert!(commands.handle_test_at("showUI", &show, start));
+        let first = rx.borrow().clone();
+        assert!(wait.retry_rejected(&first, map.round));
+        let at = start + BMW_FIRST_IDR_WINDOW;
+        assert!(commands.handle_test_at("showUI", &show, at));
+        let next_card = MapStatus { card: 2, ..map };
+        assert!(wait.deadline(&rx.borrow(), next_card, 1, at).is_some());
+        assert!(!wait.retry_rejected(&rx.borrow(), map.round));
+        assert_eq!(wait.deadline(&rx.borrow(), map, 1, at), None);
+        assert!(commands.handle_test_at("stopUI", &command(BMW_IC_UUID, ""), at));
+        assert!(commands.handle_test_at("showUI", &show, at + Duration::from_millis(1)));
+        assert!(!wait.retry_rejected(&first, map.round));
+        assert!(wait.retry_rejected(&rx.borrow(), map.round));
+        wait.allocated(rx.borrow().show_revision, 1, map.round, None);
+        assert!(!wait.retry_rejected(&rx.borrow(), map.round));
+    }
+
+    #[tokio::test]
+    async fn rejected_projected_setup_retries_once_even_across_duplicate_shows() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, time::timeout};
+        let (mut f, _, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID, Offer::AwaitingDisplays).await;
+        let displays = f.session.control.cluster_display.get().unwrap().clone();
+        let (selection, rx) = watch::channel(Request {
+            grant: Some(Arc::new(AtomicBool::new(true))), display_index: Some(0), show_revision: 1,
+            grant_since: Some(Instant::now()), map_options: Some(0), ..Default::default()
+        });
+        let worker = tokio::spawn(run(displays, f.session.clone(), rx, |_, _, _| Some(FixtureMap),
+            || MapStatus { content_window: true, ..ready_map() }, None, false));
+        let first = read(&mut f.car).await;
+        assert!(first.first_line.starts_with("SETUP "));
+        selection.send_modify(|r| r.grant_since = Some(Instant::now() - Duration::from_secs(5)));
+        reply(&mut f.car, &first, 455, &[]).await;
+        let retry = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+        assert!(retry.first_line.starts_with("SETUP "));
+        assert_ne!(retry.cseq(), first.cseq());
+        selection.send_modify(|r| { r.request_first_idr_recovery(Instant::now()); });
+        reply(&mut f.car, &retry, 455, &[]).await;
+        assert!(timeout(Duration::from_millis(750), f.car.read_u8()).await.is_err());
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn delayed_baidu_display_delivers_config_and_idr_without_a_second_show() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+        let (mut f, _, _main, _peer) = fixture_with_live_main_display(false, BMW_IC_UUID, Offer::AwaitingDisplays).await;
+        let displays = f.session.control.cluster_display.get().unwrap().clone();
+        let video = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Use an already expired grant and signal the first observation instead
+        // of sleeping across a three-second deadline on a loaded test runner.
+        static OBSERVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        static READY: AtomicBool = AtomicBool::new(false);
+        fn status() -> MapStatus {
+            if READY.load(Ordering::Acquire) { return MapStatus { content_window: true, ..ready_map() }; }
+            OBSERVED.notify_one();
+            MapStatus { ready: false, card: 0, recovery: MapRecovery::CarWithDisplay, ..ready_map() }
+        }
+        let (selection, rx) = watch::channel(Request {
+            grant: Some(Arc::new(AtomicBool::new(true))), display_index: Some(0), show_revision: 1,
+            grant_since: Some(Instant::now() - Duration::from_secs(6)), map_options: Some(0), ..Default::default()
+        });
+        let worker = tokio::spawn(run(displays, f.session.clone(), rx, |_, _, _| Some(FixtureMap), status, None, false));
+        timeout(Duration::from_secs(2), OBSERVED.notified()).await.unwrap();
+        // Only the discovery timer may wake the worker. Resume real time for TCP.
+        tokio::time::pause();
+        READY.store(true, Ordering::Release);
+        tokio::time::advance(Duration::from_millis(1001)).await;
+        tokio::time::resume();
+        let setup = read(&mut f.car).await;
+        assert!(setup.first_line.starts_with("SETUP "));
+        assert!(selection.borrow().first_idr_recovery_request.is_none());
+        let allocated = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(111)), ("uuid", Value::str(BMW_IC_UUID)),
+            ("dataPort", Value::int(i64::from(video.local_addr().unwrap().port()))),
+        ])]))]));
+        reply(&mut f.car, &setup, 200, &allocated).await;
+        let (mut socket, _) = timeout(Duration::from_secs(2), video.accept()).await.unwrap().unwrap();
+        for opcode in [1, 0] {
+            let mut header = [0; 128];
+            timeout(Duration::from_secs(2), socket.read_exact(&mut header)).await.unwrap().unwrap();
+            assert_eq!(header[4], opcode);
+            let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
+            timeout(Duration::from_secs(2), socket.read_exact(&mut body)).await.unwrap().unwrap();
+            assert!(!body.is_empty());
+        }
+        assert!(timeout(Duration::from_millis(150), f.car.read_u8()).await.is_err());
+        worker.abort();
+    }
+
+    #[test]
+    fn early_show_recovers_only_the_waiting_baidu_window_once() {
+        let start = Instant::now();
+        let ingress = Arc::new(Ingress::default());
+        let rx = ingress.attach(BMW_IC_UUID.into(), start, Request::default());
+        let commands = Commands { ids: vec![BMW_IC_UUID.into()], ingress: Some(ingress) };
+        let show = command(BMW_IC_UUID, BMW_MAP_URL);
+        assert!(commands.handle_test_at("showUI", &show, start));
+        let first = rx.borrow().clone();
+        let missing = MapStatus { card: 0, ready: false, recovery: MapRecovery::CarWithDisplay, ..ready_map() };
+        let baidu = MapStatus { content_window: true, ..ready_map() };
+        let at = start + BMW_FIRST_IDR_WINDOW;
+        let mut wait = LateMapWindow::default();
+        assert_eq!(wait.deadline(&first, baidu, 11, at), None);
+        wait.observe(&first, Some(missing));
+        assert_eq!(wait.deadline(&first, ready_map(), 11, at), None);
+        assert_eq!(wait.deadline(&first, baidu, 11, at - Duration::from_millis(1)), None);
+        assert_eq!(wait.deadline(&first, MapStatus { round: 2, ..baidu }, 11, at), None);
+        let end = at + BMW_FIRST_IDR_WINDOW;
+        assert_eq!(wait.deadline(&first, baidu, 11, at), Some(end));
+        // Both a missing sample and a veto before SETUP leave discovery armed.
+        wait.observe(&first, Some(missing));
+        assert_eq!(wait.window, None);
+        assert_eq!(wait.consumed, None);
+        let at = end + Duration::from_millis(1);
+        let end = at + BMW_FIRST_IDR_WINDOW;
+        assert_eq!(wait.deadline(&first, baidu, 11, at), Some(end));
+        wait.allocated(first.show_revision, 11, baidu.round, Some(end));
+        assert!(commands.handle_test_at("showUI", &show, at + Duration::from_millis(1)));
+        assert_eq!(wait.deadline(&rx.borrow(), baidu, 11, at + Duration::from_secs(1)), Some(end));
+        assert_eq!(wait.deadline(&first, baidu, 12, at), None);
+        assert_eq!(wait.deadline(&first, ready_map(), 11, at), None);
+        wait.observe(&first, Some(missing));
+        assert_eq!(wait.deadline(&first, baidu, 11, end), None);
+        assert!(commands.handle_test_at("stopUI", &command(BMW_IC_UUID, ""), end));
+        assert!(commands.handle_test_at("showUI", &show, end + Duration::from_millis(1)));
+        let second = rx.borrow().clone();
+        let limit = second.grant_since.unwrap() + MAP_SERVICE_RECOVERY;
+        assert_eq!(wait.deadline(&first, baidu, 11, at), None);
+        assert_eq!(wait.deadline(&second, baidu, 11, limit), None);
+        wait.observe(&second, Some(missing));
+        assert_eq!(wait.deadline(&second, baidu, 11, limit + Duration::from_millis(1)), None);
+        assert_eq!(wait.deadline(&second, baidu, 11, limit), Some(limit + BMW_FIRST_IDR_WINDOW));
+        second.first_idr_written.store(true, Ordering::Release);
+        assert_eq!(wait.deadline(&second, baidu, 11, limit), None);
+    }
+
+    #[test]
+    fn projected_map_after_discovery_timeout_needs_one_fresh_receiver_request() {
+        let start = Instant::now();
+        let ingress = Arc::new(Ingress::default());
+        let rx = ingress.attach(BMW_IC_UUID.into(), start, Request::default());
+        let commands = Commands { ids: vec![BMW_IC_UUID.into()], ingress: Some(ingress.clone()) };
+        let show = command(BMW_IC_UUID, BMW_MAP_URL);
+        assert!(commands.handle_test_at("showUI", &show, start));
+        let mut wait = LateMapWindow::default();
+        let missing = MapStatus { card: 0, ready: false, recovery: MapRecovery::CarWithDisplay, ..ready_map() };
+        let map = MapStatus { content_window: true, ..ready_map() };
+        wait.observe(&rx.borrow(), Some(missing));
+        assert!(commands.handle_test_at("showUI", &show, start + BMW_FIRST_IDR_WINDOW));
+        let at = start + MAP_SERVICE_RECOVERY + Duration::from_secs(1);
+        assert_eq!(wait.deadline(&rx.borrow(), map, 1, at), None);
+        ingress.keyframe(BMW_IC_UUID, at);
+        let end = at + BMW_FIRST_IDR_WINDOW;
+        assert_eq!(wait.deadline(&rx.borrow(), map, 1, at), Some(end));
+        wait.allocated(rx.borrow().show_revision, 1, map.round, Some(end));
+        assert!(commands.handle_test_at("showUI", &show, at + Duration::from_secs(1)));
+        assert_eq!(wait.deadline(&rx.borrow(), map, 1, at + Duration::from_secs(1)), Some(end));
+        assert_eq!(wait.deadline(&rx.borrow(), map, 2, at), None);
+        assert_eq!(wait.deadline(&rx.borrow(), map, 1, end), None);
+        assert!(commands.handle_test_at("stopUI", &command(BMW_IC_UUID, ""), end));
+        assert!(commands.handle_test_at("showUI", &show, end + Duration::from_secs(1)));
+        assert!(rx.borrow().late_map_request.is_none());
+        wait.observe(&rx.borrow(), Some(missing));
+        let again = end + MAP_SERVICE_RECOVERY + Duration::from_secs(2);
+        assert!(commands.handle_test_at("showUI", &show, again));
+        assert_eq!(wait.deadline(&rx.borrow(), map, 2, again), Some(again + BMW_FIRST_IDR_WINDOW));
     }
 
     #[test]

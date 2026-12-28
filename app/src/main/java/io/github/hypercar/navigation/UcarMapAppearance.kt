@@ -2,7 +2,7 @@ package io.github.hypercar.navigation
 
 import android.content.Context
 import android.content.res.Configuration
-import io.github.hypercar.carui.BaiduMapAccess
+import io.github.hypercar.carui.MapTaskAccess
 import io.github.hypercar.carui.CarReceiverUi
 import io.github.hypercar.carui.CarThemeMode
 import io.github.hypercar.carui.CarUiSettings
@@ -191,7 +191,7 @@ internal object UcarMapAppearance {
         val display: MapPreview.ProjectionDisplay,
         val session: MapLaunchSession,
         val uiSession: Long,
-        val baidu: BaiduMapAccess?,
+        val baidu: MapTaskAccess?,
     ) {
         @Volatile var job: Job? = null
 
@@ -206,7 +206,7 @@ internal object UcarMapAppearance {
     }
 
     @Synchronized
-    fun bind(context: Context, display: MapPreview.ProjectionDisplay, session: MapLaunchSession, baidu: BaiduMapAccess? = null) {
+    fun bind(context: Context, display: MapPreview.ProjectionDisplay, session: MapLaunchSession, baidu: MapTaskAccess? = null) {
         // A delayed Baidu confirmation must never cancel another map's writer or pending restore.
         if (session !== MapApps.launchSession || !MapPreview.ownsUcarDisplay(display, baidu)) return
         val uiSession = CarReceiverUi.state.value.session

@@ -45,6 +45,11 @@ object SettingsStore {
             synchronized(this) {
                 if (prefs == null) {
                     prefs = context.applicationContext.getSharedPreferences("hypercar_settings", Context.MODE_PRIVATE).also {
+                        val settings = it
+                        cropSteps = IntArray(InstrumentCrop.entries.size) { index ->
+                            settings.getInt(InstrumentCrop.entries[index].key, 0)
+                                .coerceIn(-InstrumentCrop.LIMIT, InstrumentCrop.LIMIT)
+                        }
                         if (it.contains("carplus_call_audio")) {
                             val profile = it.getString(KEY_HEAD_UNIT, null).orEmpty().ifBlank { "bmw_id85" }
                             val key = io.github.hypercar.session.CarLifeSourcePolicy.carPlusCallKey(profile)
@@ -496,6 +501,17 @@ object SettingsStore {
     var carWithInstrumentMap: Boolean
         get() = p().getBoolean("carwith_instrument_map", true)
         set(value) = p().edit().putBoolean("carwith_instrument_map", value).apply()
+
+    // Publish a complete snapshot. The type 111 producer never waits for preferences.
+    @Volatile private var cropSteps = IntArray(InstrumentCrop.entries.size)
+    internal fun instrumentCrop(region: InstrumentCrop) = cropSteps[region.ordinal]
+
+    @Synchronized internal fun setInstrumentCrop(region: InstrumentCrop, steps: Int) {
+        val value = steps.coerceIn(-InstrumentCrop.LIMIT, InstrumentCrop.LIMIT)
+        if (value == instrumentCrop(region)) return
+        p().edit().putInt(region.key, value).apply()
+        cropSteps = cropSteps.copyOf().also { it[region.ordinal] = value }
+    }
 
     internal var instrumentMusicMode: InstrumentMusicMode
         get() = InstrumentMusicMode.entries.firstOrNull { it.name == p().getString("instrument_music_mode", null) }

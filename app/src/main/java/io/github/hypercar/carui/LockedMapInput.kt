@@ -11,20 +11,35 @@ internal class MapFocusDeadline(val issued: Long) {
         fresh(now()) && current() && fresh(now())
 }
 
+/** Media package names can originate in a user-selected app. Never interpolate an intent or a component. */
+internal data class ProjectionInputTarget(val packageName: String, val map: MapProvider? = null) {
+    init {
+        require(packageName.length <= 255 && packagePattern.matches(packageName))
+        require(map == null || map.packageName == packageName)
+    }
+
+    companion object {
+        private val packagePattern = Regex("[a-zA-Z][a-zA-Z0-9_]*(?:[.][a-zA-Z][a-zA-Z0-9_]*)*")
+        fun media(pkg: String) = if (pkg.length <= 255 && packagePattern.matches(pkg)) ProjectionInputTarget(pkg) else null
+    }
+}
+
 /** Evidence is local to one display. An IME client on another display is normal for an idle keyboard. */
 internal data class LockedMapInput(
-    val display: Int, val provider: MapProvider, val task: Int?, val window: String, val dispatcher: String,
+    val display: Int, val target: ProjectionInputTarget, val task: Int?, val window: String, val dispatcher: String,
     val request: String, val mapFrozen: Boolean?, val imeFrozen: Boolean?, val keyboardOnMap: Boolean,
     val imeShowing: Boolean?, val otherEditor: Boolean, val route: MapImeSnapshot.Route,
+    private val process: Int?, private val imeProcess: Int?,
 ) {
     val summary get() = "wm=$window input=$dispatcher request=$request task=$task " +
-        "mapFrozen=${mapFrozen ?: "unknown"} imeFrozen=${imeFrozen ?: "unknown"} " +
+        "${if (target.map == null) "app" else "map"}Frozen=${mapFrozen ?: "unknown"} imeFrozen=${imeFrozen ?: "unknown"} " +
+        "processFallback=${process != null} imeProcessFallback=${imeProcess != null} " +
         "imeShowing=${imeShowing ?: "unknown"} otherEditor=$otherEditor mapKeyboard=$keyboardOnMap ${route.summary}"
 
     val lostFocus get() = display > 0 && task != null && task > 0 && mapFrozen == false &&
         imeFrozen == false && imeShowing == false && !otherEditor && route.allowsMapFocus(display) && dispatcher == "none" &&
         (window == "none" && (request == "none" || request in failedRequests) ||
-            window == "map" && request in failedRequests)
+            window == (if (target.map != null) "map" else "app") && request in failedRequests)
 
     fun confirmedTask(next: LockedMapInput): Int? =
         task.takeIf { lostFocus && next == this }
@@ -35,26 +50,59 @@ internal data class LockedMapInput(
         private val activity = Regex("""ActivityRecord\{[^}]*?\bu\d+ ([\w.]+)/[\w.$]+ t(\d+)\b""")
         private val result = Regex(""" result='([A-Z_]+)'""")
 
-        // Only a fixed package from the enum and a positive numeric display can enter the command.
+        private fun freeze(value: String?): Pair<Boolean?, Int?> {
+            value?.toBooleanStrictOrNull()?.let { return it to null }
+            // A PID change between otherwise identical samples also retires a focus repair.
+            val parts = value?.split(':') ?: return null to null
+            if (parts.size != 3 || parts[0] != "process") return null to null
+            val pid = parts[1].toIntOrNull()?.takeIf { it > 0 } ?: return null to null
+            return parts[2].toBooleanStrictOrNull() to pid
+        }
+
         // Skip IMMS on a frozen/unknown keyboard. Never retain raw payloads or input history.
-        fun probe(id: Int, provider: MapProvider): String {
+        fun probe(id: Int, target: ProjectionInputTarget): String {
             require(id > 0)
             return """
                 frozen() {
-                    case "$(cmd activity isfrozen "${'$'}1" 2>/dev/null)" in
-                        true) echo true;; false) echo false;; *) echo unknown;;
-                    esac
+                    state=$(cmd activity isfrozen "${'$'}1" 2>/dev/null)
+                    case "${'$'}state" in true|false) echo "${'$'}state"; return;; esac
+                    # Android 14: inspect only the exact main process, never another user's
+                    # process, a similarly named app, or a cached service in the same package.
+                    pid=$(pidof "${'$'}1" 2>/dev/null)
+                    case "${'$'}pid" in ""|*[!0-9]*) echo unknown; return;; esac
+                    rows=$(dumpsys -t 1 activity processes "${'$'}1" 2>/dev/null | grep -E '\*APP\*| isFrozen=')
+                    matched=no
+                    state=unknown
+                    while IFS= read -r line; do
+                        case "${'$'}line" in
+                            *'*APP*'*) case "${'$'}line" in
+                                *" ${'$'}pid:${'$'}1/"*) matched=yes;;
+                                *) matched=no;;
+                            esac;;
+                            *' isFrozen='*)
+                                if [ "${'$'}matched" = yes ]; then
+                                    case "${'$'}state:${'$'}line" in
+                                        unknown:*' isFrozen=true') state=true;;
+                                        unknown:*' isFrozen=false') state=false;;
+                                        *) echo unknown; return;;
+                                    esac
+                                fi;;
+                        esac
+                    done <<END_FREEZE
+                ${'$'}rows
+                END_FREEZE
+                    if [ "$(pidof "${'$'}1" 2>/dev/null)" = "${'$'}pid" ]; then echo "process:${'$'}pid:${'$'}state"; else echo unknown; fi
                 }
                 ime=$(settings get secure default_input_method)
                 pkg=${'$'}{ime%%/*}
                 case "${'$'}pkg" in *[!a-zA-Z0-9_.]*|""|.*) pkg="";; esac
-                echo "mapFrozen=$(frozen ${provider.packageName})"
+                echo "mapFrozen=$(frozen ${target.packageName})"
                 dumpsys -t 1 window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=|mImeInputTarget=|mInputMethodTarget=|mIsImeShowing='
                 echo '#INPUT'
                 dumpsys -t 1 input | sed -n '/^ *FocusedApplications:/,/^ *FocusRequests:/p; /^ *displayId=$id, name=.* result=/p' | grep -E '^ *(FocusedApplications:|FocusedWindows:|FocusRequests:|displayId=$id,)'
                 if [ -n "${'$'}pkg" ] && [ "$(settings get secure default_input_method)" = "${'$'}ime" ]; then
                     state=$(frozen "${'$'}pkg")
-                    if [ "${'$'}state" = false ]; then
+                    if [ "${'$'}{state##*:}" = false ]; then
                         dumpsys -t 1 input_method | grep -E '^[[:space:]]*(mCurClient|mShowRequested|mInputShown|mCurTokenDisplayId|mDisplayIdToShowIme|mCurDisplayId|mSelectedDisplayId)='
                     fi
                     if [ "$(settings get secure default_input_method)" = "${'$'}ime" ]; then echo "imeFrozen=${'$'}state"; fi
@@ -63,25 +111,31 @@ internal data class LockedMapInput(
             """.trimIndent()
         }
 
-        fun parse(id: Int, provider: MapProvider, dump: String): LockedMapInput {
+        fun parse(id: Int, provider: MapProvider, dump: String) =
+            parse(id, ProjectionInputTarget(provider.packageName, provider), dump)
+
+        fun parse(id: Int, target: ProjectionInputTarget, dump: String): LockedMapInput {
             val wm = dump.substringBefore("#INPUT")
             val lines = wm.lineSequence().map { it.trim() }.toList()
             val fields = lines.dropWhile { header.find(it)?.groupValues?.get(1) != id.toString() }
                 .drop(1).takeWhile { !header.containsMatchIn(it) }
             fun List<String>.field(key: String) = singleOrNull { it.startsWith("$key=") }?.substringAfter('=')
             val focus = fields.field("mCurrentFocus")
-            val pkg = provider.packageName
+            val pkg = target.packageName
+            val role = if (target.map != null) "map" else "app"
             val window = when {
                 focus == "null" -> "none"
                 focus == null || !focus.startsWith("Window{") -> "unknown"
-                " $pkg/" in focus -> "map"
+                " $pkg/" in focus -> role
                 else -> "other"
             }
-            val input = dump.substringAfter("#INPUT", "").lineSequence().map { it.trim() }.toList()
+            val input = dump.substringAfter("#INPUT", "").trimEnd().lineSequence().map { it.trim() }.toList()
             val apps = input.indexOfFirst { it.startsWith("FocusedApplications:") }
             val windows = input.indexOfFirst { it.startsWith("FocusedWindows:") }
             val requests = input.indexOfFirst { it.startsWith("FocusRequests:") }
             val complete = apps >= 0 && windows > apps && requests > windows && input.lastOrNull() == "#END" &&
+                input.count { it.startsWith("FocusedApplications:") } == 1 &&
+                input.count { it.startsWith("FocusRequests:") } == 1 &&
                 input.count { it.startsWith("FocusedWindows:") } == 1 &&
                 lines.count { header.find(it)?.groupValues?.get(1) == id.toString() } == 1
             fun section(start: Int, end: Int) = if (complete) input.subList(start + 1, end)
@@ -92,7 +146,7 @@ internal data class LockedMapInput(
             val dispatcher = when {
                 !complete -> "unknown"
                 focused.isEmpty() -> "none"
-                focused.singleOrNull()?.contains(" $pkg/") == true -> "map"
+                focused.singleOrNull()?.contains(" $pkg/") == true -> role
                 else -> "other"
             }
             val pending = section(requests, input.size)
@@ -103,20 +157,22 @@ internal data class LockedMapInput(
                 }
                     ?.let { result.find(it)?.groupValues?.get(1) }
                     ?.takeIf { it == "OK" || it in failedRequests } ?: "unknown"
-            val imeFrozen = input.field("imeFrozen")?.toBooleanStrictOrNull()
+            val (frozen, process) = freeze(lines.field("mapFrozen"))
+            val (imeFrozen, imeProcess) = freeze(input.field("imeFrozen"))
             var panel: Int? = null
             val otherEditor = lines.any { line ->
                 header.find(line)?.let { panel = it.groupValues[1].toIntOrNull() }
                 // The lock screen keeps a target even when there is no active editor.
                 // An actual IME, remote client/token or another app still vetoes focus.
-                val target = line.startsWith("mImeInputTarget=Window{") || line.startsWith("mInputMethodTarget=Window{")
+                val editor = line.startsWith("mImeInputTarget=Window{") || line.startsWith("mInputMethodTarget=Window{")
                 val shade = panel == 0 && line.endsWith(" NotificationShade}")
-                panel != id && (line == "mIsImeShowing=true" || target && !shade)
+                panel != id && (line == "mIsImeShowing=true" || editor && !shade)
             }
-            return LockedMapInput(id, provider, task, window, dispatcher, request,
-                lines.field("mapFrozen")?.toBooleanStrictOrNull(), imeFrozen,
-                imeFrozen == true && MapImeSnapshot.frozenOnMap(id, provider, wm),
-                fields.field("mIsImeShowing")?.toBooleanStrictOrNull(), otherEditor, MapImeSnapshot.route(dump))
+            return LockedMapInput(id, target, task, window, dispatcher, request,
+                frozen, imeFrozen,
+                imeFrozen == true && target.map != null && MapImeSnapshot.frozenOnMap(id, target.map, wm),
+                fields.field("mIsImeShowing")?.toBooleanStrictOrNull(), otherEditor, MapImeSnapshot.route(dump),
+                process, imeProcess)
         }
     }
 }
@@ -124,6 +180,7 @@ internal data class LockedMapInput(
 /** One independent throttle per output. A new DOWN invalidates only delayed checks, never queued edges. */
 internal class MapInputWatch {
     @Volatile private var latest = 0L
+    private var nextCompletion = 0L
     private var nextProbe = 0L
     private var nextRecovery = 0L
     private var recovered = 0L
@@ -134,6 +191,7 @@ internal class MapInputWatch {
     @Synchronized fun begin(screenCycle: Long): Long {
         if (screenCycle != cycle) {
             cycle = screenCycle
+            nextCompletion = 0
             nextProbe = 0
             nextSuccessLog = 0
             nextFailureLog = 0
@@ -146,6 +204,12 @@ internal class MapInputWatch {
     @Synchronized fun logEdge(now: Long, ok: Boolean): Boolean {
         if (now < (if (ok) nextSuccessLog else nextFailureLog)) return false
         if (ok) nextSuccessLog = now + 3_000 else nextFailureLog = now + 1_000
+        return true
+    }
+
+    @Synchronized fun sampleUp(sequence: Long, now: Long): Boolean {
+        if (!current(sequence) || now < nextCompletion) return false
+        nextCompletion = now + 3_000
         return true
     }
 

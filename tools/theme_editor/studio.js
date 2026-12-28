@@ -7,6 +7,7 @@ const names = {
   music: "音乐",
   app: "应用窗口",
   dock: "Dock 栏",
+  sideDock: "侧栏 Dock",
   clock: "时钟",
   weather: "天气",
   speed: "车速",
@@ -19,6 +20,7 @@ const icons = {
   music: "M9 17V5l12-3v13M9 17a3 3 0 1 1-3-3h3M21 15a3 3 0 1 1-3-3h3",
   app: "M3 4h18v16H3zM3 9h18",
   dock: "M2 7h20v10H2zM6 12h1m4 0h2m4 0h1",
+  sideDock: "M3 2h7v20H3zM6 7h1m-1 5h1m-1 5h1M14 4h7v16h-7",
   clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2",
   weather: "M6 18a4 4 0 1 1 0-8 6 6 0 0 1 12 1 3.5 3.5 0 0 1 0 7z",
   speed: "M2 17a10 10 0 1 1 20 0M12 15l5-7",
@@ -99,10 +101,12 @@ $("undo").onclick = () => travel(undo, redo);
 $("redo").onclick = () => travel(redo, undo);
 const artAt = (k) =>
   k.startsWith("@") ? theme.illustrations[+k.slice(1)] : null;
-const panel = (k) => artAt(k)?.panel || theme.widgets[k];
+const panel = (k) =>
+  k === "sideDock" ? theme.sideDock : artAt(k)?.panel || theme.widgets[k];
 const label = (k) => names[k] || "矢量图 " + (+k.slice(1) + 1);
 const keys = () => [
   ...Object.keys(theme.widgets),
+  ...(theme.sideDock ? ["sideDock"] : []),
   ...(theme.illustrations || []).map((_, i) => "@" + i),
 ];
 const layout = (w = canvas.width, h = canvas.height) =>
@@ -125,14 +129,23 @@ function pixels(b, w, h) {
   ];
 }
 function visible(t = theme, surface = canvas, active = pane) {
-  const widgets = Object.entries(t.widgets).filter(
-    ([key]) => !required.includes(key),
-  );
+  if (t === theme && selected === "sideDock" && t.sideDock)
+    return [
+      [
+        "sideDock",
+        t.sideDock,
+        pixels(coords("sideDock"), surface.width, surface.height),
+      ],
+    ];
+  // Keep paint order and hit testing in sync with DesktopWidgets.
+  const widgets = ["speed", "compass", "clock", "weather", "album", "lyrics"]
+    .filter((key) => t.widgets[key])
+    .map((key) => [key, t.widgets[key]]);
   const art = (t.illustrations || []).map((a, i) => ["@" + i, a.panel, a]);
   return [
     ["map", t.widgets.map],
-    ...widgets,
     ...art,
+    ...widgets,
     [active, t.widgets[active]],
     ["dock", t.widgets.dock],
   ].map(([key, p, drawing]) => [
@@ -155,6 +168,15 @@ function checkLayout(w, h) {
     boxes[k] = { x, y, r: x + a, b: y + b, w: a, h: b };
   }
   const { dock, map } = boxes;
+  const side = theme.sideDock;
+  if (side) {
+    const [x, , width, height] = pixels(side[key] || side.box, w, h);
+    const minimum = Math.max(86, side.buttonSize ?? 60);
+    if (width < minimum * dp || height < 200 * dp)
+      return "侧栏 Dock 至少需要 " + minimum + "×200 dp";
+    if (w - x - width < 240 * dp)
+      return "侧栏 Dock 右侧至少要为页面留出 240 dp";
+  }
   for (let [k, [a, b]] of Object.entries({
     music: [210, 212],
     app: [200, 164],
@@ -388,7 +410,18 @@ function layers() {
       () => {
         if (add) {
           remember();
-          theme.widgets[k] = { box: [340, 70, 180, 180] };
+          if (k === "sideDock") {
+            const side = clone(theme.widgets.dock);
+            delete side.font;
+            side.buttonSize = 60;
+            side.box = [8, 20, 72, 960];
+            if (theme.widgets.map.portraitBox)
+              side.portraitBox = [12, 12, 170, 976];
+            const box = side[layout()];
+            const rail = Math.ceil(88 * density());
+            box[2] = Math.max(box[2], Math.ceil((rail * 1000) / canvas.width));
+            theme.sideDock = side;
+          } else theme.widgets[k] = { box: [340, 70, 180, 180] };
         }
         select(k);
       },
@@ -409,7 +442,7 @@ function layers() {
   keys().forEach((k) => item(k, false));
   node(root, "h3", "添加组件");
   Object.keys(names)
-    .filter((k) => !theme.widgets[k])
+    .filter((k) => !panel(k))
     .forEach((k) => item(k, true));
   if ((theme.illustrations?.length || 0) < 4)
     btn(root, "＋　矢量图", () => {
@@ -651,9 +684,14 @@ function nameMaterial(p, oldName) {
           ? clone(list[p.material])
           : {
               background: {
-                color: p.day || "#f2faff",
-                nightColor: p.night || "#10243e",
-                opacity: p.opacity ?? 86,
+                color: p.day || "#f4f8ff",
+                nightColor: p.night || "#101926",
+                opacity:
+                  p.finish === "solid"
+                    ? 100
+                    : p.finish === "clear"
+                      ? 0
+                      : (p.opacity ?? 86),
               },
               border: { color: "#ffffff88", width: p.border ?? 1 },
             };
@@ -774,7 +812,7 @@ function material(p) {
     "圆角 dp",
     p,
     "radius",
-    m?.radius ?? (selected === "map" ? 0 : 20),
+    m ? (m.radius ?? 20) : selected === "map" ? 0 : 20,
     0,
     48,
   );
@@ -784,8 +822,8 @@ function material(p) {
       field(root, "不透明度 %", p, "opacity", 86, 0, 100);
     if (p.finish !== "clear") {
       let colors = row(root);
-      field(colors, "日间底色", p, "day", "#f6fbff");
-      field(colors, "夜间底色", p, "night", "#132338");
+      field(colors, "日间底色", p, "day", "#f4f8ff");
+      field(colors, "夜间底色", p, "night", "#101926");
     }
   } else {
     node(
@@ -795,7 +833,7 @@ function material(p) {
     );
     gradient(m.background, true);
     let a = row(root);
-    field(a, "模糊 dp", m, "blur", 0, 0, 32);
+    field(a, "壁纸磨砂强度", m, "blur", 0, 0, 32);
     field(a, "阴影 dp", m, "shadow", 0, 0, 16);
     let b = row(root);
     field(b, "折射", m, "refraction", 0, 0, 1, 0.01);
@@ -809,7 +847,7 @@ function material(p) {
     );
     choice(
       root,
-      "动效 · 最多三个组件",
+      "动效 · 首页最多三个组件",
       { none: "无", pulse: "呼吸", sweep: "扫光" },
       m.motion || "none",
       (v) => {
@@ -1054,7 +1092,8 @@ function inspect() {
       if (art) {
         theme.illustrations.splice(+k.slice(1), 1);
         if (!theme.illustrations.length) delete theme.illustrations;
-      } else delete theme.widgets[k];
+      } else if (k === "sideDock") delete theme.sideDock;
+      else delete theme.widgets[k];
       selected = pane;
     });
   if (art)
@@ -1084,6 +1123,15 @@ function inspect() {
       (v) => (p.dial = v),
     );
   if (k === "dock") toggle("横向排列", theme, "horizontalDock");
+  if (k === "sideDock") {
+    node(
+      root,
+      "p",
+      "设置、应用列表、关于和全屏应用共用左侧栏。X、Y 控制左边距和上边距，右侧内容铺满全高。",
+    );
+    field(root, "按钮尺寸 (dp)", p, "buttonSize", 60, 48, 88);
+    btn(root, "返回首页布局", () => select("dock"));
+  }
   if (panes.includes(k)) {
     if (k === "music")
       toggle("独立专辑封面", theme, "insetCover", theme.style === "minimal");
@@ -1134,6 +1182,14 @@ function inspect() {
     }
   }
   heading("外观");
+  if (k === "map" || k === "app")
+    node(root, "p", "实时投屏仅显示圆角和描边，背景、纹理和动效不会覆盖画面。");
+  if (k === "music" && !(theme.insetCover ?? theme.style === "minimal"))
+    node(
+      root,
+      "p",
+      "全幅封面会遮住材质背景。开启独立专辑封面后可看到面板动效。",
+    );
   material(p);
 }
 function output() {
@@ -1144,7 +1200,7 @@ function output() {
       if (!used.has(k)) delete result.materials[k];
     if (!Object.keys(result.materials).length) delete result.materials;
   }
-  result.api = result.wallpaper || result.materials ? 2 : 1;
+  result.api = result.wallpaper || result.materials || result.sideDock ? 2 : 1;
   return result;
 }
 async function send(url, body) {
@@ -1213,6 +1269,7 @@ function preparePortrait(t) {
   const left = horizontal ? 16 : 198,
     width = 984 - left;
   dock.portraitBox = horizontal ? [16, 896, 968, 92] : [12, 12, 170, 976];
+  if (t.sideDock) t.sideDock.portraitBox = [12, 12, 170, 976];
   const extras = Object.entries(t.widgets)
     .filter(([k]) => !required.includes(k))
     .map(([, p]) => p)
@@ -1390,8 +1447,24 @@ function download(blob, name) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
-function png() {
-  canvas.toBlob((blob) =>
+function previewCanvas(budget) {
+  if (!budget.reasons.length) return canvas;
+  const sample = document.createElement("canvas");
+  sample.width = canvas.width;
+  sample.height = canvas.height;
+  paint(
+    sample,
+    theme,
+    visible(),
+    dark,
+    ((dark && images.night) || images.day)?.bitmap,
+    density(),
+    true,
+  );
+  return sample;
+}
+function png(sample) {
+  sample.toBlob((blob) =>
     download(blob, theme.id + (dark ? "-night" : "-day") + ".png"),
   );
 }
@@ -1399,18 +1472,29 @@ $("preview").onclick = () => {
   let body = modal(theme.name + " · " + canvas.width + " × " + canvas.height);
   dialog.style.width = "92vw";
   const img = node(body, "img");
-  img.src = canvas.toDataURL();
+  const budget = themeBudget(theme, selected === "sideDock");
+  let sample = previewCanvas(budget);
+  img.src = sample.toDataURL();
+  if (budget.reasons.length)
+    node(
+      body,
+      "p",
+      budget.reasons.join("、") + "。预览和 PNG 已按车机规则简化，原稿不变。",
+    );
   node(body, "p", "示意图使用模拟数据，实际布局和材质以车机为准。");
-  btn(body, "保存 PNG", png, "primary");
+  btn(body, "保存 PNG", () => png(sample), "primary");
   btn(body, "切换昼夜", () => {
     dark = !dark;
     refresh();
-    img.src = canvas.toDataURL();
+    sample = previewCanvas(budget);
+    img.src = sample.toDataURL();
   });
 };
 $("export").onclick = () => {
   let body = modal("导出与分享");
-  const issue = currentIssue();
+  const home = themeBudget(theme);
+  const issue =
+    currentIssue() || (home.motions > 3 ? "首页最多允许 3 个组件使用动效" : "");
   const sharedPortrait = canvas.height > canvas.width && layout() === "box";
   const verdict = node(body, "div", null, "verdict");
   verdict.classList.toggle("warn", !!issue || sharedPortrait);
@@ -1425,6 +1509,25 @@ $("export").onclick = () => {
     issue ? "请调整后再导出 · " + issue : "当前尺寸布局检查通过",
   );
   let confirmed = !sharedPortrait;
+  for (const [name, budget] of [
+    ["首页", home],
+    ["侧栏", themeBudget(theme, true)],
+  ]) {
+    if (!budget.reasons.length) continue;
+    verdict.classList.add("warn");
+    const change =
+      name === "首页" ? "简化材质并隐藏边框和矢量图" : "简化材质并隐藏边框";
+    node(
+      verdict,
+      "div",
+      name +
+        " · " +
+        budget.reasons.join("、") +
+        "。车机会" +
+        change +
+        "，导出文件保留原稿。",
+    );
+  }
   if (sharedPortrait) {
     node(verdict, "div", "此主题没有独立竖屏布局。自动排版会保留横屏位置。");
     btn(verdict, "自动生成竖屏布局", () => {
@@ -1521,7 +1624,7 @@ $("export").onclick = () => {
         dayAccent: "日间强调色需要更暗",
         nightAccent: "夜间强调色需要更亮",
         id: "ID 以小写字母开头，限小写字母、数字、_ 和 -，最长 40 位",
-        "motion budget": "最多三个组件使用动效",
+        "motion budget": "首页最多三个组件使用动效",
         "illustration overlaps map": "矢量图不能与地图重叠",
         "illustration overlaps dock": "矢量图不能与 Dock 重叠",
       };
@@ -1535,7 +1638,11 @@ $("export").onclick = () => {
     btn(actions, "JSON", () => save("json"));
     btn(actions, "复制链接", () => save("link"));
   }
-  btn(body, "保存预览 PNG", png);
+  btn(body, "保存预览 PNG", () =>
+    png(
+      previewCanvas(selected === "sideDock" ? themeBudget(theme, true) : home),
+    ),
+  );
 };
 let draftReady = false,
   draftRevision = 0,

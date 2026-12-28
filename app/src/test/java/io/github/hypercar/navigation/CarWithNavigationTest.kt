@@ -1,9 +1,55 @@
 package io.github.hypercar.navigation
 
+import io.github.hypercar.carui.MapProvider
 import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithNavigationTest {
+    @Test fun verifiedAppChangeRetiresOldTurnButNotLayoutOrFirstDiscovery() {
+        val state = CarWithNavigationState()
+        val token = state.begin()
+        val cue = requireNotNull(CarWithCueMapper.map(2, 7, 100, "建设路"))
+        assertTrue(state.update(token, cue, 10))
+        val original = state.liveGatewayTurn(10)!!
+        assertFalse(state.observeMap("amap", 11))
+        val before = state.mapRevision
+        assertFalse(state.observeMap("amap", 12))
+        assertEquals(original, state.liveGatewayTurn(13))
+        assertTrue(state.observeMap("baidu", 14))
+        assertNull(state.liveGatewayTurn(15))
+        assertFalse(state.update(token, cue, 16, expectedMap = before))
+        assertFalse(state.update(token, cue, 17, replaySampledAt = 13))
+        assertTrue(state.update(token, cue, 18))
+        assertNotEquals(original.routeGeneration, state.liveGatewayTurn(19)!!.routeGeneration)
+        assertTrue(state.observeMap("amap", 20))
+        assertNull(state.liveGatewayTurn(21))
+    }
+
+    @Test fun nonPhoneAmapWindowsBlockLinkForBothHudAndClusterEvenAfterAnEarlyMatch() {
+        val turn = requireNotNull(CarWithCueMapper.map(2, 7, 100, "road"))
+        val link = turn.copy(routeGeneration = 42, remainingDistanceMeters = 4300, estimatedArrivalEpochSeconds = 1780)
+        val observation = ClusterRouteObservation(link, 10, null, guidanceAt = 11, routeGeneration = 42)
+        val system = CarPlusLinkTrip(link, 42, 10, 11, null, null)
+        for (pkg in listOf(MapProvider.BAIDU.packageName, MapProvider.AMAP_AUTO.packageName, "unknown.maps")) {
+            val state = CarWithNavigationState()
+            val token = state.begin()
+            assertTrue(state.update(token, turn, 10))
+            val raw = state.liveGatewayTurn(11)
+            assertEquals(4300L, state.snapshot(11, observation)?.remainingDistanceMeters)
+            assertFalse(state.observeMap(pkg, 12))
+            assertFalse(state.allowsAmapLink())
+            assertEquals(raw, state.systemHudSnapshot(13, system))
+            assertEquals(raw, state.snapshot(13, observation))
+            assertEquals(raw, state.gatewaySnapshot(13))
+            assertTrue(state.observeMap(MapProvider.AMAP.packageName, 14))
+            assertTrue(state.allowsAmapLink())
+            assertNull(state.gatewaySnapshot(15))
+            state.observeMap(pkg, 16)
+            state.reset(token)
+            assertTrue(state.allowsAmapLink())
+        }
+    }
+
     @Test fun lateResetCannotInvalidateTheNextEnginesInstrumentBinding() {
         val state = CarWithNavigationState()
         val old = state.begin()
@@ -22,6 +68,7 @@ class CarWithNavigationTest {
         val cue = CarWithCueMapper.map(2, 7, 35, "测试路")!!
         val token = state.begin()
         assertTrue(state.update(token, cue, 89_000, replaySampledAt = 1_000))
+        assertNull(state.liveGatewayTurn(89_000))
         assertNotNull(state.snapshot(91_000))
         assertNull(state.snapshot(91_001))
         assertNull(state.ownedRouteGeneration(91_001))
@@ -29,6 +76,7 @@ class CarWithNavigationTest {
         assertFalse(state.update(replacement, cue, 91_001, replaySampledAt = 1_000))
         assertNull(state.snapshot(91_001))
         assertTrue(state.update(replacement, cue, 91_001))
+        assertNotNull(state.liveGatewayTurn(91_001))
         assertNotNull(state.snapshot(601_000))
     }
     @Test fun identicalGuidanceAfterStopCannotReuseThePreviousRoute() {

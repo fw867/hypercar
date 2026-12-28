@@ -13,6 +13,41 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RouteGuidanceSessionTest {
+    @Test fun invalidPreviewDistanceCannotWrapOrHideThePrimaryRoad() {
+        for (meters in listOf(-3L, 0x1_0000_0000L)) {
+            val session = RouteGuidanceSession(ccnc = true) {}
+            session.declareReceiveSupport(true, maneuverTextLimits = mapOf(
+                42 to Iap2Messages.GuidanceTextLimits(null, null, 10, maneuverCapacity = 2)))
+            session.handle(start(42))
+            val live = cue.copy(instruction = "右转 御窑路", nextRoad = "御窑路",
+                generatedTurnLabel = R.string.car_turn_right,
+                upcomingManeuver = UpcomingNavigationManeuver(1, 6, meters, "环岛", 0))
+            val pending = session.queuedUpdates(0, true, live, liveCue = { true to live })
+            assertEquals(listOf(0x5202, 0x5201), pending.map { it.frame.messageId })
+            assertTrue(pending.all { it.canStart() })
+            assertEquals("御窑路", label(pending.first().frame))
+            assertArrayEquals(byteArrayOf(0, 0), fields(pending.last().frame)[0x0d])
+        }
+    }
+
+    @Test fun ccncUsesRoadBesideTurnArrowAndPreservesUnsignedTripDistance() {
+        val turn = cue.copy(instruction = "右转 御窑路", nextRoad = "御窑路",
+            generatedTurnLabel = R.string.car_turn_right, remainingDistanceMeters = 136000L)
+        fun publish(ccnc: Boolean, value: NavigationCue) = RouteGuidanceSession(ccnc = ccnc) {}
+            .also { it.handle(start(42)) }.updates(0, true, value)
+        val frames = publish(true, turn)
+        val arrow = frames.single { it.messageId == 0x5202 }
+        assertEquals("御窑路", label(arrow))
+        assertArrayEquals(byteArrayOf(2), fields(arrow)[3])
+        val trip = fields(frames.single { it.messageId == 0x5201 })
+        assertArrayEquals(byteArrayOf(0, 2, 0x13, 0x40), trip[7])
+        assertEquals("136", trip.getValue(8).dropLast(1).toByteArray().decodeToString())
+        assertEquals(turn.instruction, label(publish(false, turn).first()))
+        assertEquals(turn.instruction, label(publish(true, turn.copy(generatedTurnLabel = null)).first()))
+        val invalid = publish(true, turn.copy(remainingDistanceMeters = -3L))
+        assertFalse(fields(invalid.single { it.messageId == 0x5201 }).containsKey(7))
+    }
+
     @Test fun autoCountdownCannotReplaceAPrimaryTurnOrSurviveAnIdenticalTurnOnANewRoute() {
         val auto = AmapAutoNavigationState()
         fun guide(at: Long, icon: Int, total: Int) = auto.receive(at, 10000, mapOf(

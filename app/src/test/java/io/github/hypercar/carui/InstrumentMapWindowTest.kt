@@ -16,10 +16,9 @@ class InstrumentMapWindowTest {
 
     @Test fun unfocusedStaticCardNeedsOneVisibleMapOfTheCorrectProviderUserAndUid() {
         val noFocus = "$phone\n$card\nmCurrentFocus=null\nmImeWindow=null"
-        for (provider in listOf(MapProvider.AMAP, MapProvider.AMAP_AUTO)) {
+        for (provider in MapProvider.entries) {
             val pkg = provider.packageName
-            val activity = if (provider == MapProvider.AMAP) "com.autonavi.map.activity.UcarMapActivity"
-                else "com.autonavi.amapauto.MainMapActivity"
+            val activity = provider.mapActivity
             val window = """
                 Window #2 Window{abcd u0 $pkg/$activity}:
                   mDisplayId=12 taskId=123
@@ -39,7 +38,8 @@ class InstrumentMapWindowTest {
                 assertNull(dedicatedMapWindow(dump.lines(), 12, provider, 10309) { error("unverified display") })
             }
             assertNull(dedicatedMapWindow(noFocus.lines(), 0, provider, 10309) { error("physical display") })
-            assertNull(dedicatedMapWindow(noFocus.lines(), 12, MapProvider.BAIDU, 10309) { error("wrong provider") })
+            val other = MapProvider.entries.first { it != provider }
+            assertNull(dedicatedMapWindow(noFocus.lines(), 12, other, 10309) { window.lines() })
         }
     }
 

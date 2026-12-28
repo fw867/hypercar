@@ -15,13 +15,14 @@ internal class ClusterMapVideoState {
         val ready: Boolean get() = packedStatus and 1L != 0L
 
         // A CarWith turn may still refer to AMap after the visible window switches
-        // to Baidu. Keep stream and write guards, but discard both crop hints and text.
-        fun forCarWithWindow(baidu: Boolean): Observation =
-            if (baidu && (routeActive || cue != null)) copy(routeActive = false, cue = null) else this
+        // to another app. Keep stream and write guards, but discard both crop hints and text.
+        fun forCarWithWindow(contentWindow: Boolean): Observation =
+            if (contentWindow && (routeActive || cue != null)) copy(routeActive = false, cue = null) else this
 
         // The active bit keeps an existing allocation alive. Only the ready bit can
         // admit a sample, SETUP or write. Never expose a stale card during recovery.
-        fun nativeFields(card: Long, permissionRevision: Long?, projectedDisplay: Boolean = false): LongArray {
+        fun nativeFields(card: Long, permissionRevision: Long?, projectedDisplay: Boolean = false,
+                         contentWindow: Boolean = false): LongArray {
             // Match MapRecovery in cluster_screen.rs. A new grant can precede
             // the observer's next check. It never authorizes a write on its own.
             val recovery = when {
@@ -32,7 +33,7 @@ internal class ClusterMapVideoState {
                 else -> 1L
             }
             return longArrayOf(packedStatus, if (ready) card else 0L, revision, sceneRevision, recovery,
-                permissionRevision ?: 0L)
+                permissionRevision ?: 0L, if (ready && card > 0 && contentWindow) 1L else 0L)
         }
     }
 
@@ -43,6 +44,7 @@ internal class ClusterMapVideoState {
         val carWith = CarWithClusterRoute()
         val autoRoute = CarWithClusterRoute()
         val baidu = CarWithClusterRoute()
+        val imageOnly = ClusterNavigationRoute.Status(0L, false, null)
     }
 
     private var routes = Routes(null, null)

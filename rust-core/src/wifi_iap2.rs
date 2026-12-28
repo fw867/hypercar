@@ -835,7 +835,7 @@ pub fn hud_write_started(id: u64, generation: u64, ticket: u64) -> bool {
 
 async fn run_control_ingress(
     mut inbound: mpsc::UnboundedReceiver<crate::rtsp::RtspMessage>, id: u64, stop: Arc<Notify>,
-    ui_since: std::time::Instant, current: impl Fn() -> bool, mut deliver: impl FnMut(&[u8]),
+    ui_since: std::time::Instant, aibox: bool, current: impl Fn() -> bool, mut deliver: impl FnMut(&[u8]),
     mut ui: impl FnMut(crate::rtsp::RtspMessage),
 ) -> &'static str {
     let mut other=std::collections::HashSet::new();
@@ -861,7 +861,8 @@ async fn run_control_ingress(
             // updateViewArea is applied once by the RTSP reader on either socket.
             if matches!(kind, "showUI" | "stopUI" | "setLimitedUI" | "accessoryGiveFocus" | "accessoryAcquireFocus" |
                 "forceKeyFrame" | "requestUI" | "changeUIContext" | "setNightMode" | "uiAppearanceUpdate" | "mapAppearanceUpdate" |
-                "updateVehicleInformation") || crate::rtsp::control_audio_change(&command) {
+                "updateVehicleInformation") || crate::rtsp::control_audio_change(&command) ||
+                (aibox && crate::rtsp::control_screen_change(&command)) {
                 if message.received_at >= ui_since { ui(message); }
                 continue;
             }
@@ -875,10 +876,10 @@ async fn run_control_ingress(
 /// Some receivers place iAP commands on the control socket; its automatic 200 is not delivery.
 pub fn spawn_control_ingress(
     inbound: mpsc::UnboundedReceiver<crate::rtsp::RtspMessage>, id: u64, stop: Arc<Notify>,
-    ui_since: std::time::Instant, current: impl Fn() -> bool + Send + 'static, ui: mpsc::UnboundedSender<crate::rtsp::RtspMessage>,
+    ui_since: std::time::Instant, aibox: bool, current: impl Fn() -> bool + Send + 'static, ui: mpsc::UnboundedSender<crate::rtsp::RtspMessage>,
 ) -> tokio::task::JoinHandle<()> {
     crate::callback_context::spawn(async move {
-        let reason=run_control_ingress(inbound,id,stop,ui_since,current,|_| {},
+        let reason=run_control_ingress(inbound,id,stop,ui_since,aibox,current,|_| {},
             |message| { let _ = ui.send(message); }).await;
         if reason=="closed" { mark_ready(id,false); }
         crate::emit_log(&format!("WIFI-IAP#{id}: control ingress ended={reason}"));
@@ -1791,7 +1792,7 @@ pub(crate) mod tests {
         let (r,w) = socket.into_split();
         let (_control, requests) = RtspChannel::spawn(r,w,None);
         let (to_dispatch, mut ui) = mpsc::unbounded_channel();
-        let receiver = tokio::spawn(run_control_ingress(requests, 1, Arc::new(Notify::new()), std::time::Instant::now(), || true,
+        let receiver = tokio::spawn(run_control_ingress(requests, 1, Arc::new(Notify::new()), std::time::Instant::now(), false, || true,
             |_| panic!("unexpected iAP"), move |message| { to_dispatch.send(message).unwrap(); }));
         let expected = ["setLimitedUI","showUI","forceKeyFrame","stopUI","accessoryGiveFocus","accessoryAcquireFocus","requestUI","setNightMode","updateVehicleInformation","uiAppearanceUpdate","mapAppearanceUpdate"];
         for (seq, kind) in expected.iter().enumerate() {
@@ -1846,10 +1847,21 @@ pub(crate) mod tests {
         }
         drop(tx);
         let mut count = 0;
-        let result = run_control_ingress(rx, 9, Arc::new(Notify::new()), since, || true,
+        let result = run_control_ingress(rx, 9, Arc::new(Notify::new()), since, false, || true,
             |_| panic!("unexpected iAP"), |_| count += 1).await;
         assert_eq!(result, "closed");
         assert_eq!(count, 1);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut old = change(&[1], false);
+        old.received_at = since - Duration::from_millis(1);
+        for message in [old, change(&[1], false), change(&[1, 2], false), change(&[2], true)] {
+            tx.send(message).unwrap();
+        }
+        drop(tx);
+        let mut screens = 0;
+        run_control_ingress(rx, 9, Arc::new(Notify::new()), since, true, || true,
+            |_| panic!("unexpected iAP"), |_| screens += 1).await;
+        assert_eq!(screens, 2);
     }
 
     #[tokio::test]
@@ -1860,7 +1872,7 @@ pub(crate) mod tests {
             tx.send(incoming(data)).unwrap();
         }
         drop(tx); let mut delivered=Vec::new();
-        let result=run_control_ingress(rx,9,Arc::new(Notify::new()),std::time::Instant::now(),||true,|data|delivered.push(data.to_vec()), |_| panic!("pre-SETUP UI")).await;
+        let result=run_control_ingress(rx,9,Arc::new(Notify::new()),std::time::Instant::now(),false,||true,|data|delivered.push(data.to_vec()), |_| panic!("pre-SETUP UI")).await;
         assert_eq!(result,"closed"); assert_eq!(delivered,vec![vec![4,5,6]]);
     }
     #[tokio::test]
@@ -1870,7 +1882,7 @@ pub(crate) mod tests {
             let (tx,rx)=mpsc::unbounded_channel(); tx.send(incoming(iap(vec![1]))).unwrap(); drop(tx);
             let stop=Arc::new(Notify::new()); if mode==0 {stop.notify_one();}
             let probes=AtomicUsize::new(0); let mut delivered=false;
-            let reason=run_control_ingress(rx,9,stop,std::time::Instant::now(),||match mode {1=>false,2=>probes.fetch_add(1,Ordering::SeqCst)==0,_=>true},|_|delivered=true, |_| panic!("stale UI")).await;
+            let reason=run_control_ingress(rx,9,stop,std::time::Instant::now(),false,||match mode {1=>false,2=>probes.fetch_add(1,Ordering::SeqCst)==0,_=>true},|_|delivered=true, |_| panic!("stale UI")).await;
             assert_eq!(reason,if mode==0 {"cancelled"}else{"stale"}); assert!(!delivered);
         }
     }
@@ -1888,7 +1900,7 @@ pub(crate) mod tests {
         }).await.unwrap();
         assert_eq!(ack.status(),200);assert_eq!(ack.headers.get("cseq").map(String::as_str),Some("9"));
         let stop=Arc::new(Notify::new());let notify=stop.clone();let mut delivered=Vec::new();
-        assert_eq!(run_control_ingress(rx,9,stop,std::time::Instant::now(),||true,|data|{delivered.push(data.to_vec());notify.notify_one();}, |_| panic!("unexpected UI")).await,"cancelled");
+        assert_eq!(run_control_ingress(rx,9,stop,std::time::Instant::now(),false,||true,|data|{delivered.push(data.to_vec());notify.notify_one();}, |_| panic!("unexpected UI")).await,"cancelled");
         assert_eq!(delivered,vec![payload]);
     }
     #[tokio::test]

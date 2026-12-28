@@ -327,9 +327,13 @@ struct SessionEnd {
     map_suggestion_replies: Mutex<VecDeque<(u64, i32)>>,
     probe_setup_replies: Mutex<VecDeque<(u64, i32)>>,
     cluster_ingress: Arc<crate::cluster_screen::Ingress>,
+    aibox_startup: std::sync::OnceLock<()>,
+    // SETUP and the first control changeModes can share a TCP read, before
+    // the event connection has installed its business reply callback.
+    aibox_setup: std::sync::OnceLock<tokio::sync::Notify>,
     pending_mode_changes: Mutex<PendingModeChanges>,
     mode_changes_drained: tokio::sync::Notify,
-    control_audio_reply: std::sync::OnceLock<std::sync::Weak<CommandHandler>>,
+    control_resource_reply: std::sync::OnceLock<std::sync::Weak<CommandHandler>>,
     modes: std::sync::OnceLock<Arc<Mutex<crate::modes::Modes>>>,
     bmw_audio_diagnostics: std::sync::OnceLock<BmwAudioDiagnostics>,
     ccnc_keep_alive: std::sync::OnceLock<Mutex<CcncKeepAlive>>,
@@ -513,21 +517,25 @@ impl BmwAudioDiagnostics {
 }
 
 // The two sockets have independent CSeq, writers and encryption counters. Share
-// only the business result of an overlapping, identical main-audio request.
-struct AudioChange {
+// only the business result of overlapping, identical transfers. Screen
+// transfers join this queue exclusively for the Zhiduojing profile.
+struct ResourceChange {
     resource: Option<crate::bplist::Value>,
+    audio: bool,
+    audio_untake: bool,
     response: std::sync::OnceLock<(Vec<u8>, Option<ReceiverAudioReturn>)>,
 }
 
 #[derive(Default)]
 struct PendingModeChanges {
+    aibox_screen_seen: bool,
     all: usize,
     navigation_updates: usize,
     navigation_takes: usize,
     audio: usize,
-    last_audio: Option<(bool, std::sync::Weak<AudioChange>)>,
-    audio_queue: VecDeque<std::sync::Weak<AudioChange>>,
-    untake: std::sync::Weak<AudioChange>,
+    last_resource: Option<(bool, std::sync::Weak<ResourceChange>)>,
+    resource_queue: VecDeque<std::sync::Weak<ResourceChange>>,
+    untake: std::sync::Weak<ResourceChange>,
 }
 
 impl PendingModeChanges {
@@ -540,20 +548,21 @@ impl PendingModeChanges {
         })
     }
 
-    fn register_audio(&mut self, event: bool, resource: Option<crate::bplist::Value>) -> Arc<AudioChange> {
-        self.audio += 1;
+    fn register_resource(&mut self, event: bool, resource: Option<crate::bplist::Value>,
+        audio: bool, audio_untake: bool) -> Arc<ResourceChange> {
+        self.audio += usize::from(audio);
         // Consume at most one mirror. Never collapse a fresh assertion on the
         // same socket, a different borrowID or a Take after an intervening return.
-        if let Some((previous, weak)) = self.last_audio.take() {
+        if let Some((previous, weak)) = self.last_resource.take() {
             if previous != event && resource.is_some() {
                 if let Some(change) = weak.upgrade() {
                     if change.resource == resource { return change; }
                 }
             }
         }
-        let change = Arc::new(AudioChange { resource, response: Default::default() });
-        self.last_audio = Some((event, Arc::downgrade(&change)));
-        self.audio_queue.push_back(Arc::downgrade(&change));
+        let change = Arc::new(ResourceChange { resource, audio, audio_untake, response: Default::default() });
+        self.last_resource = Some((event, Arc::downgrade(&change)));
+        self.resource_queue.push_back(Arc::downgrade(&change));
         change
     }
 }
@@ -561,7 +570,7 @@ impl PendingModeChanges {
 struct PendingModeChange<'a> {
     session: &'a SessionEnd,
     control_reply: Option<CommandReply>,
-    audio: Option<Arc<AudioChange>>,
+    change: Option<Arc<ResourceChange>>,
     navigation: bool,
     takes: bool,
 }
@@ -572,10 +581,10 @@ impl Drop for PendingModeChange<'_> {
         pending.all -= 1;
         pending.navigation_updates -= usize::from(self.navigation);
         pending.navigation_takes -= usize::from(self.takes);
-        if let Some(audio) = self.audio.take() {
-            drop(audio);
-            pending.audio -= 1;
-            pending.audio_queue.retain(|entry| entry.strong_count() != 0);
+        if let Some(change) = self.change.take() {
+            pending.audio -= usize::from(change.audio);
+            drop(change);
+            pending.resource_queue.retain(|entry| entry.strong_count() != 0);
         } else if pending.all != 0 { return; }
         self.session.mode_changes_drained.notify_waiters();
     }
@@ -604,13 +613,13 @@ impl Drop for TeardownAck<'_> {
 impl SessionEnd {
     // Apply transfers in parser order across both sockets, independently of
     // ACK completion. No queue lock is held through a callback or socket write.
-    async fn apply_audio_change(&self, change: &Arc<AudioChange>,
+    async fn apply_resource_change(&self, change: &Arc<ResourceChange>,
         apply: impl FnOnce() -> (Vec<u8>, Option<ReceiverAudioReturn>),
     ) -> (Vec<u8>, bool) {
         loop {
             let ready = self.mode_changes_drained.notified();
             if change.response.get().is_some() || self.pending_mode_changes.lock()
-                .audio_queue.front().is_some_and(|entry| entry.as_ptr() == Arc::as_ptr(change)) {
+                .resource_queue.front().is_some_and(|entry| entry.as_ptr() == Arc::as_ptr(change)) {
                 break;
             }
             ready.await;
@@ -618,13 +627,13 @@ impl SessionEnd {
         let mut mirrored = true;
         let (body, _) = change.response.get_or_init(|| {
             mirrored = false;
-            if change.resource.as_ref().and_then(|r| r.get("transferType")?.as_int()) == Some(2) {
+            if change.audio_untake {
                 self.pending_mode_changes.lock().untake = Arc::downgrade(change);
             }
             apply()
         });
         if !mirrored {
-            self.pending_mode_changes.lock().audio_queue.pop_front();
+            self.pending_mode_changes.lock().resource_queue.pop_front();
             self.mode_changes_drained.notify_waiters();
         }
         (body.clone(), mirrored)
@@ -644,7 +653,13 @@ impl SessionEnd {
     }
 
     fn register_mode_change(&self, command: &crate::bplist::Value, event: bool) -> Option<PendingModeChange<'_>> {
-        if command.get("type")?.as_str()? != "changeModes" { return None; }
+        let kind = command.get("type")?.as_str()?;
+        // #585: requestUI can still be queued for dispatch after its empty
+        // wire ACK. Fence only the optional AIBox announcement at ingress.
+        if kind == "requestUI" && self.aibox_startup.get().is_some() {
+            self.pending_mode_changes.lock().aibox_screen_seen = true;
+        }
+        if kind != "changeModes" { return None; }
         let params = command.get("params")?;
         let apps = params.get("appStates").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or_default();
         let resources = params.get("resources").and_then(|v| v.as_array());
@@ -654,29 +669,41 @@ impl SessionEnd {
         let mut states = apps.iter().filter_map(|app| {
             (app.get("appStateID")?.as_int()? == 3).then_some(app.get("state")?.as_bool()?)
         });
-        let first = if event && apps.len() <= 8 { states.next() } else { None };
+        let standalone = control_audio_change(command);
+        let screen = self.aibox_startup.get().is_some() && control_screen_change(command);
+        let control_reply = if !event && (standalone || screen) {
+            self.control_resource_reply.get().and_then(std::sync::Weak::upgrade)
+        } else { None };
+        let routed = event || control_reply.is_some() || (screen && self.aibox_setup.get().is_some());
+        let first = if routed && apps.len() <= 8 { states.next() } else { None };
         let navigation = first.is_some();
         let takes = first.is_some_and(|active| active || states.any(|state| state));
         let mut pending = self.pending_mode_changes.lock();
+        if screen && routed {
+            pending.aibox_screen_seen = true;
+        }
         pending.all += 1;
         pending.navigation_updates += usize::from(navigation);
         pending.navigation_takes += usize::from(takes);
-        let standalone = control_audio_change(command);
-        let control_reply = if !event && standalone {
-            self.control_audio_reply.get().and_then(std::sync::Weak::upgrade)
-        } else { None };
-        let audio = resources.filter(|entries| (event || control_reply.is_some()) && entries.iter().take(8)
-            .any(|r| r.get("resourceID").and_then(|v| v.as_int()) == Some(2))).map(|entries| {
-            let resource = standalone.then(|| {
+        let change = resources.filter(|_| routed).and_then(|entries| {
+            let is_audio = |r: &crate::bplist::Value| r.get("resourceID").and_then(|v| v.as_int()) == Some(2);
+            let audio = entries.iter().take(8).any(is_audio);
+            if !screen && !audio { return None; }
+            let audio_untake = (standalone || screen) && entries.iter().take(8)
+                .any(|r| is_audio(r) && r.get("transferType").and_then(|v| v.as_int()) == Some(2));
+            // Preserve a combined command atomically. Never identify it by a
+            // single row and accidentally swallow another borrowID or app state.
+            let resource = if standalone || (screen && entries.len() == 1 && apps.is_empty() &&
+                params.get("appStates").is_none_or(|v| v.as_array().is_some())) {
                 let mut value = entries[0].clone();
                 if let crate::bplist::Value::Dict(fields) = &mut value {
                     fields.sort_by(|(a, _), (b, _)| a.as_str().cmp(&b.as_str()));
                 }
-                value
-            });
-            pending.register_audio(event, resource)
+                Some(value)
+            } else { screen.then(|| params.clone()) };
+            Some(pending.register_resource(event, resource, audio, audio_untake))
         });
-        Some(PendingModeChange { session: self, control_reply, audio, navigation, takes })
+        Some(PendingModeChange { session: self, control_reply, change, navigation, takes })
     }
 
     fn matches_teardown(&self, msg: &RtspMessage) -> bool {
@@ -785,14 +812,16 @@ impl ModeSnapshot<'_> {
     async fn write_prefix<T>(&self, writer: &OwnedWriteHalf, cipher: &SharedCipher,
         condition: Option<ModeWriteCondition<'_>>, encode: impl Fn(&[u8]) -> (Vec<u8>, T),
     ) -> io::Result<Option<(usize, Vec<u8>, Option<u64>, Vec<u8>, T)>> {
+        let optional = self.proposed.is_none() && condition.is_some();
         loop {
-            writer.writable().await?;
+            if !optional { writer.writable().await?; }
             let mut modes = self.modes.lock();
             if condition.is_some_and(|is_current| !is_current(&modes)) { return Ok(None); }
             let native_pending = self.native_pending.lock();
             // An Untake reply still owes the receiver entity=0 before we may
             // advertise the reclaimed resource. Release the writer for that ACK.
             if self.proposed.is_none() && native_pending.all != 0 { return Ok(None); }
+            if optional && native_pending.aibox_screen_seen { return Ok(None); }
             if self.claim_epoch.is_some_and(|epoch| native_pending.audio != 0 || modes.call_audio_epochs().1 != epoch) {
                 return Ok(None);
             }
@@ -818,7 +847,10 @@ impl ModeSnapshot<'_> {
                     }
                     return Ok(Some((written, wire, counter, body, metadata)));
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if optional { return Ok(None); }
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -843,7 +875,7 @@ pub(crate) enum InstrumentSetupKind { Probe, Selected, SelectedWithGrace }
 
 enum RequestPurpose<'a> {
     Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
-    ModeFeedback(&'a Mutex<crate::modes::Modes>, Option<&'static str>),
+    ModeFeedback(&'a Mutex<crate::modes::Modes>, Option<&'static str>, Option<ModeWriteCondition<'a>>),
     AudiMib3Release,
     InstrumentSetup(InstrumentSetupKind, &'a DeferredReply, ReplyCancellation<'a>), NavigationDuck(&'a DeferredReply),
     Metrics, RealtimeFlush, BoxHid(&'a DeferredReply), CheckedModes(ModeWriteCondition<'a>),
@@ -1035,6 +1067,12 @@ impl RtspChannel {
     }
     pub(crate) fn bound_modes(&self) -> Option<&Arc<Mutex<crate::modes::Modes>>> {
         self.session_end.modes.get()
+    }
+    pub(crate) fn watch_aibox_startup(&self) {
+        let _ = self.session_end.aibox_startup.set(());
+    }
+    pub(crate) fn aibox_screen_seen(&self) -> bool {
+        self.session_end.pending_mode_changes.lock().aibox_screen_seen
     }
     pub(crate) fn enable_bmw_audio_diagnostics(&self) {
         self.session_end.bmw_audio_diagnostics.get_or_init(|| BmwAudioDiagnostics::start(self.trace_id));
@@ -1239,7 +1277,8 @@ impl RtspChannel {
         cipher: Option<ControlCipher>, reply: Option<CommandReply>, observer: EventObserver,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<RtspMessage>) {
         if let Some(reply) = &reply {
-            let _ = self.session_end.control_audio_reply.set(Arc::downgrade(reply));
+            let _ = self.session_end.control_resource_reply.set(Arc::downgrade(reply));
+            if let Some(ready) = self.session_end.aibox_setup.get() { ready.notify_one(); }
         }
         Self::spawn_with_reply(read, write, cipher, reply, self.view_areas.clone(),
             Some((observer, self.session_end.clone())))
@@ -1543,11 +1582,21 @@ impl RtspChannel {
             let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
             if timeout.is_zero() { return Err("modes feedback deadline expired".into()); }
             match self.request_resolved("POST", path, body, "application/x-apple-binary-plist", &[],
-                timeout, None, RequestPurpose::ModeFeedback(modes, startup_claim), None).await {
+                timeout, None, RequestPurpose::ModeFeedback(modes, startup_claim, None), None).await {
                 Err(RequestError::Withdrawn) => continue, // raced an inbound request before the first byte
                 result => return result.map_err(|e| e.to_string()),
             }
         }
+    }
+
+    // One nonblocking attempt. Only Withdrawn guarantees zero bytes and permits
+    // the AIBox caller to recheck the grant before another attempt.
+    pub(crate) async fn announce_modes_once(&self, modes: &Mutex<crate::modes::Modes>,
+        condition: ModeWriteCondition<'_>, written: oneshot::Sender<()>) -> Result<RtspMessage, RequestError> {
+        let path = self.session_uri.get().map_or("/command", |uri| uri.resolve("POST", "/command"));
+        let body = modes.lock().declaration();
+        self.request_resolved("POST", path, &body, "application/x-apple-binary-plist", &[],
+            Duration::from_secs(2), Some(written), RequestPurpose::ModeFeedback(modes, None, Some(condition)), None).await
     }
 
     /// Check ownership under the same mode lock that refreshes appStateID=3 on write.
@@ -1734,9 +1783,10 @@ impl RtspChannel {
         };
 
         // Snapshot after taking the writer so queued requests can use the latest SETUP reply.
-        let optional_write = matches!(purpose, RequestPurpose::Metrics | RequestPurpose::RealtimeFlush | RequestPurpose::BoxHid(_));
+        let optional_write = matches!(purpose, RequestPurpose::Metrics | RequestPurpose::RealtimeFlush |
+            RequestPurpose::BoxHid(_) | RequestPurpose::ModeFeedback(_, _, Some(_)));
         let snapshot = match purpose {
-            RequestPurpose::ModeFeedback(modes, startup_claim) => Some(ModeSnapshot {
+            RequestPurpose::ModeFeedback(modes, startup_claim, _) => Some(ModeSnapshot {
                 startup_claim,
                 modes, native_pending: &self.session_end.pending_mode_changes, proposed: None, claim_epoch: None, native_reply: false,
             }),
@@ -1795,6 +1845,7 @@ impl RtspChannel {
             }
         };
         let mode_condition = match purpose {
+            RequestPurpose::ModeFeedback(_, _, condition) => condition,
             RequestPurpose::CheckedModes(condition) if snapshot.is_some() => Some(condition),
             RequestPurpose::CheckedModes(_) => return Err(RequestError::Withdrawn),
             _ => None,
@@ -2211,6 +2262,15 @@ impl Drop for RtspChannel {
 type CommandHandler = dyn Fn(&mut RtspMessage) -> Option<Vec<u8>> + Send + Sync;
 pub type CommandReply = Arc<CommandHandler>;
 
+// Only called behind the AIBox profile gate. The normal Modes handler validates
+// the entire request before committing any of it, including parking holds.
+pub(crate) fn control_screen_change(command: &crate::bplist::Value) -> bool {
+    use crate::bplist::Value;
+    command.get("type").and_then(Value::as_str) == Some("changeModes") &&
+        command.get("params").and_then(|p| p.get("resources")).and_then(Value::as_array)
+            .is_some_and(|rows| rows.len() <= 8 && rows.iter().any(|r| r.get("resourceID").and_then(Value::as_int) == Some(1)))
+}
+
 // Only route a standalone main-audio transfer on the control connection.
 // A combined event must never be partially applied or trigger UI side effects here.
 pub(crate) fn control_audio_change(command: &crate::bplist::Value) -> bool {
@@ -2446,6 +2506,9 @@ async fn read_messages<'a>(
             let capture = message.is_response() && message.cseq().is_some_and(|cseq| {
                 let pending = pending.lock();
                 pending.get(&cseq).is_some_and(|request| {
+                    if request.is_setup && message.status() == 200 && session_end.aibox_startup.get().is_some() {
+                        session_end.aibox_setup.get_or_init(tokio::sync::Notify::new);
+                    }
                     if let Some(trace) = &request.idc23_trace {
                         trace.finish(&format!("reply status={}", message.status()), received_ns);
                     }
@@ -2660,20 +2723,37 @@ async fn dispatch_requests(
             }
             continue;
         }
-        let handler = reply.or_else(|| mode_change.as_ref()?.control_reply.as_ref());
-        let audio = mode_change.as_ref().and_then(|update| update.audio.as_ref());
-        let (body, mirrored) = if let Some(change) = audio {
+        let resource = mode_change.as_ref().and_then(|update| update.change.as_ref());
+        let mut handler = reply.or_else(|| mode_change.as_ref()?.control_reply.as_ref());
+        let early;
+        if handler.is_none() && resource.is_some() {
+            // Only post-SETUP AIBox screen changes can be queued before the
+            // handler exists. Wait on the ACK worker, never on the socket
+            // reader or writer. This also preserves order against the event.
+            let Some(ready) = session_end.aibox_setup.get() else { continue; };
+            if session_end.control_resource_reply.get().is_none() {
+                tokio::select! {
+                    biased;
+                    _ = retired.wait_for(|retired| *retired) => continue,
+                    _ = ready.notified() => (),
+                }
+            }
+            early = session_end.control_resource_reply.get().and_then(std::sync::Weak::upgrade);
+            handler = early.as_ref();
+            if handler.is_none() { continue; }
+        }
+        let (body, mirrored) = if let Some(change) = resource {
             tokio::select! {
                 biased;
                 _ = retired.wait_for(|retired| *retired) => continue,
-                result = session_end.apply_audio_change(change, || {
+                result = session_end.apply_resource_change(change, || {
                     (handler.and_then(|f| f(&mut msg)).unwrap_or_default(), msg.main_audio_return)
                 }) => result,
             }
         } else {
             (handler.and_then(|f| f(&mut msg)).unwrap_or_default(), false)
         };
-        let audio_change = audio.is_some();
+        let resource_change = resource.is_some();
         let native_navigation = mode_change.as_ref().is_some_and(|update| update.navigation);
         let log_audio_mode = |result: &io::Result<bool>| {
             if let (Some((received_ns, mode)), Some(diag)) = (&audio_mode, session_end.bmw_audio_diagnostics.get()) {
@@ -2714,7 +2794,7 @@ async fn dispatch_requests(
             if let Some(snapshot) = &mut snapshot { snapshot.native_reply = native_navigation; }
             let result = respond_ordinary(write, cipher, &mut retired, protocol, cseq, 200, "OK", &body, snapshot).await;
             let written = matches!(&result, Ok(true));
-            if (native_navigation || audio_change) && !written {
+            if (native_navigation || resource_change) && !written {
                 session_end.record_end(if reply.is_some() { RtspEndCause::EventClosed } else { RtspEndCause::ControlClosed });
             }
             drop(mode_change);
@@ -2724,7 +2804,8 @@ async fn dispatch_requests(
                 Ok(false) => (),
                 Err(error) => crate::emit_log(&format!("RTSP#{trace_id}: business response failed CSeq={cseq:?}: {error}")),
             }
-            if !mirrored && !*retired.borrow() && (written || msg.main_audio_return.is_none()) {
+            if !mirrored && !*retired.borrow() && (written || msg.main_audio_return.is_none() &&
+                !(resource_change && session_end.aibox_startup.get().is_some())) {
                 let _ = inbound_tx.send(msg);
             }
         }
@@ -3025,7 +3106,7 @@ mod tests {
         use crate::bplist::Value;
         let session = SessionEnd::default();
         let handler: CommandReply = Arc::new(|_| None);
-        assert!(session.control_audio_reply.set(Arc::downgrade(&handler)).is_ok());
+        assert!(session.control_resource_reply.set(Arc::downgrade(&handler)).is_ok());
         let borrow = |id| Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
             ("resources", Value::array(vec![Value::dict(vec![
                 ("resourceID", Value::int(2)), ("transferType", Value::int(3)), ("borrowID", Value::int(id)),
@@ -3036,17 +3117,17 @@ mod tests {
         let second = session.register_mode_change(&borrow(8), false).unwrap();
         let cancelled = session.register_mode_change(&borrow(9), true).unwrap();
         let last = session.register_mode_change(&borrow(7), false).unwrap();
-        let waiting = session.apply_audio_change(second.audio.as_ref().unwrap(), || (vec![8], None));
+        let waiting = session.apply_resource_change(second.change.as_ref().unwrap(), || (vec![8], None));
         tokio::pin!(waiting);
         tokio::select! {
             biased;
             _ = &mut waiting => panic!("control overtook an earlier event"),
             _ = tokio::task::yield_now() => (),
         }
-        assert_eq!(session.apply_audio_change(first.audio.as_ref().unwrap(), || (vec![7], None)).await, (vec![7], false));
+        assert_eq!(session.apply_resource_change(first.change.as_ref().unwrap(), || (vec![7], None)).await, (vec![7], false));
         assert_eq!(waiting.await, (vec![8], false));
         drop(cancelled);
-        let result = session.apply_audio_change(last.audio.as_ref().unwrap(), || (vec![10], None));
+        let result = session.apply_resource_change(last.change.as_ref().unwrap(), || (vec![10], None));
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), result).await.unwrap(), (vec![10], false));
     }
 
@@ -3722,6 +3803,116 @@ mod cancellation_tests {
     use std::future::{Future, poll_fn};
     use std::task::Poll;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn aibox_ingress_withdraws_only_the_optional_announcement_before_dispatch() {
+        use crate::bplist::Value;
+        for event in [false, true] {
+            for transfer in [None, Some(2), Some(3)] {
+                let (control, peer) = pair().await;
+                control.watch_aibox_startup();
+                let handler: CommandReply = Arc::new(|_| None);
+                assert!(control.session_end.control_resource_reply.set(Arc::downgrade(&handler)).is_ok());
+                let command = if let Some(kind) = transfer {
+                    Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
+                        ("resources", Value::array(vec![Value::dict(vec![
+                            ("resourceID", Value::int(1)), ("transferType", Value::int(kind)),
+                        ])])),
+                    ]))])
+                } else { Value::dict(vec![("type", Value::str("requestUI"))]) };
+                let pending = control.session_end.register_mode_change(&command, event);
+                // Include the gap after the reader ACK and before UI dispatch.
+                drop(pending);
+                assert_eq!(control.without_pending_mode_change(|| true), Some(true));
+                let (written, mut rx) = oneshot::channel();
+                let modes = Mutex::new(crate::modes::Modes::initial());
+                let reply = control.announce_modes_once(&modes, &|_| true, written).await;
+                assert!(matches!(reply, Err(RequestError::Withdrawn)));
+                assert!(rx.try_recv().is_err());
+                assert_eq!(peer.try_read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_aibox_applies_control_screen_return_after_both_parking_holds() {
+        use crate::{bplist::{encode, parse, Value}, modes::Modes};
+        for enabled in [false, true] {
+            let (control, mut peer) = pair().await;
+            if enabled { control.watch_aibox_startup(); }
+            let modes = Arc::new(Mutex::new(Modes::aibox_initial(&Value::dict(vec![]), true)));
+            let live = modes.clone();
+            let handler: CommandReply = Arc::new(move |msg| {
+                let command = parse(&msg.body).ok()?;
+                live.lock().response_at(&command, &Default::default(), msg.received_at).map(|r| r.body)
+            });
+            let sender = control.clone();
+            let setup = tokio::spawn(async move { sender.screen_setup(&[]).await });
+            let cseq = read_request(&mut peer).await.cseq().unwrap();
+            let mut packet = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").into_bytes();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut socket = Some(TcpStream::connect(listener.local_addr().unwrap()).await.unwrap());
+            let (_car, _) = listener.accept().await.unwrap();
+            let steps = [(3,7), (3,8), (2,0), (4,7), (4,7), (4,8)];
+            let mut event = None;
+            for (index, (kind, id)) in steps.into_iter().enumerate() {
+                let mut fields = vec![("resourceID", Value::int(1)), ("transferType", Value::int(kind))];
+                if id != 0 { fields.push(("borrowID", Value::int(id))); }
+                if kind == 3 {
+                    fields.push(("transferPriority", Value::int(500)));
+                    fields.push(("unborrowConstraint", Value::int(1000)));
+                }
+                let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
+                    ("resources", Value::array(vec![Value::dict(fields)])),
+                ]))]);
+                let body = encode(&command);
+                packet.extend_from_slice(format!("POST /command RTSP/1.0\r\nCSeq: {index}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+                packet.extend_from_slice(&body);
+                peer.write_all(&packet).await.unwrap();
+                packet.clear();
+                if index == 0 {
+                    // The camera command shares the SETUP response batch. Install
+                    // the event handler only after the reader has seen the borrow.
+                    if enabled {
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            while !control.aibox_screen_seen() { tokio::task::yield_now().await; }
+                        }).await.unwrap();
+                    }
+                    let (read, write) = socket.take().unwrap().into_split();
+                    event = Some(control.spawn_event(read, write, Some(handler.clone()), Arc::new(|_, _| {})));
+                }
+                let ack = tokio::time::timeout(Duration::from_secs(2), read_request(&mut peer)).await.unwrap();
+                assert_eq!(ack.status(), 200);
+                assert_eq!(ack.cseq(), Some(index as i32));
+                if enabled {
+                    assert_eq!(parse(&ack.body).unwrap().get("status").and_then(Value::as_int), Some(0));
+                } else { assert!(ack.body.is_empty()); }
+                assert_eq!(modes.lock().main_video_allowed(), enabled && index == 5);
+            }
+            assert_eq!(setup.await.unwrap().unwrap().status(), 200);
+            drop(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn aibox_mirrored_screen_command_shares_one_result_without_fencing_audio() {
+        use crate::bplist::Value;
+        let session = SessionEnd::default();
+        session.aibox_startup.set(()).unwrap();
+        let handler: CommandReply = Arc::new(|_| None);
+        assert!(session.control_resource_reply.set(Arc::downgrade(&handler)).is_ok());
+        let change = |id| Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
+            ("resources", Value::array(vec![Value::dict(vec![("resourceID", Value::int(1)),
+                ("transferType", Value::int(4)), ("borrowID", Value::int(id))])])),
+        ]))]);
+        let first = session.register_mode_change(&change(7), false).unwrap();
+        let echo = session.register_mode_change(&change(7), true).unwrap();
+        let next = session.register_mode_change(&change(8), true).unwrap();
+        assert_eq!(session.pending_mode_changes.lock().audio, 0);
+        assert_eq!(session.apply_resource_change(first.change.as_ref().unwrap(), || (vec![7], None)).await, (vec![7], false));
+        assert_eq!(session.apply_resource_change(echo.change.as_ref().unwrap(), || panic!("duplicate return")).await, (vec![7], true));
+        assert_eq!(session.apply_resource_change(next.change.as_ref().unwrap(), || (vec![8], None)).await, (vec![8], false));
+    }
 
     #[tokio::test]
     async fn idc23_trace_preserves_the_received_reply_if_the_waiter_is_cancelled() {

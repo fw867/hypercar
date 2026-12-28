@@ -26,6 +26,8 @@ import io.github.hypercar.navigation.CarWithNavigation
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.clusterBannerText
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.settings.InstrumentCrop
+import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.InstrumentMapCapture
 import io.github.hypercar.spike.SpikeCaster
@@ -40,6 +42,7 @@ class ClusterMapEncoder private constructor(
     card: MapInput,
 ) : AutoCloseable {
     private interface MapInput {
+        val cropRegion: InstrumentCrop
         val generation: Long
         val width: Int
         val height: Int
@@ -56,25 +59,39 @@ class ClusterMapEncoder private constructor(
     }
 
     private class SelfMap(private val binding: InstrumentMapSource.Binding) : MapInput {
+        override val cropRegion = InstrumentCrop.select(binding.presentation == MapPresentation.FULLSCREEN)
         val phoneUCarDpi = binding.phoneUCarDpi
         val splitCard = binding.presentation == MapPresentation.CARD && CarUiCaster.splitDesktop
         override val generation get() = binding.generation
         override val width get() = binding.width
         override val height get() = binding.height
         override val hasGuidancePanel get() = binding.hasGuidancePanel
-        override val frameFloorNs get() = if (binding.provider == MapProvider.BAIDU)
-            BaiduNavigation.frameFloorNs(binding) else Long.MIN_VALUE
+        override val frameFloorNs get() = maxOf(binding.access?.frameFloorNs ?: Long.MIN_VALUE,
+            if (binding.provider == MapProvider.BAIDU) BaiduNavigation.frameFloorNs(binding) else Long.MIN_VALUE)
         override fun isCurrent() = MapPreview.currentInstrumentMap() === binding
-        override fun verifySample() = binding.provider != MapProvider.BAIDU ||
+        override fun verifySample() = !binding.provider.needsMapTaskCheck ||
             isCurrent() && ShizukuTools.verifyGrant() != null && isCurrent()
-        override fun gpuBridge() = MapPreview.clusterGpuBridge(binding, frameFloorNs)
+        fun verifyGpuTask(): Boolean {
+            if (!binding.provider.needsMapTaskCheck) return true
+            val access = binding.access ?: return false
+            if (!binding.gpuAllowed || !isCurrent()) return false
+            val started = System.nanoTime()
+            val task = SpikeShell.currentInstrumentTask(binding.displayId, binding.provider.id)
+            return isCurrent() && access.verifyTask(task, started, System.nanoTime())
+        }
+        override fun gpuBridge() = if (verifyGpuTask()) MapPreview.clusterGpuBridge(binding, frameFloorNs) else null
         override fun snapshot(plan: InstrumentMapCapture) = MapPreview.clusterMap(binding, plan)
         override fun acquireWrite() = MapPreview.acquireInstrumentMapWrite(binding)
         override fun releaseWrite(stamp: Long) = MapPreview.releaseInstrumentMapWrite(stamp)
     }
 
     private class CarWithMap(private val binding: CarWithInstrumentMap.Binding) : MapInput {
-        val baidu get() = binding.ticket.source.xiaomiBaidu
+        val provider = binding.ticket.source.mapProvider
+        val baidu = binding.ticket.source.xiaomiBaidu
+        val contentWindow = binding.ticket.source.let { it.contentWindow || it.systemMapWindow }
+        val baiduMapDpi = binding.ticket.source.baiduMapDpi
+        override val cropRegion get() = binding.cropRegion
+        val xiaomi = binding.ticket.source.boundXiaomiWindow
         val fastAmap get() = binding.ticket.source.fastAmapCapture
         val carPlus get() = binding.ticket.source.boundCarPlusMap
         val carPlusDpi get() = binding.ticket.source.carPlusDpi
@@ -106,7 +123,8 @@ class ClusterMapEncoder private constructor(
                 gateway -> routes.carWith.update(CarWithNavigation.snapshot())
                 provider == MapProvider.BAIDU -> routes.baidu.update(BaiduNavigation.snapshot(now))
                 provider == MapProvider.AMAP_AUTO -> routes.autoRoute.update(AmapAutoNavigation.snapshot(now))
-                else -> routes.self.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
+                provider == MapProvider.AMAP -> routes.self.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
+                else -> routes.imageOnly
             }
             val allowed = HyperCarRepo.instrumentMapAllowed && (!gateway || SpikeShell.mapServiceBinder != null)
             videoState.observe(route, allowed, bound, CarReceiverUi.state.value.limits.blockMapApp, gateway)
@@ -134,7 +152,8 @@ class ClusterMapEncoder private constructor(
             val map = observeMap(card?.isCurrent() == true)
             val revision = if (HyperCarRepo.carWithInstrumentMapAllowed) ShizukuTools.currentGrant?.revision else null
             return map.nativeFields(card?.generation ?: 0L, revision,
-                projectedDisplay = map.waitingForDisplay && HyperCarRepo.projectedInstrumentMapSelected)
+                projectedDisplay = map.waitingForDisplay && HyperCarRepo.projectedInstrumentMapSelected,
+                contentWindow = card is CarWithMap && card.contentWindow)
         }
 
         internal fun hasMapImage(cardGeneration: Long, w: Int, h: Int): Boolean {
@@ -157,7 +176,7 @@ class ClusterMapEncoder private constructor(
         // Codec enumeration can block. Do not advertise an offer from a retired grant.
         private inline fun canOfferMap(checkCodec: () -> Boolean): Boolean {
             val provider = HyperCarRepo.selfInstrumentProvider
-            if (provider == MapProvider.BAIDU) {
+            if (provider?.needsMapTaskCheck == true) {
                 val grant = ShizukuTools.verifyGrant() ?: return false
                 return checkCodec() && HyperCarRepo.selfInstrumentProvider == provider &&
                     ShizukuTools.verifyGrant() === grant
@@ -229,7 +248,7 @@ class ClusterMapEncoder private constructor(
     private var layout = ClusterMapLayout(requireNotNull(clusterViewport(width, height, initialSafe)), initialSafe)
     private data class CaptureLog(val card: Long, val view: DisplayRect, val safe: DisplayRect,
                                   val width: Int, val height: Int, val nativeCrop: Boolean, val cropLeft: Int,
-                                  val cropTop: Int, val scene: Long, val gpu: Boolean = false)
+                                  val cropTop: Int, val scene: Long, val gpu: Boolean = false, val cropSteps: Int = 0)
     private var lastCaptureLog: CaptureLog? = null
     private val pixels = ClusterPixelProbe()
     private var lastGrid = 0
@@ -268,8 +287,8 @@ class ClusterMapEncoder private constructor(
     // rebindCard only accepts the same source class for this encoder's lifetime.
     fun needsCardVerification(): Boolean = card is CarWithMap
 
-    // Card rebinding can switch between AMap and Baidu without replacing this encoder.
-    fun baiduWindowRequired(): Boolean = (card as? CarWithMap)?.baidu == true
+    // A different map layer can be rebound without replacing this encoder.
+    fun contentWindowRequired(): Boolean = (card as? CarWithMap)?.contentWindow == true
 
     fun isCarWithAmap(): Boolean = (card as? CarWithMap)?.fastAmap == true
 
@@ -331,16 +350,27 @@ class ClusterMapEncoder private constructor(
 
     private fun snapshot(sync: Boolean): Frame? {
         val source = card
-        val before = mapSample(source)?.forCarWithWindow(source is CarWithMap && source.baidu) ?: return null
+        val observation = mapSample(source) ?: return null
+        val projected = source as? CarWithMap
+        val baidu = projected?.baidu == true
+        val before = observation.forCarWithWindow(projected != null && projected.provider != MapProvider.AMAP)
         performance.source(source.generation, before.sceneRevision)
         val areaWidth = layout.view.width
         val areaHeight = layout.view.height
-        val fullscreenGuidance = source.hasGuidancePanel && before.routeActive
         val beganAt = SystemClock.elapsedRealtime()
-        val inset = ucarInset(source, before.routeActive)
-        val plan = layout.capture(source.width, source.height, fullscreenGuidance, before.routeActive, inset) ?: return null
-        val traceAmap = source is CarWithMap && source.fastAmap
         val carPlus = source is CarWithMap && source.carPlus
+        val alignProjected = (carPlus || projected?.xiaomi == true) &&
+            source.width > source.height && HyperCarRepo.bmwId85InstrumentSession
+        val region = source.cropRegion
+        val steps = SettingsStore.instrumentCrop(region)
+        val calibrated = alignProjected && projected?.xiaomi == true && layout.safe.width < layout.view.width
+        val fullscreenGuidance = !calibrated && source.hasGuidancePanel && before.routeActive
+        val guiding = if (baidu) observation.routeActive && BaiduNavigation.carWithGuiding else before.routeActive
+        val inset = if (calibrated)
+            layout.carWithInset(source.width, source.height, region, projected.provider, projected.baiduMapDpi, guiding)
+        else ucarInset(source, before.routeActive)
+        val plan = layout.capture(source.width, source.height, fullscreenGuidance, before.routeActive, inset, steps) ?: return null
+        val traceAmap = source is CarWithMap && source.fastAmap
         val start = if (traceAmap) System.nanoTime() else 0L
         val native = source.snapshot(plan)
         if (traceAmap) performance.amapSnapshot(false, System.nanoTime() - start, native != null, carPlus)
@@ -358,24 +388,25 @@ class ClusterMapEncoder private constructor(
                 Rect(it.x, it.y, it.right, it.bottom)
             }
             val capture = CaptureLog(source.generation, layout.view, layout.safe, map.width, map.height,
-                native != null, crop?.left ?: plan.left, crop?.top ?: plan.top, before.sceneRevision)
+                native != null, crop?.left ?: plan.left, crop?.top ?: plan.top, before.sceneRevision, cropSteps = steps)
             val probe = beginProbe(capture, sync)
             observeGrid(map, crop, lastCaptureLog != capture, probe)
-            val alignCarPlus = carPlus && source.width > source.height && HyperCarRepo.bmwId85InstrumentSession
             val placement = layout.placement(plan, source.width, source.height, fullscreenGuidance, before.routeActive, inset,
-                carPlus = alignCarPlus)
+                alignProjected = alignProjected, trimSteps = steps)
             if (lastCaptureLog != capture) {
                 lastCaptureLog = capture
-                val alignment = if (alignCarPlus) {
-                    " carPlusDpi=${source.carPlusDpi ?: "unknown"} " +
-                        layout.carPlusAlignment(plan, source.width, inset, placement, map.width, map.height, fallbackArea)
+                val alignment = if (alignProjected) {
+                    val adjusted = layout.trimmedInset(source.width, source.width - plan.width, fullscreenGuidance, inset, steps)
+                    val detail = if (carPlus) "carPlusDpi=${source.carPlusDpi ?: "unknown"}"
+                        else "guiding=$guiding markerRatio=${.5f + adjusted / (2f * source.width)}"
+                    " $detail " + layout.projectedAlignment(plan, source.width, adjusted, placement, map.width, map.height, fallbackArea)
                 } else ""
                 HyperCarRepo.log("CLUSTER: map sample card=${capture.card} area=${areaWidth}x$areaHeight " +
                     "sample=${map.width}x${map.height} nativeCrop=${capture.nativeCrop} " +
                     "source=${source.width}x${source.height} crop=(${plan.left},${plan.top},${plan.width},${plan.height}) " +
                     "fallbackCrop=${crop?.toShortString() ?: "none"} zoom=${placement.zoom} ucarInset=$inset fullscreenGuidance=$fullscreenGuidance routeActive=${before.routeActive} " +
                     "overlayAllowed=${layout.showGuidanceOverlay} bannerTop=${layout.bannerTop.toInt()} bannerHeight=${layout.bannerHeight.toInt()} " +
-                    "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms$alignment")
+                    "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms region=$region trimPct=${steps / 2f}$alignment")
             }
             return Frame(source, before.cue, map, placement, crop, before.revision, probe)
         }
@@ -420,6 +451,7 @@ class ClusterMapEncoder private constructor(
     ): ByteArray? {
         val captureAt = System.nanoTime()
         val gpu = source.gpuBridge() ?: return null
+        val floor = source.frameFloorNs
         performance.capture(System.nanoTime() - captureAt, viaGpu = true)
         val outSurface = caster.encoderSurface?.takeIf { it.isValid } ?: return null
         var composeAt = System.nanoTime()
@@ -438,6 +470,7 @@ class ClusterMapEncoder private constructor(
         var currentObs = before
         prepareOverlay(currentObs.cue, options)
         if (!sync && lastGpuSeq >= 0L &&
+            lastCaptureLog?.cropSteps == SettingsStore.instrumentCrop(source.cropRegion) &&
             gpu.mapFrameSeq() == lastGpuSeq &&
             overlays.revision == lastGpuOverlayVersion &&
             source.generation == lastGpuCardGen &&
@@ -457,10 +490,12 @@ class ClusterMapEncoder private constructor(
             prepareOverlay(currentObs.cue, options)
         }
         // A route may start or end while waiting for an otherwise static map.
+        val steps = SettingsStore.instrumentCrop(source.cropRegion)
         val fullscreenGuidance = source.hasGuidancePanel && currentObs.routeActive
         val inset = ucarInset(source, currentObs.routeActive)
-        val plan = layout.capture(source.width, source.height, fullscreenGuidance, currentObs.routeActive, inset) ?: return null
-        val placement = layout.placement(plan, source.width, source.height, fullscreenGuidance, currentObs.routeActive, inset)
+        val plan = layout.capture(source.width, source.height, fullscreenGuidance, currentObs.routeActive, inset, steps) ?: return null
+        val placement = layout.placement(plan, source.width, source.height, fullscreenGuidance, currentObs.routeActive, inset,
+            trimSteps = steps)
         val scale = placement.scale
         val visW = bounds.width / scale
         val visH = bounds.height / scale
@@ -472,7 +507,7 @@ class ClusterMapEncoder private constructor(
         val v1 = ((visTop + visH) / source.height).coerceIn(0f, 1f)
         val frameSeq = gpu.mapFrameSeq()
         val capture = CaptureLog(source.generation, bounds, layout.safe, plan.width, plan.height,
-            nativeCrop = true, cropLeft = plan.left, cropTop = plan.top, scene = currentObs.sceneRevision, gpu = true)
+            nativeCrop = true, cropLeft = plan.left, cropTop = plan.top, scene = currentObs.sceneRevision, gpu = true, cropSteps = steps)
         val probe = beginProbe(capture, sync)
         if (sync) caster.requestSyncFrame()
         val pts = System.nanoTime() / 1000
@@ -506,6 +541,7 @@ class ClusterMapEncoder private constructor(
             return null
         }
         val bytes = awaitEncoded(timeout) ?: return null
+        if (source is SelfMap && (!source.verifyGpuTask() || floor != source.frameFloorNs)) return null
         if (!source.verifySample() || mapSample(source)?.revision != currentObs.revision) return null
         lastSampleGuidance = currentObs.revision
         lastGpuSeq = frameSeq
@@ -522,7 +558,8 @@ class ClusterMapEncoder private constructor(
             HyperCarRepo.log("CLUSTER: gpu zero-copy card=${capture.card} area=${bounds.width}x${bounds.height} " +
                 "source=${source.width}x${source.height} crop=(${plan.left},${plan.top},${plan.width},${plan.height}) " +
                 "visible=($visLeft,$visTop,$visW,$visH) zoom=${placement.zoom} ucarInset=$inset safe=${layout.safe} " +
-                "fullscreenGuidance=$fullscreenGuidance routeActive=${currentObs.routeActive} overlayAllowed=${layout.showGuidanceOverlay}")
+                "fullscreenGuidance=$fullscreenGuidance routeActive=${currentObs.routeActive} overlayAllowed=${layout.showGuidanceOverlay} " +
+                "region=${source.cropRegion} trimPct=${steps / 2f}")
         }
         logProbe(probe, source, currentObs.revision, bytes.size)
         return bytes

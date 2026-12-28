@@ -1,6 +1,8 @@
 package io.github.hypercar.core
 
 import io.github.hypercar.carui.DisplayRect
+import io.github.hypercar.carui.MapProvider
+import io.github.hypercar.settings.InstrumentCrop
 import io.github.hypercar.spike.InstrumentMapCapture
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -95,17 +97,47 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
         return minOf(spare.toFloat(), phoneUCarInset(width, height, minOf(dpi ?: heightDpi, heightDpi), routeActive))
     }
 
-    private fun panelWidth(width: Int, spare: Int, fullscreenGuidance: Boolean, ucarInset: Float): Float =
-        if (ucarInset > 0f) ucarInset
-        else if (fullscreenGuidance && safe.width < view.width) minOf(spare.toFloat(), width / 4f) else 0f
+    // Marker X / actual window width at 1.0x in follow mode. Density only
+    // distinguishes the compact Baidu card from a card with full controls.
+    // Never multiply these ratios by the phone's DPI or the UI zoom.
+    fun carWithInset(width: Int, height: Int, region: InstrumentCrop, provider: MapProvider?, baiduDpi: Int?,
+                     guiding: Boolean): Float {
+        if (height <= 0 || width <= height || safe.width >= view.width) return 0f
+        val dpi = baiduDpi ?: 0
+        // Only the measured baseline depends on the app. Manual trim belongs to the layout.
+        val ratio = when (provider) {
+            MapProvider.AMAP -> when {
+                region == InstrumentCrop.Card -> .5f
+                guiding -> .627f
+                else -> .581f
+            }
+            MapProvider.BAIDU -> when {
+                dpi !in 72..960 -> .5f
+                region == InstrumentCrop.Card -> if (!guiding && width * 160L >= 1024L * dpi) .645f else .5f
+                guiding -> .590f
+                else -> .602f
+            }
+            else -> .5f
+        }
+        return (ratio - .5f) * 2f * width
+    }
+
+    // Same signed correction for GPU, native and fallback capture. Preserve
+    // the automatic sidebar when moving away from zero, including generic maps.
+    fun trimmedInset(width: Int, spare: Int, fullscreenGuidance: Boolean, base: Float, steps: Int): Float {
+        val panel = if (base > 0f) base
+            else if (fullscreenGuidance && safe.width < view.width) minOf(spare.toFloat(), width / 4f) else 0f
+        // The inset is twice the displacement of the marker from the center.
+        return panel + width * steps.coerceIn(-InstrumentCrop.LIMIT, InstrumentCrop.LIMIT) / 100f
+    }
 
     fun capture(width: Int, height: Int, fullscreenGuidance: Boolean,
-                routeActive: Boolean = fullscreenGuidance, ucarInset: Float = 0f): InstrumentMapCapture? =
+                routeActive: Boolean = fullscreenGuidance, ucarInset: Float = 0f, trimSteps: Int = 0): InstrumentMapCapture? =
         InstrumentMapCapture.plan(width, height, view.width, view.height, fillBackground = true,
             topForHeight = { cropTop(height, it, routeActive) }) { cropWidth ->
             val spare = width - cropWidth
             // Clamp the capture rectangle, never the measured anchor.
-            val panel = panelWidth(width, spare, fullscreenGuidance, ucarInset)
+            val panel = trimmedInset(width, spare, fullscreenGuidance, ucarInset, trimSteps)
             if (panel == 0f && centerX == .5f) spare / 2
             else ((width + panel) / 2f - cropWidth * centerX).roundToInt().coerceIn(0, spare)
         }
@@ -121,7 +153,7 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
 
     // Geometry only, not a measurement of the icon. Use the actual bitmap and rounded
     // fallback rectangle that drawMap receives, including non-zero viewport origins.
-    fun carPlusAlignment(plan: InstrumentMapCapture, sourceWidth: Int, inset: Float,
+    fun projectedAlignment(plan: InstrumentMapCapture, sourceWidth: Int, inset: Float,
                          fit: Placement, bitmapWidth: Int, bitmapHeight: Int, fallback: DisplayRect?): String {
         val width = fallback?.width ?: bitmapWidth
         val scale = fit.canvasScale(view, width, fallback?.height ?: bitmapHeight)
@@ -139,9 +171,9 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
      * extra uniform scale at composition, pinned vertically to the same source point. */
     fun placement(plan: InstrumentMapCapture, sourceWidth: Int, sourceHeight: Int,
                   fullscreenGuidance: Boolean, routeActive: Boolean, ucarInset: Float = 0f,
-                  carPlus: Boolean = false): Placement {
+                  alignProjected: Boolean = false, trimSteps: Int = 0): Placement {
         val base = maxOf(view.width.toFloat() / plan.width, view.height.toFloat() / plan.height)
-        val panel = panelWidth(sourceWidth, sourceWidth - plan.width, fullscreenGuidance, ucarInset)
+        val panel = trimmedInset(sourceWidth, sourceWidth - plan.width, fullscreenGuidance, ucarInset, trimSteps)
         val markerX = (sourceWidth + panel) / 2f - plan.left
         val target = centerX * view.width
         val delta = target - (view.width / 2f + (markerX - plan.width / 2f) * base)
@@ -150,9 +182,10 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
         val required = if (delta > 0) target / markerX else (view.width - target) / (plan.width - markerX)
         // Fit the distance from the marker to the right edge when panning
         // alone is insufficient. Bound magnification on remote/narrow axes.
-        // A Car+ card near 2:1 can have a centered marker and no sidebar.
+        // A projected card near 2:1 can have a centered marker and no sidebar.
         // It still needs enough zoom to reach the off-center instrument axis.
-        val maxZoom = if ((ucarInset > 0f || carPlus) && delta < 0f && plan.left + plan.width == sourceWidth) 2.3f else 1.04f
+        val pinned = if (delta < 0f) plan.left + plan.width == sourceWidth else plan.left == 0
+        val maxZoom = if (pinned && (trimSteps != 0 || delta < 0f && (ucarInset > 0f || alignProjected))) 2.3f else 1.04f
         val zoom = (required / base).coerceIn(1f, maxZoom)
         val scale = base * zoom
         val limit = ((plan.width * scale - view.width) / 2f).coerceAtLeast(0f)
@@ -161,7 +194,7 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
         val panelY = if (routeActive) .72f else .70f
         val anchorY = when {
             ucarInset <= 0f -> compactY
-            carPlus -> compactY + (panelY - compactY) * (ucarInset / (sourceHeight * .5f)).coerceIn(0f, 1f)
+            alignProjected -> compactY + (panelY - compactY) * (ucarInset / (sourceHeight * .5f)).coerceIn(0f, 1f)
             else -> panelY
         }
         val markerY = sourceHeight * anchorY - plan.top

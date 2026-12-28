@@ -78,18 +78,32 @@ fn stats_for(body: &[u8], stream_id: u64, expected_type: i64, display: Option<&s
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct FeedbackTarget {
+    rtsp: u64,
     stream_id: u64,
     writes: Weak<AtomicU64>,
     projection_trace: Option<u64>,
+    aibox_after_picture: bool,
 }
 
 impl FeedbackTarget {
+    pub(crate) fn matches(&self, p: &Pipeline) -> bool {
+        p.control_trace_id == Some(self.rtsp) &&
+            self.writes.ptr_eq(&p.main_video_writes) && self.writes.strong_count() != 0 &&
+            self.projection_trace == p.main_video_projection_trace &&
+            self.aibox_after_picture == Self::after_picture(p) &&
+            p.video_tcp.as_ref().is_some_and(|tcp| tcp.connection_id == self.stream_id)
+    }
+
+    fn after_picture(p: &Pipeline) -> bool {
+        p.aibox.is_some() && p.main_video_writes.upgrade().is_some_and(|w| w.load(Ordering::Relaxed) > 0)
+    }
+
     pub(crate) fn current(p: &Pipeline, rtsp: u64) -> Option<Self> {
         if p.control_trace_id != Some(rtsp) || p.main_video_writes.strong_count() == 0 { return None; }
-        Some(Self { stream_id: p.video_tcp.as_ref()?.connection_id, writes: p.main_video_writes.clone(),
-            projection_trace: p.main_video_projection_trace })
+        Some(Self { rtsp, stream_id: p.video_tcp.as_ref()?.connection_id, writes: p.main_video_writes.clone(),
+            projection_trace: p.main_video_projection_trace, aibox_after_picture: Self::after_picture(p) })
     }
 }
 
@@ -120,7 +134,7 @@ impl InstrumentTarget {
 
 #[derive(Default)]
 pub(crate) struct FeedbackTrace {
-    last: Option<(Weak<AtomicU64>, u64, u64, Option<u64>)>,
+    last: Option<(FeedbackTarget, u64, u64)>,
     last_instrument: Option<(Weak<InstrumentTarget>, u64)>,
     last_metrics: Option<(Weak<InstrumentTarget>, u64)>,
 }
@@ -160,23 +174,36 @@ impl FeedbackTrace {
 
     pub(crate) fn observe(&mut self, pipeline: &Mutex<Pipeline>, requested: &FeedbackTarget,
         rtsp: u64, cseq: i32, body: &[u8], now_ms: u64) -> Option<String> {
-        let last = self.last.as_ref().filter(|(writes, _, _, _)| writes.ptr_eq(&requested.writes));
-        let window_ms = last.map(|(_, then, _, _)| now_ms.saturating_sub(*then));
-        let last_projection = last.and_then(|(_, _, _, trace)| *trace);
+        // The first poll after AIBox writes a picture must not be throttled
+        // by a poll made while it was only sending keepAlives.
+        if requested.rtsp != rtsp { return None; }
+        let last = self.last.as_ref().filter(|(target, _, _)| target.rtsp == rtsp && target.writes.ptr_eq(&requested.writes)
+            && target.aibox_after_picture == requested.aibox_after_picture);
+        let window_ms = last.map(|(_, then, _)| now_ms.saturating_sub(*then));
+        let last_projection = last.and_then(|(target, _, _)| target.projection_trace);
         let new_projection = requested.projection_trace.is_some() && requested.projection_trace != last_projection;
         if !new_projection && window_ms.is_some_and(|elapsed| elapsed < 10_000) { return None; }
-        let (generation, frames, tcp) = {
+        let (generation, frames, tcp, aibox) = {
             let p = pipeline.lock();
             if p.control_trace_id != Some(rtsp) || !p.main_video_writes.ptr_eq(&requested.writes) { return None; }
             // A reply to a pre-switch request cannot be attributed to the new page.
             if p.main_video_projection_trace != requested.projection_trace { return None; }
             let tcp = p.video_tcp.as_ref().filter(|s| s.connection_id == requested.stream_id)?;
-            (p.generation, requested.writes.upgrade()?.load(Ordering::Relaxed), tcp.clone())
+            (p.generation, requested.writes.upgrade()?.load(Ordering::Relaxed), tcp.clone(), p.aibox.is_some())
         };
-        let fps = last.zip(window_ms.filter(|ms| *ms > 0)).and_then(|((_, _, previous, _), ms)|
+        let fps = last.zip(window_ms.filter(|ms| *ms > 0)).and_then(|((_, _, previous), ms)|
             frames.checked_sub(*previous).map(|delta| format!("{:.1}", delta as f64 * 1000.0 / ms as f64)));
-        self.last = Some((requested.writes.clone(), now_ms, frames, requested.projection_trace));
         let receiver = receiver_stats(body, requested.stream_id);
+        if aibox {
+            // Parse outside the pipeline lock. A late reply cannot describe
+            // a replacement sender, including one reusing the numeric ID.
+            let mut p = pipeline.lock();
+            if p.control_trace_id != Some(rtsp) || !requested.matches(&p) { return None; }
+            if let Some(diag) = &mut p.aibox {
+                diag.feedback = Some((requested.clone(), receiver.state, receiver.rfps));
+            }
+        }
+        self.last = Some((requested.clone(), now_ms, frames));
         fn field(v: Option<impl std::fmt::Display>) -> String {
             v.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())
         }
@@ -380,6 +407,49 @@ mod tests {
         p.main_video_writes = Arc::downgrade(&writer);
         p.video_tcp = Some(TcpSnapshot { connection_id:id, acked_bytes:acked, ..Default::default() });
         writer
+    }
+
+    #[test]
+    fn aibox_diagnostics_separate_grant_source_tcp_and_receiver_evidence() {
+        let mut p = Pipeline::new();
+        p.control_trace_id = Some(12);
+        p.screen_owned = Some(false);
+        let writer = install(&mut p, 42, 0, None);
+        assert!(!p.summary().contains("AIBox["));
+        p.aibox = Some(crate::pipeline::AiBoxDiagnostics { hint: "ack", feedback: None });
+        assert!(p.summary().contains("AIBox[stage=waiting_screen_owner hint=ack"));
+        p.screen_owned = Some(true);
+        assert!(p.summary().contains("stage=waiting_source"));
+        p.video_source_units = 1;
+        assert!(p.summary().contains("stage=waiting_first_write"));
+        let pipeline = Mutex::new(p);
+        let mut trace = FeedbackTrace::default();
+        let before = FeedbackTarget::current(&pipeline.lock(), 12).unwrap();
+        let no_stats = bplist::encode(&Value::dict(vec![]));
+        trace.observe(&pipeline, &before, 12, 0, &no_stats, 500).unwrap();
+        writer.store(5, Ordering::Relaxed);
+        assert!(pipeline.lock().summary().contains("feedback=pending"));
+        let request = FeedbackTarget::current(&pipeline.lock(), 12).unwrap();
+        trace.observe(&pipeline, &request, 12, 1, &no_stats, 1000).unwrap();
+        let line = pipeline.lock().summary();
+        assert!(line.contains("stage=sent_display_unconfirmed") && line.contains("receiver_display=unknown"));
+        assert!(line.contains("feedback=missing_dictionary receiver_fps=unknown"));
+        let body = feedback(vec![(Value::str("42"), Value::dict(vec![
+            ("stty", Value::int(110)), ("rfps", Value::int(0)),
+        ]))]);
+        trace.observe(&pipeline, &request, 12, 2, &body, 11000).unwrap();
+        assert!(pipeline.lock().summary().contains("feedback=matched receiver_fps=0.0"));
+        pipeline.lock().main_video_projection_trace = Some(7);
+        assert!(pipeline.lock().summary().contains("feedback=pending"));
+        let current = FeedbackTarget::current(&pipeline.lock(), 12).unwrap();
+        trace.observe(&pipeline, &current, 12, 3, &body, 12000).unwrap();
+        pipeline.lock().control_trace_id = Some(13);
+        assert!(pipeline.lock().summary().contains("feedback=pending"));
+        assert!(trace.observe(&pipeline, &current, 13, 4, &body, 23000).is_none());
+        pipeline.lock().control_trace_id = Some(12);
+        let _replacement = install(&mut pipeline.lock(), 42, 0, None);
+        assert!(trace.observe(&pipeline, &current, 12, 4, &body, 23000).is_none());
+        assert!(pipeline.lock().summary().contains("feedback=pending receiver_fps=unknown"));
     }
 
     #[test]

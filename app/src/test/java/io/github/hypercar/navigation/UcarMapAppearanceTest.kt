@@ -1,6 +1,6 @@
 package io.github.hypercar.navigation
 
-import io.github.hypercar.carui.BaiduMapAccess
+import io.github.hypercar.carui.MapTaskAccess
 import io.github.hypercar.carui.CarThemeMode
 import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.carui.ReceiverUiStore
@@ -64,7 +64,7 @@ class UcarMapAppearanceTest {
     }
 
     @Test fun baiduNeedsTheCurrentConfirmedNativeTaskEvenWhenAnOldReadFinishesLate() = runTest {
-        val access = BaiduMapAccess { current }
+        val access = MapTaskAccess { current }
         fun allowed() = MapProvider.BAIDU.acceptsUcarNight(true, access)
         assertFalse(allowed())
         access.confirm()
@@ -91,15 +91,15 @@ class UcarMapAppearanceTest {
         original = "2"
         ui.handle("mapAppearanceUpdate", """{"night":true}""")
         val previous = ui.state.value.session
-        var attached: BaiduMapAccess? = null
-        fun attach(): BaiduMapAccess {
-            lateinit var access: BaiduMapAccess
-            access = BaiduMapAccess { attached === access }
+        var attached: MapTaskAccess? = null
+        fun attach(): MapTaskAccess {
+            lateinit var access: MapTaskAccess
+            access = MapTaskAccess { attached === access }
             attached = access
             access.confirm()
             return access
         }
-        suspend fun send(access: BaiduMapAccess, session: Long = ui.state.value.session) =
+        suspend fun send(access: MapTaskAccess, session: Long = ui.state.value.session) =
             state.sync(session, ui.state.value, current = { MapProvider.BAIDU.acceptsUcarNight(true, access) },
                 bindingKey = access, readCurrent = { Result.success(original) },
                 writeValue = { writes.add(it); original = it; ShellMutation.Succeeded })
