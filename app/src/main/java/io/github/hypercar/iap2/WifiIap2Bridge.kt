@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.bluetooth.CarPbapStatus
 import io.github.hypercar.core.RustCoreBridge
+import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.session.HyperCarRepo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -127,7 +128,9 @@ object WifiIap2Bridge {
     }
 
     @Synchronized private fun publishWheelSpeed(worker: Worker, speed: Iap2WheelSpeed?) {
-        if (active === worker && !worker.closed) liveWheelSpeed.value = speed
+        if (active !== worker || worker.closed) return
+        liveWheelSpeed.value = speed
+        worker.publishCcncWheel(speed)
     }
 
     @Synchronized private fun clearVehicle(worker: Worker) {
@@ -136,6 +139,7 @@ object WifiIap2Bridge {
         liveVehicleLocation.value = null
         RustCoreBridge.nativePublishCarWithGps(worker.id, null)
         liveWheelSpeed.value = null
+        worker.publishCcncWheel(null)
     }
 
     private sealed interface Input {
@@ -147,6 +151,13 @@ object WifiIap2Bridge {
     private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String,
         confirmedToyotaRoute: Boolean, deviceUuidProfileId: String, sendTransportIdentifier: Boolean, private val bluetoothReceiver: String?,
         private val bluetoothReceiverCurrent: () -> Boolean, val projectionOwner: Long?) {
+        private val ccnc = profileId == HeadUnitProfiles.HYUNDAI_CCNC_ID
+
+        fun publishCcncWheel(speed: Iap2WheelSpeed?) {
+            if (ccnc) RustCoreBridge.nativeCcncWheel(id, protocol.outputGeneration, speed?.gear?.code ?: 0,
+                speed?.metersPerSecond ?: 0.0, speed?.receivedAtMillis ?: 0L)
+        }
+
         private class Output(val bytes: ByteArray, val trace: Iap2LinkEngine.HudFrame?, val ticket: Long,
             val hudFirst: Boolean, val firstWriteDeadline: Long, val liveFirst: Boolean, val hudReplay: HudReplayFrame?,
             val laneAuthority: HudLaneAuthority?)

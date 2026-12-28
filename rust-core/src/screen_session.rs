@@ -116,6 +116,11 @@ impl ScreenSession {
             airplay::build_screen_setup_with_latency(conn_id,&self.uuid,75)
         } else { airplay::build_screen_setup(conn_id,&self.uuid) };
         let response=self.control.screen_setup(&body).await?;
+        self.finish_screen_setup(conn_id, response, current)
+    }
+
+    pub(crate) fn finish_screen_setup(&self, conn_id: i64, response: crate::rtsp::RtspMessage,
+        current: impl FnOnce() -> bool) -> Result<ScreenSender, String> {
         if response.status()!=200 { return Err(format!("屏幕 SETUP 被拒 {}",response.first_line)); }
         crate::resource_trace::validate_ack("SCREEN_SETUP", &response)?;
         let root=bplist::parse_rtsp(&response.body).map_err(|e|format!("屏幕 SETUP 解析失败 {e}"))?;

@@ -7,6 +7,8 @@ use crate::{bplist::{self, Value}, modes::Modes, screen_session::{GrantedTranspo
 
 const ID9_UI_REBUILD_MIN_AGE: Duration = Duration::from_secs(2);
 const ID9_UI_REBUILD_MIN_GAP: Duration = Duration::from_secs(1);
+const CCNC_RETURN_DEBOUNCE: Duration = Duration::from_millis(350);
+const CCNC_GEAR_RECHECK: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug)]
 struct Id9BootstrapUiRecovery {
@@ -30,6 +32,8 @@ pub(crate) struct ResourceStream {
     aibox_pending: Option<Box<crate::screen::ScreenSender>>,
     aibox_session: std::sync::Weak<ScreenSession>,
     ccnc_manual_take_pending: bool,
+    // Keep the old stream identity until the receiver accepts the video-only TEARDOWN.
+    ccnc_retiring: Option<u64>,
     pub(crate) installed: Option<GrantedTransport>,
     auto_retry_revision: Option<u64>,
     id9_ui_recovery: Option<Id9BootstrapUiRecovery>,
@@ -45,7 +49,8 @@ impl ScreenSession {
         let mut pipeline = self.params.pipeline.lock();
         // A duplicate requestUI may time out after the first grant has already
         // installed the sender. Only the socket writer can invalidate this TCP.
-        if self.params.is_zhiduojing_aibox() && pipeline.video_tcp.is_some() {
+        if (self.params.is_zhiduojing_aibox() || self.params.ccnc_session(self.software_receiver, self.shared.is_some()))
+            && pipeline.video_tcp.is_some() {
             return;
         }
         pipeline.video_stream = "FAILED".into();
@@ -108,7 +113,7 @@ impl ScreenSession {
                         && state.installed.is_some_and(|s| s.connection_id == transport.connection_id));
                 if self.activated.load(Ordering::Acquire) && self.session_is_live()
                     && installed_matches && state.auto_retry_revision != Some(revision)
-                    && modes.lock().can_open_main(revision)
+                    && { let m = modes.lock(); m.can_open_main(revision) && m.ccnc_return().is_none() }
                 {
                     // A replacement that immediately fails must not create an autonomous loop.
                     // Explicit receiver/UI reconciliation stays available after this attempt.
@@ -116,7 +121,7 @@ impl ScreenSession {
                     crate::emit_log(&format!("SCREEN-LIFECYCLE: main TCP failed; one screen-only retry revision={revision} connId={}", transport.connection_id));
                     let result = async {
                         self.release_resource_stream(&mut state).await?;
-                        if self.session_is_live() && modes.lock().can_open_main(revision) {
+                        if self.session_is_live() && { let m = modes.lock(); m.can_open_main(revision) && m.ccnc_return().is_none() } {
                             self.establish_resource_stream(&mut state, modes, revision, true).await?;
                         }
                         Ok::<(),String>(())
@@ -426,6 +431,92 @@ impl ScreenSession {
         streams
     }
 
+    pub(crate) fn ccnc_resume_deadline(&self, modes: &Mutex<Modes>) -> Option<(u64, tokio::time::Instant)> {
+        if !self.params.ccnc_session(self.software_receiver, self.shared.is_some())
+            || !self.activated.load(Ordering::Acquire) || !self.session_is_live() { return None; }
+        modes.lock().ccnc_return().map(|(grant, since)| (grant, since + CCNC_RETURN_DEBOUNCE))
+    }
+
+    // One step only. The feedback worker services audio and newer grants between
+    // checks. A newer borrow invalidates the timer even during Pause/TEARDOWN.
+    pub(crate) async fn resume_ccnc_return(&self, modes: &Arc<Mutex<Modes>>, grant: u64)
+        -> Result<Option<tokio::time::Instant>, String> {
+        let current = || self.ccnc_resume_deadline(modes).filter(|(g, _)| *g == grant);
+        let Some((_, deadline)) = current() else { return Ok(None); };
+        if tokio::time::Instant::now() < deadline { return Ok(Some(deadline)); }
+        let blocked = || crate::wifi_iap2::ccnc_parking_blocked(self.wifi_iap_id);
+        let recheck = || Some(tokio::time::Instant::now() + CCNC_GEAR_RECHECK);
+        if blocked() { return Ok(recheck()); }
+        let mut state = self.resource_state.lock().await;
+        if current().is_none() { return Ok(None); }
+        if blocked() { return Ok(recheck()); }
+        if state.negotiated {
+            if let Some(old) = state.installed {
+                state.ccnc_retiring = Some(old.connection_id);
+            }
+            crate::emit_log(&format!("HYUNDAI-CCNC: parking clear grant={grant} old={:?}; retire type 110 only", state.ccnc_retiring));
+            self.release_resource_stream(&mut state).await?;
+        }
+        if current().is_none() { return Ok(None); }
+        if blocked() { return Ok(recheck()); }
+        let installed = self.setup_ccnc_return(&mut state, modes, grant).await?;
+        if !installed && current().is_some() { return Ok(recheck()); }
+        Ok(None)
+    }
+
+    async fn setup_ccnc_return(&self, state: &mut ResourceStream, modes: &Arc<Mutex<Modes>>, grant: u64)
+        -> Result<bool, String> {
+        // The control writer can be busy long after the old stream's TEARDOWN.
+        // Only a SETUP that actually started writing can need targeted cleanup.
+        let id = crate::airplay::random_positive_i64();
+        let body = crate::airplay::build_screen_setup(id, &self.uuid);
+        let valid = |live: &Modes| live.ccnc_return().is_some_and(|(revision, since)|
+            revision == grant && since.elapsed() >= CCNC_RETURN_DEBOUNCE);
+        let response = {
+            let allocation = Mutex::new(&mut *state);
+            let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
+                let live = modes.lock();
+                if !valid(&live) { return None; }
+                // Same lock order as navigation feedback: modes -> shutdown -> RTSP -> pending.
+                let authorized = || self.control.without_pending_mode_change(|| {
+                    crate::wifi_iap2::while_ccnc_parking_clear(self.wifi_iap_id, write)
+                }).flatten();
+                let result = self.shutdown.while_running(|| self.control.while_session_live(authorized))??;
+                if matches!(result, Some(Ok(n)) if n > 0) {
+                    let mut stream = allocation.lock();
+                    stream.negotiated = true;
+                    stream.ccnc_retiring = Some(id as u64);
+                }
+                result
+            };
+            self.control.request_plist_while("SETUP", self.control.absolute_session_uri().unwrap_or("/"),
+                &body, crate::rtsp::RtspChannel::SCREEN_SETUP_TIMEOUT, Some(&check)).await
+        };
+        if matches!(response, Err(crate::rtsp::RequestError::Withdrawn)) {
+            crate::emit_log(&format!("HYUNDAI-CCNC: parking SETUP withdrawn before write grant={grant}"));
+            return Ok(false);
+        }
+        // Remember a cancellation across the cleanup ACK. Gear can change back
+        // while TEARDOWN is in flight, in which case the timer must resume.
+        let mut retired = false;
+        let sender = response.map_err(|e| e.to_string()).and_then(|reply| self.finish_screen_setup(id, reply, || {
+            retired = !self.session_is_live() || !valid(&modes.lock())
+                || crate::wifi_iap2::ccnc_parking_blocked(self.wifi_iap_id);
+            !retired
+        }));
+        let sender = match sender {
+            Ok(sender) => sender,
+            Err(error) => {
+                if state.negotiated && self.session_is_live() { self.release_resource_stream(state).await?; }
+                if retired || !valid(&modes.lock()) { return Ok(false); }
+                return Err(error);
+            }
+        };
+        state.ccnc_retiring = None;
+        self.params.pipeline.lock().video_stream = "REBUILDING".into();
+        self.install_resource_sender(state, modes, grant, sender).await
+    }
+
     async fn release_resource_stream(&self, state: &mut ResourceStream) -> Result<(), String> {
         // Even if Pause fails, the parked sender is already gone. Retire only its own trace.
         let pending = state.aibox_pending.is_some();
@@ -443,13 +534,16 @@ impl ScreenSession {
         // Shutdown includes every still-negotiated stream in its own final TEARDOWN.
         if !self.session_is_live() { return Ok(()); }
         if state.negotiated {
-            let body = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
-                ("type", Value::int(110)), ("uuid", Value::str(&self.uuid)),
-            ])]))]));
+            let mut fields = vec![("type", Value::int(110)), ("uuid", Value::str(&self.uuid))];
+            if let Some(id) = state.ccnc_retiring {
+                fields.push(("streamConnectionID", Value::int(id as i64)));
+            }
+            let body = bplist::encode(&Value::dict(vec![("streams", Value::array(vec![Value::dict(fields)]))]));
             self.control.udp_media.set(110, false);
             let response = self.control.request("TEARDOWN", "/", &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await?;
             crate::emit_log(&format!("SCREEN-LIFECYCLE: screen-only TEARDOWN status={}; audio/control retained", response.status()));
-            validate_screen_teardown(&response, &self.uuid)?;
+            validate_screen_teardown(&response, &self.uuid, state.ccnc_retiring)?;
+            state.ccnc_retiring = None;
             state.negotiated = false;
         }
         Ok(())
@@ -482,7 +576,7 @@ impl ScreenSession {
                             && state.installed.is_some_and(|stream| stream.revision == grant) {
                             return Ok(());
                         }
-                        self.params.ccnc_startup() && m.screen_owned() && !state.negotiated
+                        self.params.ccnc_startup() && m.main_video_allowed() && !state.negotiated
                     } else { false }
                 };
                 if open && self.establish_resource_stream(&mut state, modes, grant, false).await?
@@ -593,7 +687,7 @@ impl ScreenSession {
                     let result = self.control.send_live_modes(modes, &declaration, Duration::from_secs(3),
                         Some("hyundai_ccnc_manual")).await;
                     let live = modes.lock();
-                    self.owned.store(live.screen_owned(), Ordering::Release);
+                    self.owned.store(live.main_video_allowed(), Ordering::Release);
                     self.params.pipeline.lock().screen_owned = Some(live.screen_owned());
                     result
                 } else {
@@ -639,7 +733,16 @@ impl ScreenSession {
                     self.control.confirm_receiver_audio_return(modes, epoch);
                 }
             }
-            if modes.lock().screen_grant_generation() != revision { continue; }
+            {
+                let live = modes.lock();
+                if live.screen_grant_generation() != revision { continue; }
+                if live.ccnc_return().is_some() {
+                    self.owned.store(false, Ordering::Release);
+                    let mut pipeline = self.params.pipeline.lock();
+                    if pipeline.video_stream != "FAILED" { pipeline.video_stream = "WAIT_OWNERSHIP".into(); }
+                    return Ok(());
+                }
+            }
             let failed = self.params.pipeline.lock().video_stream == "FAILED";
             // A failed modes reply doesn't invalidate the socket. Only a failed
             // keepAlive removes the pending sender before a subsequent grant.
@@ -661,7 +764,7 @@ impl ScreenSession {
                 && self.should_rebuild_id9_bootstrap_screen(&mut state, revision, transport, pending_ui.take());
             if state.negotiated && (!can_open || state.installed.map(|s|s.revision) != Some(transport) || failed || id9_ui_rebuild) {
                 // #497 / #531: the pump retains its TCP and gates every picture
-                // against live ownership. Only a failed transport needs another SETUP.
+                // against live ownership. ccNC camera returns are handled above.
                 let retained = self.params.ccnc_startup() || self.params.is_zhiduojing_aibox();
                 if retained && self.shared.is_some() && !failed && state.installed.is_some() {
                     let label = if self.params.is_zhiduojing_aibox() { "AIBox" } else { "ccNC" };
@@ -770,6 +873,9 @@ impl ScreenSession {
                 state.aibox_pending = Some(sender);
                 return Ok(false);
             }
+            if self.params.ccnc_session(self.software_receiver, self.shared.is_some()) {
+                state.ccnc_retiring = sender.connection_id();
+            }
             drop(sender);
             if self.session_is_live() { self.release_resource_stream(state).await?; }
             return Ok(false);
@@ -783,7 +889,7 @@ impl ScreenSession {
     }
 }
 
-fn validate_screen_teardown(reply: &crate::rtsp::RtspMessage, uuid: &str) -> Result<(), String> {
+fn validate_screen_teardown(reply: &crate::rtsp::RtspMessage, uuid: &str, retiring: Option<u64>) -> Result<(), String> {
     const STAGE: &str = "SCREEN_TEARDOWN";
     crate::resource_trace::validate_ack(STAGE, reply)?;
     if reply.body.is_empty() { return Ok(()); }
@@ -794,6 +900,7 @@ fn validate_screen_teardown(reply: &crate::rtsp::RtspMessage, uuid: &str) -> Res
             if stream.as_dict().is_none()
                 || stream.get("type").is_some_and(|value| value.as_int() != Some(110))
                 || stream.get("uuid").is_some_and(|value| value.as_str() != Some(uuid))
+                || retiring.is_some_and(|id| stream.get("streamConnectionID").is_some_and(|v| v.as_int() != Some(id as i64)))
                 || stream.get("status").is_some_and(|value| value.as_int() != Some(0)) {
                 return Err(format!("{STAGE} rejected stream or identity mismatch"));
             }
@@ -899,7 +1006,7 @@ pub(crate) mod tests {
             let awaiting_grant = modes.m2pro_transport() && !modes.screen_owned();
             f(&mut modes);
             if awaiting_grant { crate::screen::m2pro_screen_returned(&self.session.params.pipeline, &mut modes, self.session.m2pro_first_request.is_some()); }
-            self.session.owned.store(modes.screen_owned(),Ordering::Release);
+            self.session.owned.store(modes.screen_owned() && modes.ccnc_return().is_none(),Ordering::Release);
         }
         async fn modes_reply(&mut self,owner:i64) {
             self.modes_reply_with_audio(owner, 1).await;
@@ -1485,8 +1592,7 @@ pub(crate) mod tests {
         assert!(!f.modes.lock().audio_owned());
     }
 
-    #[tokio::test]
-    async fn ccnc_reverse_camera_borrow_and_return_reuses_same_type110_tcp_and_nonce() {
+    async fn ccnc_with_live_screen() -> (Fixture, TcpStream, u64) {
         let mut f = ccnc_fixture().await;
         f.session.params.pipeline.lock().control_trace_id = Some(f.session.control.trace_id());
         let (session, modes) = (f.session.clone(), f.modes.clone());
@@ -1500,8 +1606,215 @@ pub(crate) mod tests {
         f.modes_reply_with_audio(2, 2).await;
         f.modes_reply_with_audio(1, 2).await;
         let setup = read(&mut f.car).await;
-        let (mut video, conn_id) = f.setup_reply(&setup).await;
+        let (video, conn_id) = f.setup_reply(&setup).await;
         task.await.unwrap();
+        (f, video, conn_id)
+    }
+
+    #[tokio::test]
+    async fn ccnc_camera_return_gates_old_pictures_and_rebuilds_only_video_once() {
+        let (mut f, mut old, old_id) = ccnc_with_live_screen().await;
+        let feedback = crate::airplay::screen_feedback_for_test(f.session.clone(), f.modes.clone());
+        let control_id = f.session.control.trace_id();
+        f.video_frame(&mut old, old_id).await;
+        f.update(|m| borrow(m, 1000));
+        crate::screen::retained_screen_changed(&f.session.params.pipeline, control_id, false,
+            f.modes.lock().screen_grant_generation());
+        feedback();
+        f.modes_reply_with_audio(2, 2).await;
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, old_id);
+        f.update(end_parking);
+        let (grant, deadline) = f.session.ccnc_resume_deadline(&f.modes).unwrap();
+        assert!(!f.session.owned.load(Ordering::Acquire));
+        feedback();
+        f.modes_reply_with_audio(1, 2).await;
+        // A duplicate release must neither extend the deadline nor hold up feedback.
+        f.update(end_parking);
+        assert_eq!(f.session.ccnc_resume_deadline(&f.modes), Some((grant, deadline)));
+        feedback();
+        f.modes_reply_with_audio(1, 2).await;
+        f.source.send(SourceEvent::h264(2500, vec![0,0,0,1,0x65,0x22])).unwrap();
+        let teardown = read(&mut f.car).await;
+        assert!(tokio::time::Instant::now() >= deadline);
+        assert!(teardown.first_line.starts_with("TEARDOWN "));
+        let body = bplist::parse(&teardown.body).unwrap();
+        let streams = body.get("streams").unwrap().as_array().unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].get("type").and_then(Value::as_int), Some(110));
+        assert_eq!(streams[0].get("streamConnectionID").and_then(Value::as_int), Some(old_id as i64));
+        // The old socket can still carry its normal empty opcode 2 keep-alives.
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), old.read_to_end(&mut wire)).await.unwrap().unwrap();
+        let mut keepalive = [0u8; 128];
+        keepalive[4] = 2;
+        assert_eq!(wire, keepalive.repeat(wire.len() / 128));
+        // Hold the video reply. A duplicate return gets modes feedback on the
+        // same channel without waiting for it or initiating another rebuild.
+        f.update(end_parking);
+        feedback();
+        f.modes_reply_with_audio(1, 2).await;
+        reply(&mut f.car, &teardown, 200, &[]).await;
+        let setup = read(&mut f.car).await;
+        assert!(!f.session.owned.load(Ordering::Acquire));
+        let (mut new, new_id) = f.setup_reply(&setup).await;
+        assert_ne!(old_id, new_id);
+        // The resource lock is released only after the video pump accepted installation.
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, new_id);
+        assert!(f.session.owned.load(Ordering::Acquire));
+        f.video_frame(&mut new, new_id).await;
+        f.update(end_parking);
+        feedback();
+        f.modes_reply_with_audio(1, 2).await;
+        assert_eq!(f.session.control.trace_id(), control_id);
+        assert!(f.session.params.pipeline.lock().audio_ready);
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 1);
+        assert!(f.session.ccnc_resume_deadline(&f.modes).is_none());
+        assert!(f.session.resume_ccnc_return(&f.modes, grant).await.unwrap().is_none());
+        // A failed ACK for duplicate feedback cannot turn a live new TCP into a failed one.
+        f.session.note_reconcile_failure();
+        assert_ne!(f.session.params.pipeline.lock().video_stream, "FAILED");
+        let duplicate = f.reconcile();
+        f.modes_reply_with_audio(1, 2).await;
+        duplicate.await.unwrap().unwrap();
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, new_id);
+    }
+
+    #[tokio::test]
+    async fn ccnc_low_speed_wait_leaves_feedback_and_control_available() {
+        use crate::wifi_iap2::{tests::{OUTPUT_TEST_LOCK, set_handoff_session}, update_ccnc_wheel};
+        const LINK: u64 = 559;
+        let (mut f, _video, old_id) = ccnc_with_live_screen().await;
+        let _exclusive = OUTPUT_TEST_LOCK.lock();
+        struct ClearLink;
+        impl Drop for ClearLink {
+            fn drop(&mut self) { set_handoff_session(0); }
+        }
+        let _clear = ClearLink;
+        set_handoff_session(LINK);
+        Arc::get_mut(&mut f.session).unwrap().wifi_iap_id = LINK;
+        f.session.params.pipeline.lock().wifi_id = LINK;
+        let feedback = crate::airplay::screen_feedback_for_test(f.session.clone(), f.modes.clone());
+        f.update(|m| borrow(m, 1000));
+        f.update(end_parking);
+        let (grant, deadline) = f.session.ccnc_resume_deadline(&f.modes).unwrap();
+        // The host monotonic time base starts at the first timing call.
+        let now = || (crate::timing::monotonic_nanos() / 1_000_000).max(1) as i64;
+        update_ccnc_wheel(LINK, 0, b'D'.into(), 1.0, now());
+        feedback();
+        f.modes_reply_with_audio(1, 2).await;
+        tokio::time::sleep_until(deadline + Duration::from_millis(10)).await;
+        assert!(f.session.resume_ccnc_return(&f.modes, grant).await.unwrap().is_some());
+        feedback();
+        f.modes_reply_with_audio(1, 2).await;
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, old_id);
+        assert!(!f.session.owned.load(Ordering::Acquire));
+        update_ccnc_wheel(LINK, 0, b'P'.into(), 0.0, now());
+        f.teardown_reply().await;
+        let setup = read(&mut f.car).await;
+        let (_new, new_id) = f.setup_reply(&setup).await;
+        assert_ne!(old_id, new_id);
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, new_id);
+    }
+
+    #[tokio::test]
+    async fn ccnc_queued_setup_rechecks_borrow_and_gear_before_first_byte() {
+        use crate::wifi_iap2::{tests::{OUTPUT_TEST_LOCK, set_handoff_session}, update_ccnc_wheel};
+        const LINK: u64 = 1559;
+        let mut f = ccnc_fixture().await;
+        let _exclusive = OUTPUT_TEST_LOCK.lock();
+        struct ClearLink;
+        impl Drop for ClearLink {
+            fn drop(&mut self) { set_handoff_session(0); }
+        }
+        let _clear = ClearLink;
+        set_handoff_session(LINK);
+        Arc::get_mut(&mut f.session).unwrap().wifi_iap_id = LINK;
+        f.session.activated.store(true, Ordering::Release);
+        // Model a completed old TEARDOWN: no negotiated transport, replacement pending.
+        f.update(|m| {
+            assert!(m.claim_ccnc_screen().is_some());
+            m.ccnc_video_installed();
+            borrow(m, 1000);
+            end_parking(m);
+        });
+        let _ = crate::timing::monotonic_nanos();
+        let (grant, deadline) = f.session.ccnc_resume_deadline(&f.modes).unwrap();
+        tokio::time::sleep_until(deadline).await;
+        for reborrow in [false, true] {
+            let writer = f.session.control.hold_writer_for_test().await;
+            let before = f.session.control.last_cseq_for_test();
+            let pending = f.session.resume_ccnc_return(&f.modes, grant);
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("expected queued SETUP"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert_eq!(f.session.control.last_cseq_for_test(), before + 1);
+            if reborrow {
+                f.update(|m| borrow(m, 1000));
+            } else {
+                let now = (crate::timing::monotonic_nanos() / 1_000_000) as i64;
+                update_ccnc_wheel(LINK, 0, b'N'.into(), 0.3, now);
+            }
+            drop(writer);
+            assert_eq!(pending.await.unwrap().is_some(), !reborrow);
+            assert_eq!(f.session.control.last_cseq_for_test(), before + 1, "no cleanup of unsent SETUP");
+            assert!(!f.session.resource_state.lock().await.negotiated);
+            assert!(!f.session.owned.load(Ordering::Acquire));
+            update_ccnc_wheel(LINK, 0, 0, 0.0, 0);
+        }
+        assert!(matches!(f.car.try_read(&mut [0; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[tokio::test]
+    async fn ccnc_reborrow_cancels_old_timer_and_late_teardown_cannot_open_a_new_grant() {
+        let (mut f, _video, _) = ccnc_with_live_screen().await;
+        tokio::time::pause();
+        f.update(|m| borrow(m, 1000));
+        f.update(end_parking);
+        let (first, deadline) = f.session.ccnc_resume_deadline(&f.modes).unwrap();
+        tokio::time::advance(Duration::from_millis(349)).await;
+        assert_eq!(f.session.resume_ccnc_return(&f.modes, first).await.unwrap(), Some(deadline));
+        f.update(|m| borrow(m, 1000));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(f.session.resume_ccnc_return(&f.modes, first).await.unwrap().is_none());
+        f.update(end_parking);
+        let (second, _) = f.session.ccnc_resume_deadline(&f.modes).unwrap();
+        assert_ne!(first, second);
+        tokio::time::advance(Duration::from_millis(350)).await;
+        tokio::time::resume();
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let retiring = tokio::spawn(async move { session.resume_ccnc_return(&modes, second).await });
+        let teardown = read(&mut f.car).await;
+        assert!(teardown.first_line.starts_with("TEARDOWN "));
+        f.update(|m| borrow(m, 1000));
+        f.update(end_parking);
+        reply(&mut f.car, &teardown, 200, &[]).await;
+        assert!(retiring.await.unwrap().unwrap().is_none());
+        assert!(!f.session.owned.load(Ordering::Acquire));
+        assert!(!f.session.resource_state.lock().await.negotiated);
+        let (third, deadline) = f.session.ccnc_resume_deadline(&f.modes).unwrap();
+        assert_ne!(third, second);
+        f.update(end_parking);
+        assert_eq!(f.session.ccnc_resume_deadline(&f.modes), Some((third, deadline)));
+        tokio::time::sleep_until(deadline).await;
+        let (session, modes) = (f.session.clone(), f.modes.clone());
+        let replacement = tokio::spawn(async move { session.resume_ccnc_return(&modes, third).await });
+        let setup = read(&mut f.car).await;
+        assert!(setup.first_line.starts_with("SETUP "));
+        // Replayed old ACK while the replacement SETUP is pending must not complete its CSeq.
+        reply(&mut f.car, &teardown, 200, &[]).await;
+        let (_new, new_id) = f.setup_reply(&setup).await;
+        assert!(replacement.await.unwrap().unwrap().is_none());
+        assert!(f.session.resume_ccnc_return(&f.modes, third).await.unwrap().is_none());
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, new_id);
+        assert_eq!(f.session.params.pipeline.lock().screen_rebuilds, 1);
+    }
+
+    #[tokio::test]
+    async fn ccnc_ordinary_borrow_and_return_reuses_same_type110_tcp_and_nonce() {
+        let (mut f, mut video, conn_id) = ccnc_with_live_screen().await;
 
         let idr = vec![0,0,0,1,0x67,0x42,0,0x1f, 0,0,0,1,0x68,0x01, 0,0,0,1,0x65,0x11];
         f.source.send(SourceEvent::h264(1000, idr.clone())).unwrap();
@@ -1522,9 +1835,9 @@ pub(crate) mod tests {
             }
         }).await.unwrap();
 
-        // Reverse camera borrow: screen owned by receiver, type 110 stays open without TEARDOWN.
+        // An interruptible borrow alone is not a protected camera hold.
         let control_id = f.session.control.trace_id();
-        f.update(|m| borrow(m, 1000));
+        f.update(|m| borrow(m, 100));
         let borrowed_grant = f.modes.lock().screen_grant_generation();
         crate::screen::retained_screen_changed(&f.session.params.pipeline, control_id, false, borrowed_grant);
         let pause = f.reconcile();
@@ -1534,13 +1847,13 @@ pub(crate) mod tests {
         assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, conn_id);
         assert!(!f.session.owned.load(Ordering::Acquire));
 
-        // Frames queued during reverse are skipped while the live socket remains usable.
+        // Frames queued during the borrow are skipped while the live socket remains usable.
         f.source.send(SourceEvent::h264(2000, vec![0,0,0,1,0x41,0x22])).unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(tokio::time::timeout(Duration::from_millis(60), read(&mut f.car)).await.is_err(),
-            "ccNC reverse borrow must not TEARDOWN or SETUP");
+            "ccNC ordinary borrow must not TEARDOWN or SETUP");
 
-        // Exit reverse camera via Unborrow: reuses exact same TCP socket and continues nonce=1 after VideoConfig replay.
+        // Reuse the socket and continue nonce=1 after VideoConfig replay.
         f.update(end_parking);
         let returned_grant = f.modes.lock().screen_grant_generation();
         crate::screen::retained_screen_changed(&f.session.params.pipeline, control_id, true, returned_grant);
@@ -1552,7 +1865,7 @@ pub(crate) mod tests {
         assert_eq!(installed.connection_id, conn_id);
         assert_eq!(installed.revision, returned_grant);
         assert!(tokio::time::timeout(Duration::from_millis(60), read(&mut f.car)).await.is_err(),
-            "ccNC reverse return must not send a second SETUP");
+            "ccNC ordinary return must not send a second SETUP");
 
         // Stale P-frame is dropped until a fresh live IDR arrives, preceded by replayed VideoConfig.
         f.source.send(SourceEvent::h264(3000, vec![0,0,0,1,0x41,0x33])).unwrap();

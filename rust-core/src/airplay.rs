@@ -907,7 +907,7 @@ async fn negotiate_connection(
                 trace.reset_token().cancel();
             }
         }
-        if m2pro_return || (retained_screen && ((retained_change && allowed) ||
+        if m2pro_return || (retained_screen && modes.ccnc_return().is_none() && ((retained_change && allowed) ||
             matches!(command.get("type").and_then(Value::as_str), Some("requestUI" | "forceKeyFrame")))) {
             message.screen_reset = crate::screen::installed_trace(&health, rtsp_id).map(|trace| {
                 if m2pro_return { trace.m2pro_start_token() }
@@ -8482,9 +8482,10 @@ fn spawn_event_dispatcher(
                         }
                     }
                     mode_feedback.schedule(ModeFeedback::RequestUi(msg.received_at));
-                    // A request received before the AIBox sender was installed
-                    // has no reset token. Installation requests its own live IDR.
-                    if msg.screen_reset.is_none() && screen_lifecycle.as_ref().is_some_and(|s| s.params.is_zhiduojing_aibox()) {
+                    // Installation requests its own live IDR. A request received
+                    // while parked must not provoke a RESET on the old socket.
+                    if msg.screen_reset.is_none() && screen_lifecycle.as_ref().is_some_and(|s|
+                        s.params.is_zhiduojing_aibox() || s.params.ccnc_startup() && modes.lock().ccnc_return().is_some()) {
                         continue;
                     }
                     if crate::screen::observe_request_ui(&pipeline, control.trace_id(), lincoln, promoted, msg.screen_reset.as_ref()) {
@@ -8639,6 +8640,7 @@ fn spawn_event_dispatcher(
                     }
                     if let Some(session) = &screen_lifecycle {
                         if session.params.is_zhiduojing_aibox() && msg.screen_reset.is_none() { continue; }
+                        if session.params.ccnc_startup() && modes.lock().ccnc_return().is_some() { continue; }
                         if session.on_main_keyframe_request(&modes, msg.received_at) { continue; }
                     }
                     emit_log("EVENT: 车机请求关键帧 forceKeyFrame → requestSyncFrame");
@@ -8734,6 +8736,61 @@ impl ModeFeedbackWorker {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn screen_feedback_for_test(session: Arc<crate::screen_session::ScreenSession>,
+    modes: Arc<Mutex<crate::modes::Modes>>) -> impl Fn() {
+    let worker = spawn_mode_feedback(session.control.clone(), Arc::new(Notify::new()), modes, Some(session));
+    move || worker.schedule(ModeFeedback::Snapshot(std::time::Instant::now()))
+}
+
+// A video-only TEARDOWN or SETUP can take seconds to answer. Keep publishing
+// live modes and confirming audio returns without starting a second video job.
+async fn resume_ccnc_with_feedback(
+    session: &crate::screen_session::ScreenSession, modes: &Arc<Mutex<crate::modes::Modes>>,
+    grant: u64, rx: &mut watch::Receiver<PendingModeFeedback>,
+) -> Result<Option<tokio::time::Instant>, String> {
+    let (done, mut finished) = tokio::sync::oneshot::channel();
+    let (result, ()) = tokio::join!(async {
+        let result = session.resume_ccnc_return(modes, grant).await;
+        let _ = done.send(());
+        result
+    }, async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut finished => break,
+                changed = rx.changed() => if changed.is_err() { break; },
+            }
+            let feedback = *rx.borrow_and_update();
+            let declaration = {
+                let live = modes.lock();
+                if live.ccnc_return().map(|v| v.0) != Some(grant) {
+                    // A different grant needs full reconciliation, including its own timer.
+                    rx.mark_changed();
+                    break;
+                }
+                if feedback.suppress_feedback && feedback.audio_return.is_none() { continue; }
+                live.declaration()
+            };
+            // Never cancel an in-flight write just because video completed.
+            let reply = session.control.send_mode_feedback(modes, &declaration).await.and_then(|reply| {
+                crate::resource_trace::validate_ack("HYUNDAI-CCNC SCREEN_MODES", &reply)?;
+                Ok(reply)
+            });
+            match reply {
+                Ok(reply) => {
+                    if let Some(epoch) = feedback.audio_return.filter(|_|
+                        crate::audio_resource::response_accepted(reply.status(), &reply.body)) {
+                        session.control.confirm_receiver_audio_return(modes, epoch);
+                    }
+                }
+                Err(error) => emit_log(&format!("HYUNDAI-CCNC: modes feedback during parking return failed: {error}")),
+            }
+        }
+    });
+    result
+}
+
 fn spawn_mode_feedback(
     control: Arc<RtspChannel>, stop: Arc<Notify>, modes: Arc<Mutex<crate::modes::Modes>>,
     screen_lifecycle: Option<Arc<crate::screen_session::ScreenSession>>,
@@ -8741,10 +8798,35 @@ fn spawn_mode_feedback(
     let (tx, mut rx) = tokio::sync::watch::channel(PendingModeFeedback::default());
     let task=crate::callback_context::spawn(async move {
         let mut accepted_return: Option<AcceptedScreenReturn> = None;
+        // Keep the wait interruptible by ordinary feedback, especially an audio
+        // return. Never park the resource mutex or an RTSP request on wheel speed.
+        let mut parking: Option<(u64, tokio::time::Instant)> = None;
         loop {
             tokio::select! {
                 _ = stop.notified() => return,
                 changed = rx.changed() => if changed.is_err() { return; },
+                _ = async { tokio::time::sleep_until(parking.unwrap().1).await }, if parking.is_some() => {
+                    let (grant, due) = parking.take().unwrap();
+                    let Some(session) = screen_lifecycle.as_ref() else { continue; };
+                    let result = tokio::select! {
+                        _ = stop.notified() => return,
+                        result = resume_ccnc_with_feedback(session, &modes, grant, &mut rx) => result,
+                    };
+                    match result {
+                        Ok(Some(recheck)) => {
+                            if session.ccnc_resume_deadline(&modes) == Some((grant, due)) {
+                                emit_log(&format!("HYUNDAI-CCNC: grant={grant} parking protection active; wait for R exit and D/N >=2.7m/s or P, PASCD expiry 5s"));
+                            }
+                            parking = Some((grant, recheck));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            session.note_reconcile_failure();
+                            emit_log(&format!("HYUNDAI-CCNC: parking return grant={grant} failed: {error}; retain audio/control, retry on next event"));
+                        }
+                    }
+                    continue;
+                }
             }
             let feedback = *rx.borrow_and_update();
             let audio_return = feedback.audio_return;
@@ -8756,6 +8838,14 @@ fn spawn_mode_feedback(
                 if let Err(error) = result {
                     session.note_reconcile_failure();
                     emit_log(&format!("SCREEN-LIFECYCLE: failed: {error}; preserve audio/control; retry on next resource/UI event"));
+                } else if session.params.ccnc_startup() {
+                    let pending = session.ccnc_resume_deadline(&modes);
+                    if parking.map(|p| p.0) != pending.map(|p| p.0) {
+                        parking = pending;
+                        if let Some((grant, _)) = parking {
+                            emit_log(&format!("HYUNDAI-CCNC: parking returned grant={grant}, wait 350ms + PASCD; old type 110 gated"));
+                        }
+                    }
                 }
                 continue;
             }

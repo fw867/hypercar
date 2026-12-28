@@ -2206,8 +2206,9 @@ pub(crate) async fn video_pump(
                 Some(crate::screen_session::ScreenCommand::InstallIfOwned { sender: mut next, modes, revision, reply }) => {
                     let mut replacement = false;
                     let outcome = {
-                        let state = modes.lock();
-                        if state.can_open_main(revision) && next.session_is_live() {
+                        let mut state = modes.lock();
+                        if state.can_open_main(revision) && next.session_is_live() &&
+                            (state.ccnc_return().is_none() || next.try_resume_ccnc_video()) {
                             diagnostic_phase.set_streaming(false);
                             video_pipeline.lock().withdraw_viewport();
                             replacement = state.m2pro_replacement();
@@ -2219,6 +2220,7 @@ pub(crate) async fn video_pump(
                             next.set_viewport_revision(viewport_revision);
                             converted.clear();
                             if next.is_retained_lifecycle() {
+                                state.ccnc_video_installed();
                                 next.set_retained_modes(modes.clone(), revision);
                             } else {
                                 next.set_resource_grant(modes.clone(), revision, state.m2pro_transport());

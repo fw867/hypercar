@@ -541,6 +541,13 @@ pub(crate) fn can_start_iap2_write(id: u64, generation: u64, ticket: u64) -> boo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeCcncWheel(
+    _env: JNIEnv, _class: JClass, id: jlong, generation: jlong, gear: jint, speed: jni::sys::jdouble, received_ms: jlong,
+) {
+    wifi_iap2::update_ccnc_wheel(id as u64, generation as u64, gear, speed, received_ms);
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2PeerSyn(
     _env: JNIEnv, _class: JClass, id: jlong,
 ) {

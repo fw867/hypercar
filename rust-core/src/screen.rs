@@ -643,6 +643,25 @@ impl ScreenSender {
         self.retained_lifecycle
     }
 
+    // Called by the pump with the grant locked, after the old socket was dropped.
+    pub(crate) fn try_resume_ccnc_video(&mut self) -> bool {
+        if !self.retained_lifecycle || self.current_keyframe_trace().is_none() { return false; }
+        let Some((pipeline, _)) = &self.tcp_diagnostics else { return false; };
+        let Some(gate) = &self.ownership else { return false; };
+        let link = pipeline.lock().wifi_id;
+        // A low-speed sample can arrive while InstallIfOwned is in the pump queue.
+        if crate::wifi_iap2::while_ccnc_parking_clear(link, || {
+            gate.store(true, std::sync::atomic::Ordering::Release);
+        }).is_none() { return false; }
+        self.live_start = true;
+        // The receiver's Unborrow did not reopen the old trace. Invalidate
+        // queued source RESETs here, before requesting a live frame on the new one.
+        if let Some(hub) = pipeline.lock().screen_source.as_ref().and_then(|hub| hub.upgrade()) {
+            hub.mark_screen_returned();
+        }
+        true
+    }
+
     pub(crate) fn set_retained_modes(&mut self, modes: Arc<parking_lot::Mutex<crate::modes::Modes>>, grant: u64) {
         if self.aibox_grant_guard {
             // Called under the installation grant lock. The preconnected TCP
@@ -689,7 +708,7 @@ impl ScreenSender {
     fn observe_owner(&mut self) -> bool {
         let owned = self.ownership.as_ref().map(|v| v.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(true)
             && self.resource_grant.as_ref().map(|(modes,revision)|modes.lock().can_write_main(*revision)).unwrap_or(true)
-            && self.retained_modes.as_ref().map(|modes| modes.lock().screen_owned()).unwrap_or(true);
+            && self.retained_modes.as_ref().map(|modes| modes.lock().main_video_allowed()).unwrap_or(true);
         if self.last_owner != Some(owned) {
             let was_paused = self.last_owner == Some(false);
             self.video_log(format_args!("screen gate video_allowed={owned} written_frames={} source_units={} (local arbitration; not receiver display confirmation)", self.frames, self.source_frames));
@@ -1147,7 +1166,7 @@ impl ScreenSender {
         if self.resource_grant.is_none() && self.keyframe_trace.is_some() {
             if self.keyframe_trace.as_ref().and_then(|t| t.pending_return()) != returning ||
                 self.ownership.as_ref().is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire)) ||
-                self.retained_modes.as_ref().is_some_and(|modes| !modes.lock().screen_owned()) {
+                self.retained_modes.as_ref().is_some_and(|modes| !modes.lock().main_video_allowed()) {
                 return Ok(false);
             }
         }

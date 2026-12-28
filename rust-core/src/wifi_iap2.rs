@@ -10,6 +10,7 @@ use crate::{bplist::{self, Value}, rtsp::RtspChannel, shutdown::EngineShutdown};
 
 #[derive(Default)]
 struct Handoff {
+    ccnc_wheel: Option<CcncWheel>,
     id: u64, ready: bool, health: Option<std::time::Instant>, ready_token: u64, phase: String,
     rejected: bool,
     tunnel_recovering: bool,
@@ -324,6 +325,51 @@ impl Handoff {
         if self.ingress.first_key_value().is_some_and(|(&ticket, _)| ticket <= through) { through } else { 0 }
     }
 }
+#[derive(Clone, Copy)]
+struct CcncWheel {
+    gear: u8,
+    speed: f64,
+    received_ms: u64,
+}
+
+impl Handoff {
+    fn update_ccnc_wheel(&mut self, id: u64, generation: u64, gear: i32, speed: f64, received_ms: i64) {
+        if id == 0 || self.id != id || self.rtsp_owner != Some(id) || self.ready_token != generation { return; }
+        if gear == 0 {
+            self.ccnc_wheel = None;
+        } else if let Ok(gear @ (b'P' | b'R' | b'N' | b'D')) = u8::try_from(gear) {
+            if speed.is_finite() && speed >= 0.0 && received_ms > 0 &&
+                !self.ccnc_wheel.is_some_and(|last| last.received_ms > received_ms as u64) {
+                self.ccnc_wheel = Some(CcncWheel { gear, speed, received_ms: received_ms as u64 });
+            }
+        }
+    }
+
+    fn ccnc_parking_blocked(&self, id: u64, now_ms: u64) -> bool {
+        // PASCD is optional. Never inherit another session's gear or wait on stale data.
+        self.id == id && self.rtsp_owner == Some(id) && self.ccnc_wheel.is_some_and(|s| {
+            now_ms.checked_sub(s.received_ms).is_some_and(|age| age < 5_000) &&
+                (s.gear == b'R' || (matches!(s.gear, b'D' | b'N') && s.speed < 2.7))
+        })
+    }
+}
+
+pub(crate) fn update_ccnc_wheel(id: u64, generation: u64, gear: i32, speed: f64, received_ms: i64) {
+    HANDOFF.lock().update_ccnc_wheel(id, generation, gear, speed, received_ms);
+}
+
+pub(crate) fn ccnc_parking_blocked(id: u64) -> bool {
+    HANDOFF.lock().ccnc_parking_blocked(id, crate::timing::monotonic_nanos() / 1_000_000)
+}
+
+// Keep PASCD updates serialized with just the nonblocking SETUP prefix, never
+// with a socket wait. A different live link cannot authorize an old session.
+pub(crate) fn while_ccnc_parking_clear<T>(id: u64, write: impl FnOnce() -> T) -> Option<T> {
+    let link = HANDOFF.lock();
+    if id != 0 && link.rtsp_owner.is_some_and(|owner| owner != id) { return None; }
+    (!link.ccnc_parking_blocked(id, crate::timing::monotonic_nanos() / 1_000_000)).then(write)
+}
+
 static HANDOFF: Lazy<Mutex<Handoff>> = Lazy::new(|| Mutex::new(Handoff::default()));
 // Control and event readers must register tickets in the same order as their JNI deliveries.
 static WRITE_CHANGED: Lazy<watch::Sender<u64>> = Lazy::new(|| watch::channel(0).0);
@@ -452,6 +498,7 @@ pub fn mark_ready_generation(id: u64, generation: Option<u64>, ready: bool) -> b
             state.rejected = false;
             state.link_established = false;
             state.ready_token = state.ready_token.wrapping_add(1);
+            state.ccnc_wheel = None;
             state.cancelled_writes.clear();
             state.started_cancellable = None;
             state.completed_cancellable = 0;
@@ -1514,6 +1561,33 @@ impl Drop for WifiIap2 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn ccnc_gear_protects_low_speed_and_expires_on_its_own_link() {
+        let mut h = Handoff::new_session(42);
+        assert!(!h.ccnc_parking_blocked(42, 100));
+        for (gear, speed, blocked) in [(b'D', 2.699, true), (b'N', 0.0, true), (b'P', 0.0, false),
+            (b'D', 2.7, false), (b'R', 4.0, true)] {
+            h.update_ccnc_wheel(42, 0, gear.into(), speed, 100);
+            assert_eq!(h.ccnc_parking_blocked(42, 101), blocked);
+        }
+        h.update_ccnc_wheel(42, 0, b'P'.into(), 0.0, 99);
+        assert!(h.ccnc_parking_blocked(42, 5_099));
+        assert!(!h.ccnc_parking_blocked(42, 5_100));
+        h.clear_writer(42);
+        assert!(!h.ccnc_parking_blocked(42, 101));
+        let mut next = Handoff::new_session(43);
+        next.ready_token = 1;
+        next.update_ccnc_wheel(42, 1, b'R'.into(), 0.0, 110);
+        next.update_ccnc_wheel(43, 0, b'R'.into(), 0.0, 110);
+        assert!(!next.ccnc_parking_blocked(43, 111));
+        next.update_ccnc_wheel(43, 1, b'D'.into(), 0.0, 112);
+        next.update_ccnc_wheel(42, 1, 0, 0.0, 0);
+        next.update_ccnc_wheel(43, 0, 0, 0.0, 0);
+        assert!(next.ccnc_parking_blocked(43, 113));
+        next.update_ccnc_wheel(43, 1, 0, 0.0, 0);
+        assert!(!next.ccnc_parking_blocked(43, 113));
+    }
+
     pub(crate) static OUTPUT_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     pub(crate) fn set_handoff_session(id: u64) {
         *HANDOFF.lock() = if id == 0 { Handoff::default() } else { Handoff::new_session(id) };
