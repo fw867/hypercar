@@ -75,7 +75,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         val context = appContext ?: return false
         if (Binder.getCallingUid() != context.applicationInfo.uid || mediaId.isBlank()) return false
         val identity = Binder.clearCallingIdentity()
-        try {
+        return try {
             val player = MediaController(context.createPackageContext("com.android.shell", 0), token)
             if (player.packageName != APPLE_MUSIC_PACKAGE) return false
             val actions = player.playbackState?.actions ?: return false
@@ -84,7 +84,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                 track.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) != mediaId ||
                 positionMs !in 0L..track.getLong(MediaMetadata.METADATA_KEY_DURATION)) return false
             player.transportControls.seekTo(positionMs)
-            return true
+            true
+        } catch (_: Exception) {
+            false
         } finally {
             Binder.restoreCallingIdentity(identity)
         }

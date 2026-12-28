@@ -104,8 +104,12 @@ object SpikeShell {
 
     fun isConnected(): Boolean = userServiceBinder != null
 
-    internal fun seekAppleMusic(token: android.media.session.MediaSession.Token, mediaId: String, positionMs: Long) =
-        currentBinding()?.service?.seekAppleMusic(token, mediaId, positionMs)
+    internal fun seekAppleMusic(token: android.media.session.MediaSession.Token, mediaId: String, positionMs: Long): Boolean? {
+        val bound = currentBinding() ?: return null
+        return runCatching {
+            bound.service.seekAppleMusic(token, mediaId, positionMs)
+        }.getOrNull()
+    }
 
     internal fun divertedPlaybackCounts(strict: Boolean): IntArray? {
         val bound = currentBinding() ?: return null
