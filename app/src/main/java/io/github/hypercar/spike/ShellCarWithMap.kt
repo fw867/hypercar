@@ -484,7 +484,7 @@ internal object ShellCarWithMap {
                 query = { section ->
                     carPlusProofDump({ SystemClock.elapsedRealtime() < deadline },
                         { ShellInstrumentMap.binderWindowDump(section, deadline) },
-                        { ShellInstrumentMap.windowDump(section) })
+                        { carPlusShell.read(deadline, SystemClock::elapsedRealtime) { ShellInstrumentMap.windowDump(section) } })
                 },
                 select = { displays, windows ->
                     val (api, service) = manager()
@@ -646,9 +646,39 @@ internal object ShellCarWithMap {
 
     // Discovery runs off the capture path. If the bounded Binder dump failed,
     // retry the entire section via dumpsys, never splice partial responses.
+    private val carPlusShell = CarPlusShellProof()
+
     private fun carPlusObservationDump(section: String) =
-        (ShellInstrumentMap.windowDump(section, true)?.takeIf(::completeCarPlusDump)
-            ?: ShellInstrumentMap.windowDump(section)?.takeIf(::completeCarPlusDump))
+        carPlusProofDump({ true }, { ShellInstrumentMap.binderWindowDump(section) },
+            { ShellInstrumentMap.windowDump(section) })
+}
+
+/** A slow shell fallback cannot hold the write permit or queue work behind another dump. */
+internal class CarPlusShellProof {
+    private val worker = java.util.concurrent.ThreadPoolExecutor(0, 1, 10L,
+        java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.SynchronousQueue(),
+        java.util.concurrent.ThreadFactory { task -> Thread(task, "CarPlus-window").apply { isDaemon = true } })
+
+    fun read(deadline: Long, now: () -> Long, query: () -> List<String>?): List<String>? {
+        if (now() >= deadline) return null
+        val future = try {
+            worker.submit<List<String>?> { if (now() < deadline) query() else null }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { return null }
+        return try {
+            val remaining = deadline - now()
+            if (remaining <= 0L) null else future.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
+                ?.takeIf { now() < deadline }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: java.util.concurrent.TimeoutException) {
+            null
+        } catch (_: java.util.concurrent.ExecutionException) {
+            null
+        } finally {
+            future.cancel(true)
+        }
+    }
 }
 
 internal fun completeCarPlusDump(lines: List<String>) =
@@ -658,9 +688,9 @@ internal fun completeCarPlusDump(lines: List<String>) =
 // successful legacy capture would be rejected on every write on that ROM.
 internal inline fun carPlusProofDump(inTime: () -> Boolean, binder: () -> List<String>?,
     shell: () -> List<String>?): List<String>? {
-    val lines = try { binder() } catch (_: Exception) { null }
+    val lines = try { binder()?.takeIf(::completeCarPlusDump) } catch (_: Exception) { null }
     if (!inTime()) return null
-    return lines ?: shell()?.takeIf { inTime() }
+    return lines ?: shell()?.takeIf { inTime() && completeCarPlusDump(it) }
 }
 
 internal inline fun carPlusWriteProof(source: CarWithMapIdentity, inTime: () -> Boolean,

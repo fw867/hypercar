@@ -2,6 +2,16 @@ package io.github.hypercar.carui
 
 import kotlin.math.ceil
 
+// Theme slots are relative to the safe area. A floating Dock can sit on any
+// edge or in the middle, so choose the largest unobstructed page rectangle.
+internal fun DisplayRect.menuBesideDock(width: Int, height: Int): DisplayRect =
+    listOf(
+        DisplayRect(0, 0, width, y),
+        DisplayRect(0, bottom, width, height - bottom),
+        DisplayRect(0, 0, x, height),
+        DisplayRect(right, 0, width - right, height),
+    ).maxBy { it.width.toLong() * it.height }
+
 /**
  * Find a contiguous, touchable map area around the vehicle. Even a transparent widget
  * shields the map. Only one of the two panes exists at a time, and neither when folded.

@@ -113,10 +113,10 @@ fun CarHomeScreen(overlays: @Composable BoxScope.() -> Unit = {}) {
         val drivingArrangement = CarUiSettings.drivingMode.arrangement(layout)
         val base = LocalDensity.current
         LaunchedEffect(drivingArrangement, safe) { CarUiCaster.cancelHomeLayoutTouches() }
-        CarGlassTheme(background) { wallpaper ->
+        CarGlassTheme(background) { wallpaper, authoredFill ->
             val uiDensity = desktopDensity(canvasWidth, canvasHeight, base.density, safe, LocalDesktopPack.current)
             CompositionLocalProvider(LocalDensity provides Density(uiDensity, base.fontScale)) {
-                CarHomeContent(safe, background, drivingArrangement, wallpaper)
+                CarHomeContent(safe, background, drivingArrangement, wallpaper, authoredFill)
             }
             overlays()
         }
@@ -130,6 +130,7 @@ private fun CarHomeContent(
     background: DisplayRect,
     drivingArrangement: CarHomeArrangement,
     wallpaper: android.graphics.Bitmap?,
+    authoredFill: Boolean,
 ) {
     // Capture the snapshot for this composition. An old callback must not read
     // the new session through a delegated State when checking its ownership.
@@ -552,12 +553,14 @@ private fun CarHomeContent(
         wallpaper?.let {
             Image(it.asImageBitmap(), carString(R.string.car_wallpaper), Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
-        Box(Modifier.fillMaxSize().background(
+        if (!authoredFill) Box(Modifier.fillMaxSize().background(
             if (dark) Color.Black.copy(alpha = .22f) else Color.White.copy(alpha = .10f),
         ))
       }
       val dashboard = desktop?.takeIf { mapVisible }
-      val bottomDock = dashboard?.pack?.horizontalDock ?: (drivingArrangement.dockEdge == CarDockEdge.BOTTOM)
+      val menuDesktop = desktop?.takeIf { menuOpen && !limits.nonMusicLists && destination == null }
+      val dockHost = dashboard ?: menuDesktop
+      val bottomDock = dockHost?.pack?.horizontalDock ?: (drivingArrangement.dockEdge == CarDockEdge.BOTTOM)
       val dockOnRight = drivingArrangement.dockEdge == CarDockEdge.RIGHT
       val dockOuterMargin = 10.dp
       val dockBottomMargin = 8.dp
@@ -565,7 +568,8 @@ private fun CarHomeContent(
       val appearance = dashboard?.look(slot)
       val compact = dashboard != null && dashboard[slot].height < 328 * density.density
       val pane: @Composable (Modifier) -> Unit = { modifier ->
-          MusicCard(homeSession, music, musicCardApps, displayedPackage, musicLabel, musicIcon,
+          // A reused home can serve a new receiver. Only the video guard pins the original session.
+          MusicCard(receiver.session, music, musicCardApps, displayedPackage, musicLabel, musicIcon,
               modifier, musicPicker, ::openMusicPicker,
               onClosePicker = { musicPicker = false }, limits = limits, lightPhase = lightPhase,
               appearance = appearance,
@@ -603,7 +607,7 @@ private fun CarHomeContent(
       } else {
           // Keep the original map texture drawing for the instrument display. In fullscreen
           // only change its stacking order, behind the wallpaper.
-          Box(bounds(safe).zIndex(if (expandedPane) -1f else 0f), contentAlignment = AbsoluteAlignment.TopLeft) {
+          Box(bounds(safe).zIndex(if (mapVisible) 0f else -1f), contentAlignment = AbsoluteAlignment.TopLeft) {
               val side = DockSideWidth + dockOuterMargin * 2
               val mapFrame = if (desktop != null) Modifier.inSlot(desktop[DesktopSlot.MAP])
                   .widgetSurface(desktop.look(DesktopSlot.MAP), frameOnly = true)
@@ -616,13 +620,14 @@ private fun CarHomeContent(
                   dashboard?.mapControls(density.density, slot, handle, folded)
               }
               MapCard(mapFrame, limits.blockMapApp, themed = desktop != null,
-                  interactive = mapVisible, controls = controls)
+                  interactive = mapVisible, controls = controls,
+                  viewport = dashboard?.mapViewport(slot, folded, controls))
           }
       }
       Box(bounds(safe), contentAlignment = AbsoluteAlignment.TopLeft) {
-        val dockWidth = with(density) { (dashboard?.get(DesktopSlot.DOCK)?.width ?: safe.width).toDp() }
+        val dockWidth = with(density) { (dockHost?.get(DesktopSlot.DOCK)?.width ?: safe.width).toDp() }
         val dockPosition = when {
-            dashboard != null -> Modifier.inSlot(dashboard[DesktopSlot.DOCK]).zIndex(3f)
+            dockHost != null -> Modifier.inSlot(dockHost[DesktopSlot.DOCK]).zIndex(3f)
             bottomDock -> Modifier
                 .align(Alignment.BottomCenter)
                 .padding(start = dockOuterMargin, end = dockOuterMargin, bottom = dockBottomMargin)
@@ -639,10 +644,10 @@ private fun CarHomeContent(
                 .width(DockSideWidth)
                 .fillMaxHeight()
         }
-            val dockSurface = if (dashboard == null) dockPosition
+            val dockSurface = if (dockHost == null) dockPosition
                 .carGlass(if (bottomDock) 24.dp else 28.dp, CarGlass.Dock)
                 .dockLight(horizontal = bottomDock, phase = lightPhase)
-            else dockPosition.widgetSurface(dashboard.look(DesktopSlot.DOCK)).shieldMap()
+            else dockPosition.widgetSurface(dockHost.look(DesktopSlot.DOCK)).shieldMap()
                 .then(if (bottomDock) Modifier else Modifier.verticalScroll(rememberScrollState()))
             DockItems(bottomDock,
                 dockSurface
@@ -661,7 +666,7 @@ private fun CarHomeContent(
                 DockHairlineDivider(horizontal = bottomDock)
                 DockItems(
                     horizontal = bottomDock,
-                    modifier = if (bottomDock || dashboard != null) Modifier else flexibleSpace,
+                    modifier = if (bottomDock || dockHost != null) Modifier else flexibleSpace,
                     spacing = if (bottomDock) 10.dp else 0.dp,
                     evenlySpaced = !bottomDock,
                 ) {
@@ -817,7 +822,10 @@ private fun CarHomeContent(
             // Reserve the dock edge inside the receiver's safe rectangle.
             val appMargin = if (expandedPane && projectingWeChat) 0.dp else 22.dp
             val dockInset = DockSideWidth + dockOuterMargin + if (expandedPane && projectingWeChat) 0.dp else 14.dp
-            val pageFrame = if (dashboard != null) Modifier.fillMaxSize() else Modifier.fillMaxSize().absolutePadding(
+            val pageFrame = if (menuDesktop != null) {
+                val page = menuDesktop[DesktopSlot.DOCK].menuBesideDock(safe.width, safe.height)
+                Modifier.inSlot(page).padding(horizontal = appMargin, vertical = cardVerticalInset)
+            } else if (dashboard != null) Modifier.fillMaxSize() else Modifier.fillMaxSize().absolutePadding(
                 left = if (bottomDock || dockOnRight) appMargin else dockInset,
                 right = if (!bottomDock && dockOnRight) dockInset else appMargin,
                 bottom = if (bottomDock) DockBottomHeight + dockBottomMargin else 0.dp)
@@ -830,7 +838,7 @@ private fun CarHomeContent(
                         CarReceiverUi.showDestination(null)
                     }
                 } else if (destination == CarUiDestination.MUSIC || destination == CarUiDestination.NOW_PLAYING) {
-                    MusicCard(homeSession, music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
+                    MusicCard(receiver.session, music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
                         musicPicker, ::openMusicPicker, { musicPicker = false }, limits, lightPhase, onSelectApp = ::selectMusicSource)
                 } else if (settings && !limits.nonMusicLists) {
                     val candidates = remember(musicApps, videoApps, customApps) {
@@ -1158,7 +1166,7 @@ private fun mapReadyForBadge(): Boolean {
 
 @Composable
 private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean, themed: Boolean,
-    controls: DisplayRect? = null) {
+    controls: DisplayRect? = null, viewport: DisplayRect? = null) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val status by MapPreview.status.collectAsStateWithLifecycle()
     val provider by MapPreview.projectedProvider.collectAsStateWithLifecycle()
@@ -1172,7 +1180,8 @@ private fun MapCard(modifier: Modifier, limited: Boolean, interactive: Boolean, 
         val session = MapApps.launchSessions.collectAsStateWithLifecycle().value
         key(session, themed) {
             MapPreviewView(Modifier.fillMaxSize(), themed = themed,
-                desktopSession = session, interactive = interactive && !limited && !pausedForLock && cardRetry == null)
+                desktopSession = session, viewport = viewport,
+                interactive = interactive && !limited && !pausedForLock && cardRetry == null)
         }
         if (pausedForLock) {
             Box(Modifier.fillMaxSize().background(Color(0xFF1B2637)))
@@ -1438,6 +1447,9 @@ private fun MusicCard(
     // Drop native lyric subscriptions and animations after the exit slide. Keep the
     // expanded preference above this boundary and never detach an app's TextureView.
     if (!keepPaneContent(LocalPaneHidden.current, projecting)) return
+    val session = music.mediaDetails.sessionRevision
+    val track = music.mediaDetails.trackRevision
+    val cardOwner = remember(homeSession, session) { MusicCardOwner(homeSession, session) }
     val showLyrics = expanded && music.available && !limits.musicLists && !projecting
     val data = DesktopMedia(music)
     val cover = data.cover
@@ -1565,21 +1577,23 @@ private fun MusicCard(
                                 TrackLabel(music.artist.ifBlank { if (music.available) carString(R.string.car_select_track) else carString(R.string.car_connect_music) },
                                     trackStyle, sub, 13.sp, etched, dark)
                             }
-                            PlayerButton(if (music.liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                                if (music.liked) carString(R.string.car_unlike) else carString(R.string.car_like), 26,
-                                if (music.liked) Color(0xFFE65E79) else ink,
-                                enabled = music.canLike, touchSize = 44, etched = etched) { MusicBridge.toggleFavorite() }
+                            key(cardOwner, track) {
+                                PlayerButton(if (music.liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                    if (music.liked) carString(R.string.car_unlike) else carString(R.string.car_like), 26,
+                                    if (music.liked) Color(0xFFE65E79) else ink,
+                                    enabled = music.canLike, touchSize = 44, etched = etched) {
+                                    MusicBridge.toggleFavorite(cardOwner, track)
+                                }
+                            }
                         }
                     }
                 }
             }
             if (music.available) {
-                val session = music.mediaDetails.sessionRevision
-                val track = music.mediaDetails.trackRevision
                 val seekable = music.canDragProgress(picker, limits)
                 // Keep the pending seek across lyric toggles, but never across songs.
-                val lastPosition = remember(session) { LastCardPosition() }
-                var pending by remember(session, track) {
+                val lastPosition = remember(cardOwner) { LastCardPosition() }
+                var pending by remember(cardOwner, track) {
                     mutableStateOf(lastPosition.onTrackChange(music.positionAnchor))
                 }
                 SideEffect { lastPosition.anchor = music.positionAnchor }
@@ -1592,13 +1606,13 @@ private fun MusicCard(
                 } else if (pending != null) {
                     SideEffect { pending = null }
                 }
-                var drag by remember(session, track, seekable) { mutableStateOf<Float?>(null) }
-                val seek = if (seekable) Modifier.pointerInput(homeSession, session, track) {
+                var drag by remember(cardOwner, track, seekable) { mutableStateOf<Float?>(null) }
+                val seek = if (seekable) Modifier.pointerInput(cardOwner, track) {
                     detectHorizontalDragGestures(
                         onDragEnd = {
                             drag?.let {
                                 pending = CardProgressHold(it)
-                                MusicBridge.seekFromLyrics(homeSession, session, track, it)
+                                MusicBridge.seekFromLyrics(cardOwner, track, it)
                             }
                             drag = null
                         },
@@ -1629,11 +1643,11 @@ private fun MusicCard(
                     Spacer(Modifier.height(10.dp))
                 }
                 // Dispose an in-flight press when the displayed player changes.
-                key(homeSession, session) {
+                key(cardOwner) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically) {
                         PlayerButton(Icons.Rounded.SkipPrevious, carString(R.string.car_previous_track), 31, ink, touchSize = 44, etched = etched) {
-                            MusicBridge.cardKey(homeSession, session, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                            MusicBridge.cardKey(cardOwner, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
                         }
                         val filled = style == DesktopStyle.CRYSTAL
                         val action = if (music.playing) KeyEvent.KEYCODE_MEDIA_PAUSE else KeyEvent.KEYCODE_MEDIA_PLAY
@@ -1641,10 +1655,10 @@ private fun MusicCard(
                             if (music.playing) carString(R.string.car_pause) else carString(R.string.car_play),
                             if (filled) 32 else 40, if (filled) CarBg else ink, touchSize = 52,
                             etched = etched && !filled, fill = if (filled) CarAccent else Color.Transparent) {
-                            MusicBridge.cardKey(homeSession, session, action)
+                            MusicBridge.cardKey(cardOwner, action)
                         }
                         PlayerButton(Icons.Rounded.SkipNext, carString(R.string.car_next_track), 31, ink, touchSize = 44, etched = etched) {
-                            MusicBridge.cardKey(homeSession, session, KeyEvent.KEYCODE_MEDIA_NEXT)
+                            MusicBridge.cardKey(cardOwner, KeyEvent.KEYCODE_MEDIA_NEXT)
                         }
                     }
                 }

@@ -207,6 +207,9 @@ struct BmwScreenReturn {
     // Remember previously returned IDs, including interleaved camera and parking
     // returns. A live borrow always gets normal ID matching before this dedup.
     returned: Vec<BorrowId>,
+    // The event and control readers can deliver an old return after the same
+    // ID has been borrowed again. Compare against that hold, not another overlay.
+    held_since: Vec<(BorrowId, Instant)>,
     // Only a matched, protected borrow/return cycle can enable the late path.
     overlay_at: Option<Instant>,
 }
@@ -583,12 +586,20 @@ impl Modes {
         let AwaitingUi(mut evidence) = pending else {
             if transfer == Some(4) && unchanged && !self.receiver_screen_requested && self.sole_anonymous_screen_hold() {
                 self.initial_screen_return = Some(AwaitingUi(BmwScreenReturn {
-                    since: received, returned: vec![id], overlay_at: None,
+                    since: received, returned: vec![id], held_since: Vec::new(), overlay_at: None,
                 }));
             }
             return;
         };
         let age = received.saturating_duration_since(evidence.since);
+        if transfer == Some(4) && !unchanged &&
+            evidence.held_since.iter().any(|(held, since)| *held == id && received <= *since) {
+            // The ordinary matching on this staged copy already popped the new borrow.
+            self.resources[0] = before.clone();
+            self.initial_screen_return = Some(AwaitingUi(evidence));
+            crate::emit_log("MODES: BMW stale overlay return ignored while screen still borrowed");
+            return;
+        }
         if age > BMW_INITIAL_RETURN_LIMIT { return; }
         match transfer {
             Some(4) if unchanged && evidence.returned.contains(&id) => {
@@ -602,9 +613,13 @@ impl Modes {
             }
             Some(3) if unique_fields(entry, &["transferPriority", "unborrowConstraint"]) &&
                 priority(entry) == Some(USER_INITIATED) && constraint(entry, "unborrowConstraint") == Some(NEVER) => {
-                if !unchanged { evidence.overlay_at = Some(received); }
+                if !unchanged {
+                    evidence.held_since.push((id, received));
+                    evidence.overlay_at = Some(received);
+                }
             }
             Some(4) if !unchanged && evidence.overlay_at.is_some() && before.borrows.iter().any(|b| b.id == id) => {
+                evidence.held_since.retain(|(held, _)| *held != id);
                 evidence.overlay_at = Some(received);
                 if !evidence.returned.contains(&id) {
                     if evidence.returned.len() >= 64 { return; }
@@ -622,12 +637,13 @@ impl Modes {
 
     pub(crate) fn receiver_main_ui(&mut self, command: &Value, received: Instant) {
         // A deep link (e.g. mobilephone:) is not the explicit home request seen in #565.
-        if matches!(&self.initial_screen_return, Some(InitialScreenReturn::AwaitingUi(r)) if r.overlay_at.is_some()) {
-            let home = [Some(command), command.get("params")].into_iter().flatten().all(|v|
+        if matches!(&self.initial_screen_return, Some(InitialScreenReturn::AwaitingUi(_))) {
+            let home = (command.get("params").is_none() || unique_fields(command, &["params"])) &&
+                [Some(command), command.get("params")].into_iter().flatten().all(|v|
                 v.as_dict().is_some() && v.get("url").map_or(true, |url|
                     unique_fields(v, &["url"]) && url.as_str() == Some("")));
             if !home {
-                crate::emit_log("MODES: BMW delayed screen return ignored non-home requestUI");
+                crate::emit_log("MODES: BMW initial screen return ignored non-home requestUI");
                 return;
             }
         }
@@ -642,9 +658,9 @@ impl Modes {
             let Some(delta) = received.checked_duration_since(anchor) else { return; };
             let age = received.saturating_duration_since(r.since);
             let delayed = r.overlay_at.is_some();
-            // Require a fresh UI request after the last real return. During the
-            // original one-second pairing window an intervening camera still wins.
-            if !self.sole_anonymous_screen_hold() || delayed && (delta.is_zero() || age <= BMW_RETURN_PAIR) {
+            // A camera still holding the screen always wins. Once it returns,
+            // require a strictly newer home request even inside the first second.
+            if !self.sole_anonymous_screen_hold() || delayed && delta.is_zero() {
                 crate::emit_log(&format!("MODES: BMW initial screen requestUI deferred remaining={} age_ms={}",
                     self.resources[0].borrows.len(), age.as_millis()));
                 return;
@@ -1670,6 +1686,58 @@ mod tests {
     }
 
     #[test]
+    fn bmw_home_after_a_short_overlay_or_intervening_phone_link() {
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let phone = Value::dict(vec![("params", Value::dict(vec![("url", Value::str("mobilephone:"))]))]);
+        let home = Value::dict(vec![("type", Value::str("requestUI"))]);
+        for start in [200, 2000] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            assert!(m.change_at(&resources(vec![named(1, 4, Value::str("A"))]), at));
+            m.receiver_main_ui(&phone, ms(start - 1));
+            assert!(!m.screen_owned());
+            assert!(m.change_at(&resources(vec![held(1, Value::str("camera"))]), ms(start)));
+            m.receiver_main_ui(&home, ms(start + 50));
+            assert!(!m.screen_owned());
+            assert!(m.change_at(&resources(vec![named(1, 4, Value::str("camera"))]), ms(start + 100)));
+            assert!(m.change_at(&resources(vec![named(1, 4, Value::str("A"))]), ms(start + 100)));
+            m.receiver_main_ui(&home, ms(start + 100));
+            assert!(!m.screen_owned());
+            m.receiver_main_ui(&home, ms(start + 101));
+            m.receiver_main_ui(&home, ms(start + 102));
+            assert!(m.screen_owned());
+            assert_eq!(m.main_transport_generation(), 1);
+        }
+    }
+
+    #[test]
+    fn bmw_late_return_cannot_pop_a_reused_camera_id() {
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let release = resources(vec![named(1, 4, Value::str("camera"))]);
+        let hold = resources(vec![held(1, Value::str("camera"))]);
+        let mut m = mgu_initial("bmw_id85", false, false, "");
+        assert!(m.change_at(&release, at));
+        assert!(m.change_at(&hold, ms(100)));
+        assert!(m.change_at(&release, ms(200)));
+        assert!(m.change_at(&hold, ms(300)));
+        for received in [200, 300] {
+            assert!(m.change_at(&release, ms(received)));
+            m.receiver_request_ui_at(ms(350));
+            assert_eq!(m.resources[0].borrows.len(), 2);
+            assert!(!m.screen_owned());
+        }
+        assert!(m.change_at(&release, ms(400)));
+        m.receiver_main_ui(&Value::dict(vec![
+            ("params", Value::dict(vec![])), ("params", Value::dict(vec![("url", Value::str("mobilephone:"))])),
+        ]), ms(410));
+        assert!(!m.screen_owned());
+        m.receiver_request_ui_at(ms(420));
+        assert!(m.screen_owned());
+        assert_eq!(m.main_transport_generation(), 1);
+    }
+
+    #[test]
     fn bmw_delayed_home_request_requires_a_completed_named_cycle_and_fresh_ui() {
         let at = Instant::now();
         let ms = |n| at + Duration::from_millis(n);
@@ -1774,19 +1842,24 @@ mod tests {
             if case == 0 { assert!(!m.change(&resources(vec![named(1, 4, Value::bool(false))]))); }
             else if case == 1 { assert!(m.change_at(&release, Instant::now() - Duration::from_secs(2))); }
             else { assert!(m.change(&release)); }
+            let received;
             match case {
                 2 | 3 => {
                     let name = if case == 2 { "camera" } else { "" };
                     assert!(m.change(&resources(vec![held(1, Value::str(name))])));
-                    m.receiver_request_ui_at(std::time::Instant::now());
+                    received = Instant::now();
+                    m.receiver_request_ui_at(received);
                     assert!(!m.screen_owned());
                     assert!(m.change(&resources(vec![named(1, 4, Value::str(name))])));
                     assert!(m.change(&release));
                 }
-                4 => assert!(!m.change(&resources(vec![held(1, Value::str("park")), resource(9, 4)]))),
-                _ => {}
+                _ => {
+                    if case == 4 { assert!(!m.change(&resources(vec![held(1, Value::str("park")), resource(9, 4)]))); }
+                    received = Instant::now();
+                }
             }
-            m.receiver_request_ui_at(std::time::Instant::now());
+            // A queued copy of the request received during parking is not a fresh home request.
+            m.receiver_request_ui_at(received);
             assert!(!m.screen_owned());
             assert!(m.change(&change(1, 4)));
             assert!(m.screen_owned());

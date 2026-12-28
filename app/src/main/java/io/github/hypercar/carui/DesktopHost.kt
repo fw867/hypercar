@@ -19,14 +19,16 @@ internal data class DesktopHost(val pack: DesktopPack, val slots: Map<DesktopSlo
     operator fun get(slot: DesktopSlot) = slots.getValue(slot)
     fun look(slot: DesktopSlot) = pack.widgets.getValue(slot)
 
-    // The navigation texture stays pinned to its full slot. Only move the host's
-    // messages and retry action into the clear area, relative to that texture.
+    // Both the guidance overlay and the visible projection use map-local coordinates.
     fun mapControls(density: Float, pane: DesktopSlot, handle: PaneHandle?, folded: Boolean): DisplayRect? {
         val clear = if (folded && handle != null) handle.badgeBounds
             else slots.usableMap(density, pane, handle?.open) ?: return null
         val map = this[DesktopSlot.MAP]
         return clear.copy(x = clear.x - map.x, y = clear.y - map.y)
     }
+
+    fun mapViewport(pane: DesktopSlot, folded: Boolean, controls: DisplayRect?): DisplayRect? =
+        controls?.takeIf { !folded && this[DesktopSlot.MAP].intersect(this[pane]) != null }
 }
 
 internal fun desktopDensity(w: Int, h: Int, base: Float, safe: DisplayRect? = null, pack: DesktopPack? = null) =

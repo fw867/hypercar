@@ -142,8 +142,32 @@ class CarWithMapDisplaySelectionTest {
         assertEquals(replacement, state.current?.source)
     }
 
+    @Test fun carPlusSlowShellCannotHoldTheWritePermitOrQueueAnotherDump() {
+        val proof = io.github.hypercar.spike.CarPlusShellProof()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val blocker = java.util.concurrent.FutureTask {
+            proof.read(5000, { 0L }) {
+                entered.countDown()
+                release.await()
+                listOf("first")
+            }
+        }
+        Thread(blocker).start()
+        try {
+            assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertNull(proof.read(240, { 0L }) { error("busy") })
+        } finally { release.countDown() }
+        assertEquals(listOf("first"), blocker.get(2, java.util.concurrent.TimeUnit.SECONDS))
+        assertNull(proof.read(240, { 240L }) { error("expired") })
+        assertNull(proof.read(10, { 0L }) { Thread.sleep(1000); listOf("late") })
+    }
+
     @Test fun oversizedProofCanUseAFreshShellDumpButOnlyInsideTheSameDeadline() {
         var live = true
+        var attempts = 0
+        assertNull(carPlusProofDump({ true }, { throw IllegalStateException() }, { attempts++; listOf("DUMP TIMEOUT") }))
+        assertEquals(1, attempts)
         assertEquals(listOf("new"), carPlusProofDump({ live }, { null }, { listOf("new") }))
         assertEquals(listOf("fast"), carPlusProofDump({ live }, { listOf("fast") }, { error("duplicate") }))
         assertNull(carPlusProofDump({ live }, { null }, { live = false; listOf("late") }))

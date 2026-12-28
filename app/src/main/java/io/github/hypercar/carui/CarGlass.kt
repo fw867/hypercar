@@ -60,7 +60,7 @@ internal fun wallpaperCrop(sourceWidth: Int, sourceHeight: Int, bounds: DisplayR
 }
 
 @Composable
-internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -> Unit) {
+internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?, Boolean) -> Unit) {
     val receiver by CarReceiverUi.state.collectAsStateWithLifecycle()
     val dark = CarUiSettings.themeMode.isDark(receiver.effectiveUiNight, isSystemInDarkTheme())
     val context = LocalContext.current
@@ -73,22 +73,25 @@ internal fun CarGlassTheme(bounds: DisplayRect, content: @Composable (Bitmap?) -
     val layer = displayPack?.wallpaper?.layer(dark)
     val selection = CarUiSettings.wallpaper
     val custom = desktop.photo != null || layer != null
-    var wallpaper by remember(desktop, bounds, selection, dark) {
-        mutableStateOf(if (custom) null else CarWallpapers.cached(selection, dark))
+    var background by remember(desktop, bounds, selection, dark) {
+        mutableStateOf((if (custom) null else CarWallpapers.cached(selection, dark)) to false)
     }
     LaunchedEffect(context, desktop, bounds, selection, dark) {
-        if (wallpaper == null) wallpaper = withContext(Dispatchers.IO) {
-            desktop.photo?.let { runCatching { PersonalWallpaper.load(context, it) }.getOrNull() }
-                ?: layer?.let { runCatching { it.bitmap(context, emptyMap(), dark, bounds.width, bounds.height, 2048) }.getOrNull() }
-                ?: CarWallpapers.load(context, selection, dark)
+        if (background.first == null) background = withContext(Dispatchers.IO) {
+            val photo = desktop.photo?.let { runCatching { PersonalWallpaper.load(context, it) }.getOrNull() }
+            if (photo != null) return@withContext photo to false
+            val themed = layer?.let { runCatching { it.bitmap(context, emptyMap(), dark, bounds.width, bounds.height, 2048) }.getOrNull() }
+            if (themed != null) themed to (layer?.fill != null)
+            else CarWallpapers.load(context, selection, dark) to false
         }
     }
+    val (wallpaper, authoredFill) = background
     val lights = rememberFrost(wallpaper, bounds, remember(wallpaper) { glassSample(wallpaper, 64) })
     HyperCarTheme(if (dark) AppThemeMode.Dark else AppThemeMode.Light) {
         CompositionLocalProvider(LocalDesktopStyle provides desktop.style,
             LocalPanelPhase provides rememberCarLightPhase(),
             LocalDesktopPack provides displayPack) {
-            GlassLightSource(lights, frosted = true) { content(wallpaper) }
+            GlassLightSource(lights, frosted = true) { content(wallpaper, authoredFill) }
         }
     }
 }

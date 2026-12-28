@@ -66,6 +66,12 @@ object MapPreview {
         // The card may change before the cold launch returns. Offer retry on the next live card.
         var pendingAmapRetry = false
         var needsLaunchCheck = false
+        // Retirement is synchronous but detaching the surface can queue behind startup.
+        private val disconnected = java.util.concurrent.atomic.AtomicLong(-1L)
+        fun noteDisconnect(through: Long, at: Long) {
+            if (ticket <= through && id > 0) disconnected.compareAndSet(-1L, at)
+        }
+        fun disconnectedAtOr(now: Long) = disconnected.get().takeIf { it >= 0 } ?: now
 
         inline fun reserveClock(sameService: Boolean, release: (Int) -> Unit): Int? {
             if (id <= 0) return null
@@ -164,7 +170,7 @@ object MapPreview {
     internal fun ownsUcarDisplay(display: ProjectionDisplay, baidu: BaiduMapAccess?) =
         display.id > 0 && mapDisplay === display && activeProvider?.acceptsUcarNight(carMode, baidu) == true
     private var parkedMapCheck: Job? = null
-    private var parked: ParkedAmap? = null
+    @Volatile private var parked: ParkedAmap? = null
     private var amapSplashGuard: Job? = null
     private var cardSurface: Surface? = null
     private var cardDisplaySurface: Surface? = null
@@ -198,6 +204,7 @@ object MapPreview {
     }
 
     internal fun diagnosticDisplay(): ProjectionDisplay? = mapDisplay.takeIf { it.id > 0 }
+    internal fun noteDisconnect(ticket: Long) = mapDisplay.noteDisconnect(ticket, SystemClock.elapsedRealtime())
     internal fun diagnosticMapPackage(): String? = activeProvider?.packageName
     internal fun currentProjectionOutput(): ProjectionOutput? = attachedOutput?.takeIf {
         it.display === mapDisplay && (it.mode == MapPresentation.FULLSCREEN || visibleTarget?.let { card -> card === target && card.current() } == true)
@@ -753,22 +760,27 @@ object MapPreview {
 
     /** Called under the projection lifecycle lock, before creating the new home display. */
     internal suspend fun prepareProjection(ticket: Long, trace: MainScreenFirstFrame?, service: IBinder,
-                                           reconnectAt: Long, manualThrough: Long) = lock.withLock {
+                                           reconnectAt: Long, manualThrough: Long) {
+        val pending = lock.withLock {
+            // A queued manual stop may have lost the lifecycle lock to this start.
+            val prior = mapDisplay
+            if (stopped && prior.id > 0 && prior.ticket < ticket && prior.ticket <= manualThrough &&
+                activeProvider == MapProvider.AMAP && parked?.manual != true) {
+                parked = ParkedAmap(prior, SystemClock.elapsedRealtime(), manual = true)
+            }
+            parked
+        }
+        if (pending != null) pending.beforePrepare(reconnectAt, manualThrough) {
+            expireParkedMap(pending, lastAttempt = true)
+        }
+        prepareOutput(ticket, trace, service)
+    }
+
+    private suspend fun prepareOutput(ticket: Long, trace: MainScreenFirstFrame?, service: IBinder) = lock.withLock {
         discardReservation()
         val owner = HyperCarRepo.projectionOwner.value
         AmapAutoNavigation.stop()
         UcarMapAppearance.stop()
-        // A queued manual stop may have lost the lifecycle lock to this start.
-        val prior = mapDisplay
-        if (stopped && prior.id > 0 && prior.ticket < ticket && prior.ticket <= manualThrough &&
-            activeProvider == MapProvider.AMAP && parked?.manual != true) {
-            parked = ParkedAmap(prior, SystemClock.elapsedRealtime(), manual = true)
-        }
-        parked?.let { pending ->
-            pending.beforePrepare(reconnectAt, manualThrough) {
-                expireParkedMap(pending, lastAttempt = true)
-            }
-        }
         CarUiSettings.applySavedMap()
         // A retained phone task may still be guiding after an Auto launch failed.
         MapApps.resetLaunchSession(activeProvider?.takeIf { displayId > 0 })
@@ -782,7 +794,6 @@ object MapPreview {
         }
         val result = SpikeShell.prepareProjection(provider?.let(::displayName).orEmpty(), service)
         if (!result.startsWith("OK")) throw HomeStartFailure(HomeStartFailure.Stage.PREPARE, result)
-        cancelParkedMap()
         val prepared = ProjectionDisplay.fromShell(ticket, result, owner = service)
         val retainedId = prepared.id
         if (retainedId <= 0) MapApps.resetLaunchSession()
@@ -795,6 +806,9 @@ object MapPreview {
             prepared.needsLaunchCheck = mapDisplay.needsLaunchCheck
         }
         displayAlwaysUnlocked = SpikeShell.usedAlwaysUnlockedDisplayFlag(result)
+        // Keep the original timer until the new home really starts. Expiry and startup
+        // are serialized by SessionResourceLifecycle, including failed startup cleanup.
+        if (provider != MapProvider.AMAP || parked?.transfer(mapDisplay, prepared) != true) cancelParkedMap()
         mapDisplay = prepared
         retainedForCardRebind = mapDisplay.takeIf { retainedId > 0 && provider == MapProvider.AMAP }
         activeProvider = provider.takeIf { displayId > 0 }
@@ -942,14 +956,32 @@ object MapPreview {
         "高德原生布局 preview=$previewApplied fullscreen=$restored"
     }
 
-    suspend fun resumePreview(): Unit = lock.withLock {
+    suspend fun resumePreview() {
+        // While stopped no surface can launch a task. Do the slow task/window queries
+        // before taking the preview lock, and consume the proof only on this first bind.
+        val retained = lock.withLock {
+            retainedForCardRebind?.takeIf {
+                stopped && carMode && !it.pendingAmapRetry && !MapController.mapPausedForLock &&
+                    presentation == MapPresentation.CARD.nativeLayout(MapProvider.AMAP)
+            }
+        }
+        val empty = retained?.takeIf { display ->
+            inspectAmapDisplay(display.id, checkEmpty = true, current = {
+                stopped && mapDisplay === display && display.owner === SpikeShell.userServiceBinder &&
+                    display.ticket == CarUiCaster.projectionGeneration
+            }) == AmapOccupant.EMPTY
+        }
+        attachPreview(empty)
+    }
+
+    private suspend fun attachPreview(empty: ProjectionDisplay?): Unit = lock.withLock {
         clearMapOutputs()
         stopped = false
         fullscreen = false
         fullscreenGpuBridge = null
         val output = cardSurface?.takeIf { visibleTarget?.let { card -> card === target } == true && it.isValid }
         if (output != null) {
-            routeCard(output, deferLayout = MapController.mapPausedForLock)
+            routeCard(output, deferLayout = MapController.mapPausedForLock, verifiedEmpty = empty)
         } else if (displayId > 0) {
             mapDisplay.update(null)
         }
@@ -1038,7 +1070,21 @@ object MapPreview {
         }
     }
 
-    internal suspend fun retryRetainedCard(expected: Any, allowed: () -> Boolean): Unit = lock.withLock {
+    internal suspend fun retryRetainedCard(expected: Any, allowed: () -> Boolean) {
+        val original = mapDisplay
+        val retry = _cardRetry.value ?: return
+        if (retry !== expected || !allowed()) return
+        val occupant = inspectAmapDisplay(original.id, checkEmpty = true, current = {
+            mapDisplay === original && original.owner === SpikeShell.userServiceBinder &&
+                original.ticket == CarUiCaster.projectionGeneration && _cardRetry.value === retry && allowed() &&
+                !retry.matches(currentProjectionOutput(), lastCardFrameAtMs() ?: 0L)
+        })
+        applyCardRetry(expected, allowed, original, occupant)
+    }
+
+    private suspend fun applyCardRetry(expected: Any, allowed: () -> Boolean, original: ProjectionDisplay,
+                                       occupant: AmapOccupant): Unit = lock.withLock {
+        if (mapDisplay !== original) return@withLock
         val card = target ?: return@withLock
         val surface = cardSurface ?: return@withLock
         fun ownsCard() = target === card && visibleTarget === card && cardSurface === surface && !stopped && !fullscreen
@@ -1053,7 +1099,6 @@ object MapPreview {
         activeCardRetry = expected
         _cardRetry.value = null
         _status.value = CarUiText(R.string.car_map_opening, CarUiText(MapProvider.AMAP.labelRes))
-        val original = mapDisplay
         val engine = mapEngineOwner.value
         fun current() = activeCardRetry === expected && ownsCard() && surface.isValid && allowed() &&
             original.ticket == CarUiCaster.projectionGeneration && engine == HyperCarRepo.projectionOwner.value &&
@@ -1083,7 +1128,6 @@ object MapPreview {
             var requestActivity = true
             val wasUcar = carMode
             if (original.id > 0) {
-                val occupant = inspectAmapDisplay(original.id, checkEmpty = true, ::missing)
                 val arrived = retry.matches(currentProjectionOutput(), card.lastFrameAtMs)
                 // A split launch with a missing reply may have been classified as phone fallback.
                 // Never move a launcher task from the physical screen to resolve this ambiguity.
@@ -1117,7 +1161,11 @@ object MapPreview {
                 if (missing()) {
                     val attached = original.update(surface)
                     HyperCarRepo.log("CARUI-PREVIEW: retry reattach display=${original.id} resume=$requestActivity result=$attached")
-                    if (attached.startsWith("OK") && requestActivity && missing())
+                    if (!attached.startsWith("OK")) {
+                        finish(retry.matches(currentProjectionOutput(), card.lastFrameAtMs))
+                        return@withLock
+                    }
+                    if (requestActivity && missing())
                         resumeAmapTask(original.id, MapPresentation.FULLSCREEN, ::missing)
                 }
             } else {
@@ -1253,7 +1301,8 @@ object MapPreview {
         publishCardFrame(probe, reused = true)
     }
 
-    private suspend fun routeCard(output: Surface, deferLayout: Boolean, canStart: (() -> Boolean)? = null): Boolean {
+    private suspend fun routeCard(output: Surface, deferLayout: Boolean, canStart: (() -> Boolean)? = null,
+                                  verifiedEmpty: ProjectionDisplay? = null): Boolean {
         val card = target ?: return false
         val retained = mapDisplay
         val split = CarUiCaster.splitDesktop
@@ -1278,7 +1327,7 @@ object MapPreview {
         }
         return runCatching {
             route(output, card.width, card.height, MapPresentation.CARD, canStart = ::current,
-                splitLaunch = split && canStart == null)
+                splitLaunch = split && canStart == null, verifiedEmpty = verifiedEmpty)
         }.onFailure {
             if (it is CancellationException) throw it
             if (!current()) return@onFailure
@@ -1323,13 +1372,20 @@ object MapPreview {
         }
     }
 
+    // All parked timer changes run under the projection lifecycle mutex. Do not
+    // suspend between accepting the session and cancelling this display's timer.
+    internal fun confirmProjection(ticket: Long) {
+        if (!stopped && mapDisplay.ticket == ticket && CarUiCaster.projectionGeneration == ticket)
+            cancelParkedMap()
+    }
+
     private fun cancelParkedMap() {
         parkedMapCheck?.cancel()
         parkedMapCheck = null
         parked = null
     }
 
-    /** Under lock. Recheck elapsed time on reconnect too, since timers can sleep with the phone. */
+    /** Under the lifecycle lock. Never block the preview mutex on dumpsys. */
     private suspend fun expireParkedMap(pending: ParkedAmap, lastAttempt: Boolean): Boolean {
         val display = pending.display
         val service = display.owner ?: return true
@@ -1348,11 +1404,15 @@ object MapPreview {
             finishUcar = state.ucar, lastAttempt = lastAttempt, current = ::current)
         HyperCarRepo.log("CARUI-PREVIEW: retire display=${display.id} occupant=$state result=$result")
         if (!result.startsWith("OK")) return false
-        displayId = -1
-        presentation = null
-        carMode = false
-        activeProvider = null
-        parked = null
+        lock.withLock {
+            if (parked === pending && mapDisplay === display && stopped) {
+                displayId = -1
+                presentation = null
+                carMode = false
+                activeProvider = null
+                parked = null
+            }
+        }
         return true
     }
 
@@ -1374,7 +1434,7 @@ object MapPreview {
             repeat(3) { attempt ->
                 if (attempt > 0) delay(1_000L)
                 val done = lifecycle.serializeMapExpiry {
-                    lock.withLock { expireParkedMap(pending, lastAttempt = attempt == 2) }
+                    expireParkedMap(pending, lastAttempt = attempt == 2)
                 }
                 if (done) return@launch
             }
@@ -1412,7 +1472,8 @@ object MapPreview {
     private suspend fun route(output: Surface, w: Int, h: Int, nextPresentation: MapPresentation,
                               canStart: (() -> Boolean)? = null,
                               recoveringProvider: MapProvider? = null, resumeRetainedCard: Boolean = false,
-                              splitLaunch: Boolean = false, requestActivity: Boolean = true): Int {
+                              splitLaunch: Boolean = false, requestActivity: Boolean = true,
+                              verifiedEmpty: ProjectionDisplay? = null): Int {
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         clearMapOutputs()
         val beganAt = SystemClock.uptimeMillis()
@@ -1458,20 +1519,10 @@ object MapPreview {
         // failed. Recheck on the next attachment, never on the frame path.
         if (mapDisplay.needsLaunchCheck && !resumeRetainedCard) discardFailedDisplay(mapDisplay, mayHaveTask = true)
         fun cardDrew() = card != null && card.lastFrameAtMs >= beganAt
-        var reopenEmpty = false
-        // Validate only the first attachment after a disconnect. A shell-owned display
-        // can outlive its last task. Reopen UCar on that display before waiting for frames.
-        if (provider == MapProvider.AMAP && carMode && !resumeRetainedCard &&
-            mapDisplay === retainedForCardRebind && presentation == layout && !mapDisplay.pendingAmapRetry) {
-            val retained = mapDisplay
-            fun current() = mapDisplay === retained && retained.owner === SpikeShell.userServiceBinder &&
-                CarUiCaster.projectionGeneration == retained.ticket && session === MapApps.launchSession &&
-                canStart?.invoke() != false
-            val state = inspectAmapDisplay(retained.id, checkEmpty = true, ::current)
-            checkMap(current()) { CarUiText(R.string.car_map_recovery_cancelled) }
-            reopenEmpty = state == AmapOccupant.EMPTY && !cardDrew()
-            HyperCarRepo.log("CARUI-PREVIEW: reuse display=$displayId occupant=$state reopen=$reopenEmpty")
-        }
+        val reopenEmpty = verifiedEmpty != null && verifiedEmpty === mapDisplay && verifiedEmpty === retainedForCardRebind &&
+            verifiedEmpty.owner === SpikeShell.userServiceBinder && verifiedEmpty.ticket == CarUiCaster.projectionGeneration &&
+            provider == MapProvider.AMAP && carMode && presentation == layout && !mapDisplay.pendingAmapRetry && !cardDrew()
+        if (reopenEmpty) HyperCarRepo.log("CARUI-PREVIEW: reuse display=$displayId occupant=EMPTY reopen=true")
         checkMap(canStart?.invoke() != false) { CarUiText(R.string.car_map_recovery_cancelled) }
         if (displayId > 0) {
             val destination = if (nextPresentation == MapPresentation.CARD) cardBridge else fullscreenGpuBridge
@@ -1802,6 +1853,13 @@ private class MapTextureView(context: android.content.Context) : TextureView(con
  */
 private class MapViewport(val map: MapTextureView) : android.widget.FrameLayout(map.context) {
     private val canvas = MapCanvas()
+    var viewport: DisplayRect? = null
+        set(value) {
+            if (field == value) return
+            map.cancelTouches()
+            field = value
+            requestLayout()
+        }
     init {
         addView(map)
         map.pivotX = 0f
@@ -1819,7 +1877,8 @@ private class MapViewport(val map: MapTextureView) : android.widget.FrameLayout(
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         if (changed) map.cancelTouches()
-        val fit = MapFit.inside(map.measuredWidth, map.measuredHeight, r - l, b - t)
+        val bounds = DisplayRect(0, 0, r - l, b - t)
+        val fit = MapFit.inside(map.measuredWidth, map.measuredHeight, viewport?.intersect(bounds) ?: bounds)
         map.layout(fit.x, fit.y, fit.x + map.measuredWidth, fit.y + map.measuredHeight)
         map.scaleX = fit.scale
         map.scaleY = fit.scale
@@ -1828,7 +1887,7 @@ private class MapViewport(val map: MapTextureView) : android.widget.FrameLayout(
 
 @Composable
 internal fun MapPreviewView(modifier: Modifier, themed: Boolean, interactive: Boolean,
-    desktopSession: MapLaunchSession) {
+    desktopSession: MapLaunchSession, viewport: DisplayRect? = null) {
     val description = carString(R.string.car_navigation)
     AndroidView(modifier = modifier, factory = { context ->
         MapPreview.init(context)
@@ -1873,6 +1932,7 @@ internal fun MapPreviewView(modifier: Modifier, themed: Boolean, interactive: Bo
         }
         if (themed) MapViewport(map) else map
     }, update = { host ->
+        if (host is MapViewport) host.viewport = viewport
         val map = if (host is MapViewport) host.map else host as MapTextureView
         // A cancelled divider drag can leave the same texture in place.
         if (map.isEnabled && !interactive) map.cancelTouches()

@@ -19,6 +19,39 @@ class DesktopLayoutTest {
         getJSONObject(slot).put(if (portrait) "portraitBox" else "box", JSONArray(box))
     }
 
+    @Test fun menuAvoidsFloatingDockOnWidePortraitAndSideLayouts() {
+        for ((w, h, dock) in listOf(
+            Triple(2736, 800, DisplayRect(1680, 640, 1024, 144)),
+            Triple(540, 960, DisplayRect(8, 10, 524, 90)),
+            Triple(1280, 480, DisplayRect(12, 8, 88, 464)),
+            Triple(1280, 480, DisplayRect(1140, 8, 88, 464)),
+        )) {
+            val page = dock.menuBesideDock(w, h)
+            assertNull(page.intersect(dock))
+            assertEquals(page, page.intersect(DisplayRect(0, 0, w, h)))
+            assertTrue(page.width * page.height > w * h * .75)
+        }
+    }
+
+    @Test fun onlyAnOverlappingOpenPaneRefitsTheTextureInsideTheClearArea() {
+        for (pane in listOf(DesktopSlot.MUSIC, DesktopSlot.APP)) {
+            val pack = theme { move("map", "[0,0,1000,1000]") }
+            val host = DesktopHost(pack, pack.resolve(2736, 800, 1.6f))
+            val handle = host.handle(pane, 2736, 800, 1.6f)
+            val clear = host.mapControls(1.6f, pane, handle, false)
+            val viewport = requireNotNull(host.mapViewport(pane, false, clear))
+            assertNull(viewport.intersect(host[pane]))
+            val fit = MapFit.inside(2736, 800, viewport)
+            assertTrue(fit.x >= viewport.x && fit.y >= viewport.y)
+            assertTrue(fit.x + 2736 * fit.scale <= viewport.right + 1)
+            assertTrue(fit.y + 800 * fit.scale <= viewport.bottom + 1)
+            assertNull(host.mapViewport(pane, true, clear))
+            val split = theme {}
+            assertNull(DesktopHost(split, split.resolve(2736, 800, 1.6f)).mapViewport(pane, false, clear))
+        }
+        assertEquals(MapFit(.5f, 320, 100), MapFit.inside(1280, 480, DisplayRect(320, 80, 640, 280)))
+    }
+
     @Test fun dockCannotHideEitherWindowAndOnlyTheAffectedOrientationFallsBack() {
         for (slot in listOf("music", "app", "clock", "weather", "lyrics")) {
             val unsafe = theme { move(slot, "[624,185,367,720]") }

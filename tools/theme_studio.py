@@ -3,8 +3,10 @@ import base64
 import hashlib
 import io
 import json
+import os
 import re
 import sys
+import tempfile
 import threading
 import zipfile
 import zlib
@@ -112,6 +114,41 @@ def import_theme(raw):
     return dict(theme=theme, images=images)
 
 
+class DraftStore:
+    """The working document may contain unreferenced materials and incomplete edits."""
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def read(self):
+        with self.lock:
+            if not self.path.exists():
+                return None
+            check(self.path.stat().st_size <= 13 << 20, "草稿大小")
+            return json.loads(self.path.read_bytes(), object_pairs_hook=unique)
+
+    def write(self, data, final=False):
+        with self.lock:
+            if self.closed:
+                return
+            check(len(data) <= 13 << 20, "草稿大小")
+            draft = json.loads(data, object_pairs_hook=unique)
+            check(draft.get("format") == 1 and isinstance(draft.get("theme"), dict), "草稿格式")
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False)
+            name = Path(tmp.name)
+            try:
+                with tmp:
+                    tmp.write(data)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                name.replace(self.path)
+            finally:
+                name.unlink(missing_ok=True)
+            self.closed = final
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         if sys.stderr is not None:
@@ -149,6 +186,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = import_theme(data)
             elif self.path == "/export":
                 result = export_theme(**json.loads(data.decode(), object_pairs_hook=unique))
+            elif self.path == "/draft/read":
+                result = self.server.draft.read()
+            elif self.path == "/draft/save":
+                self.server.draft.write(data)
+                result = True
             else:
                 return self.send_error(404)
             self.reply(encode(result))
@@ -161,9 +203,33 @@ def run_editor():
 
     webview.settings["ALLOW_DOWNLOADS"] = True
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        folder = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "HyperCar" / "ThemeStudio"
+        server.draft = DraftStore(folder / "draft.json")
         url = f"http://127.0.0.1:{server.server_port}/"
-        webview.create_window("HyperCar · 主题工作室", url, width=1360, height=840,
-                              min_size=(900, 580), background_color="#191d24")
+        window = webview.create_window("HyperCar · 主题工作室", url, width=1360, height=840,
+                                       min_size=(900, 580), background_color="#191d24")
+        closing = threading.Event()
+
+        def flush_and_close():
+            # WebView2 executes scripts on the UI thread. Let FormClosing return first.
+            try:
+                raw = window.run_js("window.captureDraft?.()")
+                if raw:
+                    server.draft.write(raw.encode(), final=True)
+            except Exception:
+                if not window.create_confirmation_dialog("草稿保存失败", "尚有更改未保存。仍要退出吗？"):
+                    closing.clear()
+                    return
+            window.destroy()
+
+        def on_close():
+            if closing.is_set() or not window.events.loaded.is_set():
+                return True
+            closing.set()
+            threading.Thread(target=flush_and_close, daemon=True).start()
+            return False
+
+        window.events.closing += on_close
         worker = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
         worker.start()
         try:

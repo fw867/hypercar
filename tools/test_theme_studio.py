@@ -3,19 +3,42 @@ import base64
 import io
 import json
 import socket
+import tempfile
 import unittest
 import zipfile
-from unittest.mock import Mock, patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
-from theme_studio import b64, export_theme, import_theme, run_editor, templates
+from theme_studio import DraftStore, b64, encode, export_theme, import_theme, run_editor, templates
+
+
+class DraftTest(unittest.TestCase):
+    def test_draft_round_trip_preserves_unused_materials_and_last_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test" / "draft.json"
+            store = DraftStore(path)
+            self.assertIsNone(store.read())
+            draft = dict(format=1, theme=dict(materials={"Sea": {"background": {"color": "#FFFFFF"}}}),
+                         aliases={"Sea": "海蓝"}, images={"day": "encoded"}, width=2736, height=800)
+            store.write(encode(draft))
+            self.assertEqual(DraftStore(path).read(), draft)
+            with self.assertRaises(ValueError):
+                store.write(b'{}')
+            with patch.object(Path, "replace", side_effect=OSError("busy")), self.assertRaises(OSError):
+                store.write(encode(dict(draft, width=1920)))
+            self.assertEqual(store.read(), draft)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            store.write(encode(dict(draft, width=1440)), final=True)
+            store.write(encode(draft))
+            self.assertEqual(DraftStore(path).read()["width"], 1440)
 
 
 class WindowLifetimeTest(unittest.TestCase):
     def test_server_lifetime_follows_window(self):
         for fail in (False, True):
-            gui = Mock(settings={})
+            gui = MagicMock(settings={})
 
             def message_loop(**kwargs):
                 url = gui.create_window.call_args.args[1]

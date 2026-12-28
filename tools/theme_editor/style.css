@@ -147,6 +147,22 @@ aside {
   border-color: #345853;
   background: #203f3d;
 }
+#materials, #draft {
+  width: 100%;
+  margin-top: 8px;
+}
+#draft {
+  color: var(--dim);
+  font-size: 12px;
+}
+#draft.warn {color:#ffc585}
+.material-item {
+  border-top:1px solid var(--line);
+  padding:12px 0;
+  overflow-wrap:anywhere;
+}
+.material-item p {margin:4px 0}
+.material-item button {margin:0 6px 0 0}
 .orientation {
   display: flex;
   flex-direction: column;

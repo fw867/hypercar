@@ -5,6 +5,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlayerKeyTest {
+    @Test fun retainedPlayerAcceptsOnlyTheNewReceiverAndTheDisplayedTrack() {
+        val music = NowPlaying(available = true, durationMs = 120_000, mediaDetails =
+            MediaPlaybackDetails(canSeek = true, sessionRevision = 7, trackRevision = 9))
+        val old = MusicCardOwner(3, 7)
+        val active = MusicCardOwner(4, 7)
+        assertFalse(old.matches(4, 7))
+        assertTrue(active.matches(4, 7))
+        assertFalse(active.matches(4, 8))
+        assertEquals(30_000L, music.lyricSeekPosition(active.session, 9, .25f))
+        assertNull(music.lyricSeekPosition(active.session, 8, .25f))
+        assertNull(music.lyricSeekPosition(6, 9, .25f))
+    }
+
     @Test fun applePressAlwaysGetsAReleaseAndDoesNotRetryAnAcceptedPress() {
         val events = mutableListOf<Int>()
         assertTrue(sendPlayerKey(APPLE_MUSIC_PACKAGE) {

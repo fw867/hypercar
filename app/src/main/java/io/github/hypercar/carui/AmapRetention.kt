@@ -6,8 +6,18 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** A display number can be recycled, even by the same shell process. */
-internal class ParkedAmap(val display: MapPreview.ProjectionDisplay, now: Long, val manual: Boolean) {
-    val deadline = now + if (manual) 0L else 60_000L
+internal class ParkedAmap(display: MapPreview.ProjectionDisplay, now: Long, val manual: Boolean) {
+    var display = display
+        private set
+    val deadline = if (manual) now else display.disconnectedAtOr(now) + 60_000L
+
+    // Preparing a new encoder changes the ticket, not the shell display or its expiry.
+    fun transfer(previous: MapPreview.ProjectionDisplay, prepared: MapPreview.ProjectionDisplay): Boolean {
+        if (manual || display !== previous || prepared.id <= 0 || previous.id != prepared.id ||
+            previous.owner !== prepared.owner || prepared.ticket < previous.ticket) return false
+        display = prepared
+        return true
+    }
 
     fun canReclaim(startedAt: Long, manualThrough: Long) =
         !manual && display.ticket > manualThrough && startedAt <= deadline

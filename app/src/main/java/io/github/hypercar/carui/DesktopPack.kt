@@ -268,6 +268,11 @@ internal object ThemeFormat {
 /** Fit with uniform scale. TextureView stays at the same physical buffer size for the session. */
 internal data class MapFit(val scale: Float, val x: Int, val y: Int) {
     companion object {
+        fun inside(sourceW: Int, sourceH: Int, viewport: DisplayRect): MapFit {
+            val fit = inside(sourceW, sourceH, viewport.width, viewport.height)
+            return fit.copy(x = viewport.x + fit.x, y = viewport.y + fit.y)
+        }
+
         fun inside(sourceW: Int, sourceH: Int, w: Int, h: Int): MapFit {
             val scale = minOf(w.toFloat() / sourceW, h.toFloat() / sourceH)
             return MapFit(scale, ((w - sourceW * scale) / 2).roundToInt(), ((h - sourceH * scale) / 2).roundToInt())

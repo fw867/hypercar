@@ -74,6 +74,20 @@ class LockedMapInputTest {
         assertFalse(read(lost.replace("mapFrozen=false", "mapFrozen=unknown")).lostFocus)
     }
 
+    @Test fun idleLockShadeAndNullRequestNeedIndependentMapAndImeProof() {
+        val dump = lost.replace("123 $component' result", "<null>' result")
+            .replace("mDisplayId=0 rootTasks=1", "mDisplayId=0 rootTasks=1\nmInputMethodTarget=Window{abc u0 NotificationShade}")
+        assertEquals(123, read(dump).confirmedTask(read(dump)))
+        for (conflict in listOf(
+            dump.replace("NotificationShade}", "NotificationShade}\nmIsImeShowing=true"),
+            dump.replace("NotificationShade}", "phone.app/.Editor}"),
+            dump.replace("mCurTokenDisplayId=428", "mCurTokenDisplayId=0"),
+            dump.replace("NO_WINDOW", "NOT_VISIBLE"),
+            dump.replace("t123}", "invalid}"),
+            dump.replace("mCurrentFocus=null", "mCurrentFocus=$name"),
+        )) assertFalse(read(conflict).lostFocus)
+    }
+
     @Test fun binderCheckCannotExtendDeadlineOrReviveRetiredScreen() {
         val deadline = MapFocusDeadline(100)
         var now = 850L

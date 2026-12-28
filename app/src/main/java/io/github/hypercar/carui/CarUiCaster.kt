@@ -100,7 +100,9 @@ object CarUiCaster {
     }
     internal val usesIndependentOutput: Boolean get() = independentFrameSink != null
 
-    private val lifecycle = SessionResourceLifecycle()
+    private val lifecycle = SessionResourceLifecycle { ticket ->
+        if (running) MapPreview.confirmProjection(ticket)
+    }
     private val manualStopThrough = AtomicLong(-1L)
     internal val projectionGeneration get() = lifecycle.ticket()
     internal val splitDesktop get() = activeDesktop.pack.usesSplitLayout(usesIndependentOutput)
@@ -124,7 +126,7 @@ object CarUiCaster {
                                current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
         val reconnectAt = SystemClock.elapsedRealtime()
-        return lifecycle.start(ticket, current, { stopLocked() }) create@{
+        return lifecycle.start(ticket, current, { stopAndParkBefore(ticket) }) create@{
             fun active() = lifecycle.isCurrent(ticket) && current()
             val app = context.applicationContext
             if (attempt <= 0 || usesIndependentOutput || running) {
@@ -1381,17 +1383,23 @@ object CarUiCaster {
         manualStopThrough.updateAndGet { maxOf(it, ticket) }
     }
 
+    // The next start may win the lifecycle lock before the queued stop. Arm the
+    // old display's expiry before prepareProjection can transfer it to a new ticket.
+    private suspend fun stopAndParkBefore(ticket: Long) {
+        stopLocked()
+        MapPreview.parkAfterProjection(ticket, manualStopThrough.get(), lifecycle)
+    }
+
     /** Retire synchronously; all cleanup stays off the UI thread. */
     fun stopAsync(manualDisconnect: Boolean? = null) {
         // A new start may acquire the lifecycle lock before the queued stop. Its
         // cleanup still has to honour a manual end, but never on the new ticket.
-        if (manualDisconnect == true) noteManualMapStop(lifecycle.ticket())
+        val ticket = lifecycle.ticket()
+        MapPreview.noteDisconnect(ticket)
+        if (manualDisconnect == true) noteManualMapStop(ticket)
         val retired = lifecycle.retire()
         scope.launch {
-            lifecycle.stop(retired) {
-                stopLocked()
-                if (manualDisconnect != null) MapPreview.parkAfterProjection(retired, manualStopThrough.get(), lifecycle)
-            }
+            lifecycle.stop(retired) { stopAndParkBefore(retired) }
         }
     }
 

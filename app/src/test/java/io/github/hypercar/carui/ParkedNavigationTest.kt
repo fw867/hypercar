@@ -61,6 +61,33 @@ class ParkedNavigationTest {
         }
     }
 
+    @Test fun aQueuedStopAndAnOvertakingStartShareTheFirstDisconnectTime() {
+        val old = MapPreview.ProjectionDisplay(3, 18)
+        old.noteDisconnect(3, 5_000)
+        old.noteDisconnect(4, 63_000)
+        val park = ParkedAmap(old, 65_000, false)
+        assertEquals(65_000L, park.deadline)
+        assertTrue(park.canReclaim(65_000, 2))
+        assertFalse(park.canReclaim(65_001, 2))
+        val fresh = MapPreview.ProjectionDisplay(5, 18)
+        fresh.noteDisconnect(4, 5_000)
+        assertEquals(130_000L, ParkedAmap(fresh, 70_000, false).deadline)
+        assertFalse(park.due(70_000, fresh, true, true))
+    }
+
+    @Test fun failedStartsKeepTheOriginalTimerAndOnlyTransferTheSameDisplay() {
+        val original = MapPreview.ProjectionDisplay(3, 18)
+        val pending = ParkedAmap(original, 5_000, false)
+        val retry = MapPreview.ProjectionDisplay(4, 18)
+        assertTrue(pending.transfer(original, retry))
+        assertFalse(pending.transfer(original, retry))
+        assertFalse(pending.transfer(retry, MapPreview.ProjectionDisplay(5, 19)))
+        assertTrue(pending.due(65_000, retry, true, true))
+        assertFalse(pending.due(65_000, original, true, true))
+        assertFalse(pending.canReclaim(65_001, 2))
+        assertFalse(ParkedAmap(original, 0, true).transfer(original, retry))
+    }
+
     @Test fun reconnectWinsOverLateCleanupEvenIfTheNumericIdIsReused() {
         val old = MapPreview.ProjectionDisplay(3, 18)
         val pending = ParkedAmap(old, 0, false)

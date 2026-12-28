@@ -751,16 +751,23 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             return "ERR invalid caller or display"
         val identity = android.os.Binder.clearCallingIdentity()
         return try {
+            val owned = synchronized(lock) {
+                if (!owner.isBinderAlive || !displayLease.owns(owner)) return "stale"
+                displays[displayId] ?: return "OK released=false"
+            }
+            val surface = owned.surface
+            val name = owned.display.name
+            fun stillOwned() = displays[displayId] === owned && owned.surface === surface &&
+                owner.isBinderAlive && displayLease.owns(owner) && owned !in repairingOutputs
+            if (!admitAmapDisplayRemoval(displayId, name, retiring, surface != null, finishUcar, true) ||
+                !admission.isCurrent || !synchronized(lock) { stillOwned() }) return "stale"
+            // Neither the admission callback nor the window policy RPC may hold the display lock.
+            val mode = if (finishUcar) ShellDisplayWindow.destroyContentOnRemoval(displayId) else null
+            if (finishUcar && !admission.isCurrent) return "stale"
             synchronized(lock) {
-                if (!owner.isBinderAlive || !displayLease.owns(owner)) return@synchronized "stale"
-                val owned = displays[displayId] ?: return@synchronized "OK released=false"
-                if (!admitAmapDisplayRemoval(displayId, owned.display.name, retiring, owned.surface != null,
-                        finishUcar, admission.isCurrent)) return@synchronized "stale"
-                if (!finishUcar) return@synchronized releaseDisplayById(displayId)
-                // Finish activities on this display instead of moving them to the phone.
-                val mode = ShellDisplayWindow.destroyContentOnRemoval(displayId)
-                if (mode != "destroy" && !lastAttempt) return@synchronized "RETRY contentOnRemoval=$mode"
-                "${releaseDisplayById(displayId)} contentOnRemoval=$mode"
+                if (!stillOwned()) return@synchronized "stale"
+                if (mode != null && mode != "destroy" && !lastAttempt) return@synchronized "RETRY contentOnRemoval=$mode"
+                releaseDisplayById(displayId) + (mode?.let { " contentOnRemoval=$it" } ?: "")
             }
         } finally {
             android.os.Binder.restoreCallingIdentity(identity)
@@ -1154,6 +1161,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         val identity = android.os.Binder.clearCallingIdentity()
         return try {
             val vd = synchronized(lock) { displays[displayId] } ?: return "missing"
+            val surface = vd.surface ?: return "stale"
             val provider = io.github.hypercar.carui.MapProvider.entries.singleOrNull {
                 vd.display.name == "hypercar-map-${it.id}"
             } ?: return "not_map"
@@ -1168,16 +1176,17 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             if (top.taskId != taskId || top.topActivity?.packageName != provider.packageName ||
                 top.javaClass.getField("displayId").getInt(top) != displayId ||
                 !top.javaClass.getField("isVisible").getBoolean(top)) return "task_changed"
+            if (!deadline.permits(SystemClock::elapsedRealtime, admission::isCurrent)) return "stale"
+            if (!mapFocusDisplay(displayId, vd.display.displayId, vd.display.flags)) return "not_isolated"
+            if (!vd.display.isValid || vd.display.state != Display.STATE_ON) return "stale"
             synchronized(lock) {
-                if (!mapFocusDisplay(displayId, vd.display.displayId, vd.display.flags)) return "not_isolated"
                 if (displays[displayId] !== vd || !displayLease.owns(owner) || !owner.isBinderAlive ||
                     mapTouches[displayId]?.busy == true || vd in repairingOutputs ||
-                    !vd.display.isValid || vd.display.state != Display.STATE_ON ||
-                    vd.surface?.isValid != true || !deadline.permits(SystemClock::elapsedRealtime, admission::isCurrent))
+                    vd.surface !== surface || !surface.isValid || !deadline.fresh(SystemClock.elapsedRealtime()))
                     return "stale"
-                focus.invoke(atm, displayId)
-                "requested"
             }
+            focus.invoke(atm, displayId)
+            "requested"
         } catch (e: Exception) {
             "unconfirmed_${(e.cause ?: e).javaClass.simpleName}"
         } finally {

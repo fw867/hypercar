@@ -55,6 +55,11 @@ private fun MediaController.sendCardKey(code: Int): Boolean {
     }
 }
 
+// A home can outlive its receiver session, and a player can outlive both.
+internal data class MusicCardOwner(val home: Long, val session: Long) {
+    fun matches(currentHome: Long, player: Long) = home == currentHome && session == player
+}
+
 internal class AppleCardSeeks {
     private val revision = java.util.concurrent.atomic.AtomicLong()
     fun advance() = revision.incrementAndGet()
@@ -1824,12 +1829,12 @@ object MusicBridge {
         }
     }
 
-    private fun ownsCard(home: Long, session: Long): Boolean =
-        CarUiCaster.running && CarReceiverUi.state.value.session == home && session == sessionGeneration &&
+    private fun ownsCard(owner: MusicCardOwner): Boolean =
+        CarUiCaster.running && owner.matches(CarReceiverUi.state.value.session, sessionGeneration) &&
             observedSelectionRevision == packageSwitchRevision.get()
 
-    internal fun cardKey(home: Long, session: Long, code: Int) = onMusicThread(wait = false) {
-        if (!ownsCard(home, session)) return@onMusicThread
+    internal fun cardKey(owner: MusicCardOwner, code: Int) = onMusicThread(wait = false) {
+        if (!ownsCard(owner)) return@onMusicThread
         val target = controller ?: return@onMusicThread
         when (code) {
             KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> {
@@ -1849,7 +1854,8 @@ object MusicBridge {
             else -> return@onMusicThread
         }
         runCatching {
-            if (target.sendCardKey(code) || target !== controller || !ownsCard(home, session)) return@runCatching
+            if (target !== controller || !ownsCard(owner)) return@runCatching
+            if (target.sendCardKey(code) || target !== controller || !ownsCard(owner)) return@runCatching
             val controls = target.transportControls
             when (code) {
                 KeyEvent.KEYCODE_MEDIA_PLAY -> controls.play()
@@ -2260,8 +2266,9 @@ object MusicBridge {
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val appleSeekWorker by lazy { kotlinx.coroutines.Dispatchers.IO.limitedParallelism(1) }
 
-    internal fun seekFromLyrics(home: Long, session: Long, track: Long, fraction: Float) = onMusicThread(wait = false) {
-        if (!musicDisplayConnected || !ownsCard(home, session)) return@onMusicThread
+    internal fun seekFromLyrics(owner: MusicCardOwner, track: Long, fraction: Float) = onMusicThread(wait = false) {
+        if (!musicDisplayConnected || !ownsCard(owner)) return@onMusicThread
+        val session = owner.session
         val position = _state.value.lyricSeekPosition(session, track, fraction) ?: return@onMusicThread
         val target = controller ?: return@onMusicThread
         if (_state.value.packageName != APPLE_MUSIC_PACKAGE) {
@@ -2278,8 +2285,8 @@ object MusicBridge {
         fun current(): Boolean {
             val ui = CarReceiverUi.state.value
             val now = _state.value
-            return musicDisplayConnected && CarUiCaster.running && ui.session == home && !ui.limits.musicLists &&
-                playbackEngine == receipt.engine && sessionGeneration == session &&
+            return musicDisplayConnected && CarUiCaster.running && owner.matches(ui.session, sessionGeneration) &&
+                !ui.limits.musicLists && playbackEngine == receipt.engine &&
                 packageSwitchRevision.get() == receipt.selection && now.packageName == APPLE_MUSIC_PACKAGE &&
                 now.lyricSeekPosition(session, track, fraction) == position &&
                 SystemClock.elapsedRealtime() - receipt.timeMs in 0L..1500L
@@ -2315,7 +2322,8 @@ object MusicBridge {
     private fun favoriteAction(ps: PlaybackState?, rated: Boolean?): PlaybackState.CustomAction? =
         FavoriteActionLabels.select(ps?.customActions.orEmpty(), rated) { it.name.toString() }
 
-    fun toggleFavorite() = onMusicThread {
+    internal fun toggleFavorite(owner: MusicCardOwner, track: Long) = onMusicThread(wait = false) {
+        if (!ownsCard(owner) || _state.value.mediaDetails.trackRevision != track) return@onMusicThread
         val c = controller ?: return@onMusicThread
         if (!_state.value.canLike) return@onMusicThread
         runCatching {

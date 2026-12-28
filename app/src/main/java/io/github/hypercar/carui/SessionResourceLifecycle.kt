@@ -4,10 +4,12 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /** Serializes creation/destruction while invalidating queued work immediately on stop. */
-internal class SessionResourceLifecycle {
+internal class SessionResourceLifecycle(private val onStarted: (Long) -> Unit = {}) {
     private val generation = AtomicLong()
     private val changes = Mutex()
     private var owner = -1L
@@ -26,8 +28,15 @@ internal class SessionResourceLifecycle {
             owner = ticket
             try {
                 val result = create()
-                if (isCurrent(ticket) && current()) result else {
-                    cleanup(); owner = -1L; null
+                currentCoroutineContext().ensureActive()
+                if (isCurrent(ticket) && current() && isCurrent(ticket)) {
+                    // Expiry must stay armed through startup callbacks and the final owner check.
+                    if (result != null) onStarted(ticket)
+                    result
+                } else {
+                    withContext(NonCancellable) { cleanup() }
+                    owner = -1L
+                    null
                 }
             } catch (error: Throwable) {
                 withContext(NonCancellable) { cleanup() }; owner = -1L

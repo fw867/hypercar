@@ -31,6 +31,7 @@ const required = ["map", "music", "app", "dock"],
 let theme,
   templates,
   images = {},
+  aliases = {},
   selected = "music",
   pane = "music",
   tab = "panel",
@@ -73,6 +74,7 @@ function modal(title) {
 function snapshot() {
   return {
     theme: clone(theme),
+    aliases: { ...aliases },
     images: { ...images },
     selected,
     pane,
@@ -84,12 +86,13 @@ function remember() {
   if (theme) undo.push(snapshot());
   if (undo.length > 50) undo.shift();
   redo.length = 0;
+  draftChanged();
 }
 function travel(from, to) {
   if (!from.length) return;
   to.push(snapshot());
   const state = from.pop();
-  ({ theme, images, selected, pane } = state);
+  ({ theme, aliases, images, selected, pane } = state);
   resize(state.width, state.height);
 }
 $("undo").onclick = () => travel(undo, redo);
@@ -259,6 +262,7 @@ function resize(w, h) {
   $("size").value = canvas.width + "×" + canvas.height;
   if ($("size").selectedIndex < 0) $("size").value = "";
   refresh();
+  draftChanged();
 }
 $("size").onchange = () => {
   if ($("size").value) resize(...$("size").value.split("×"));
@@ -341,6 +345,7 @@ frame.onpointermove = (e) => {
   coords(selected).forEach((v, i) => ($("box" + i).value = v));
 };
 frame.onlostpointercapture = () => {
+  if (drag?.changed) draftChanged();
   drag = null;
   refresh();
 };
@@ -513,6 +518,7 @@ function advanced(title, data, apply) {
           await send("/import", JSON.stringify(output()));
           undo.push(old);
           redo.length = 0;
+          draftChanged();
           dialog.close();
           refresh();
         } catch (err) {
@@ -595,29 +601,54 @@ function gradient(f, dual) {
       field(xy, "中心 " + axis, f, "center" + axis, 50, 0, 100);
   }
 }
-function material(p) {
-  const options = {
-    glass: "液态玻璃",
-    matte: "雾面",
-    solid: "不透明",
-    clear: "透明",
-  };
-  for (let name of Object.keys(theme.materials || {}))
-    options[":" + name] = "共享 · " + name;
-  options.new = "＋ 新建独立材质";
-  choice(
-    root,
-    "组件材质",
-    options,
-    p.material ? ":" + p.material : p.finish || "glass",
-    (v) => {
-      if (v === "new") {
-        let n = 1;
-        theme.materials ??= {};
-        while (theme.materials["custom" + n]) n++;
-        let key = "custom" + n;
-        theme.materials[key] = p.material
-          ? clone(theme.materials[p.material])
+function materialUsers(name) {
+  return keys().filter((k) => panel(k).material === name);
+}
+function materialTitle(name) {
+  return Object.hasOwn(aliases, name) ? aliases[name] + " · " + name : name;
+}
+function useMaterial(p, key) {
+  for (const prop of ["finish", "day", "night", "border", "opacity"])
+    delete p[prop];
+  p.material = key;
+}
+function nameMaterial(p, oldName) {
+  const creating = !oldName;
+  const body = modal(creating ? "新建独立材质" : "重命名材质");
+  let n = 1;
+  while (Object.hasOwn(theme.materials || {}, "custom" + n)) n++;
+  const id = node(node(body, "label", "材质 ID · 随主题导出"), "input");
+  id.value = oldName || "custom" + n;
+  id.maxLength = 40;
+  const alias = node(
+    node(body, "label", "显示名称 · 可选，仅保存在本机草稿"),
+    "input",
+  );
+  alias.placeholder = "例如：海蓝玻璃";
+  alias.maxLength = 40;
+  alias.value =
+    oldName && Object.hasOwn(aliases, oldName) ? aliases[oldName] : "";
+  const error = node(body, "p");
+  error.id = "error";
+  btn(
+    body,
+    creating ? "创建并使用" : "保存名称",
+    () => {
+      const name = id.value.trim();
+      if (!/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(name)) {
+        error.textContent =
+          "请以英文字母开头，仅使用英文字母、数字、下划线和短横线。";
+        return;
+      }
+      if (name !== oldName && Object.hasOwn(theme.materials || {}, name)) {
+        error.textContent = "此材质 ID 已存在";
+        return;
+      }
+      remember();
+      const list = (theme.materials ??= {});
+      if (creating) {
+        list[name] = p.material
+          ? clone(list[p.material])
           : {
               background: {
                 color: p.day || "#f2faff",
@@ -626,18 +657,116 @@ function material(p) {
               },
               border: { color: "#ffffff88", width: p.border ?? 1 },
             };
-        v = ":" + key;
+        useMaterial(p, name);
+      } else if (name !== oldName) {
+        list[name] = list[oldName];
+        for (const k of materialUsers(oldName)) panel(k).material = name;
+        delete list[oldName];
+        delete aliases[oldName];
       }
+      if (alias.value.trim()) aliases[name] = alias.value.trim();
+      else delete aliases[name];
+      dialog.close();
+      refresh();
+      if (!creating) manageMaterials();
+    },
+    "primary",
+  );
+  id.select();
+}
+function removeMaterials(names) {
+  remember();
+  for (const name of names) {
+    for (const key of materialUsers(name)) delete panel(key).material;
+    delete theme.materials[name];
+    delete aliases[name];
+  }
+  if (!Object.keys(theme.materials).length) delete theme.materials;
+  refresh();
+  manageMaterials();
+}
+function manageMaterials() {
+  const body = modal("材质管理");
+  const list = Object.keys(theme.materials || {});
+  const unused = list.filter((name) => !materialUsers(name).length);
+  node(
+    body,
+    "p",
+    "已引用 " +
+      (list.length - unused.length) +
+      " / 16 · 未使用的材质保留在草稿中，导出时自动排除。",
+  );
+  btn(body, "清理未使用材质（" + unused.length + "）", () =>
+    removeMaterials(unused),
+  ).disabled = !unused.length;
+  if (!list.length)
+    node(body, "p", "选择组件，在「组件材质」中选择「新建独立材质」。");
+  for (const name of list) {
+    const item = node(body, "div", null, "material-item");
+    const users = materialUsers(name);
+    node(item, "b", materialTitle(name));
+    node(
+      item,
+      "p",
+      users.length ? "引用组件 · " + users.map(label).join("、") : "未使用",
+    );
+    btn(item, "查看参数", () => {
+      const view = modal(materialTitle(name));
+      const code = node(view, "textarea");
+      code.rows = 15;
+      code.readOnly = true;
+      code.value = JSON.stringify(theme.materials[name], null, 2);
+      btn(view, "返回材质列表", manageMaterials);
+    });
+    btn(item, "重命名", () => nameMaterial(null, name));
+    btn(item, "删除", () => {
+      const confirm = modal("删除材质");
+      node(
+        confirm,
+        "p",
+        "确定删除「" +
+          materialTitle(name) +
+          "」？" +
+          (users.length
+            ? users.map(label).join("、") + " 将改用默认玻璃材质。"
+            : ""),
+      );
+      btn(confirm, "取消", manageMaterials);
+      btn(confirm, "确认删除", () => removeMaterials([name]));
+    });
+  }
+}
+$("materials").onclick = manageMaterials;
+function material(p) {
+  const options = {
+    glass: "液态玻璃",
+    matte: "雾面",
+    solid: "不透明",
+    clear: "透明",
+  };
+  for (let name of Object.keys(theme.materials || {}))
+    options[":" + name] = "共享 · " + materialTitle(name);
+  options.new = "＋ 新建独立材质";
+  const picker = choice(
+    root,
+    "组件材质",
+    options,
+    p.material ? ":" + p.material : p.finish || "glass",
+    (v) => {
       if (v.startsWith(":")) {
-        for (let k of ["finish", "day", "night", "border", "opacity"])
-          delete p[k];
-        p.material = v.slice(1);
+        useMaterial(p, v.slice(1));
       } else {
         delete p.material;
         p.finish = v;
       }
     },
   );
+  const change = picker.onchange;
+  picker.onchange = () => {
+    if (picker.value !== "new") return change();
+    picker.value = p.material ? ":" + p.material : p.finish || "glass";
+    nameMaterial(p);
+  };
   let m = theme.materials?.[p.material];
   let r = row(root);
   field(
@@ -781,6 +910,7 @@ function metadataFields(parent) {
         key === "version" && e.value !== "" ? Number(e.value) : e.value;
       validate();
       updateTitle();
+      draftChanged();
       $("undo").disabled = false;
       $("redo").disabled = true;
     };
@@ -1200,6 +1330,7 @@ function newThemeDialog() {
 function loadTheme(t, pics = {}, copy = true, size) {
   remember();
   theme = editableTheme(t);
+  aliases = {};
   images = pics;
   if (copy) {
     theme.id = newId();
@@ -1406,16 +1537,96 @@ $("export").onclick = () => {
   }
   btn(body, "保存预览 PNG", png);
 };
+let draftReady = false,
+  draftRevision = 0,
+  savedRevision = 0,
+  draftTimer;
+let writes = Promise.resolve();
+function draftChanged() {
+  if (!draftReady) return;
+  draftRevision++;
+  $("draft").textContent = "草稿待保存";
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(saveDraft, 500);
+}
+function draftData() {
+  const photos = Object.fromEntries(
+    Object.entries(images).map(([key, v]) => [key, v.data]),
+  );
+  return JSON.stringify({
+    format: 1,
+    theme,
+    aliases,
+    images: photos,
+    width: canvas.width,
+    height: canvas.height,
+    selected,
+    pane,
+    dark,
+  });
+}
+// The native close handler also flushes edits made during the debounce interval.
+window.captureDraft = () => {
+  document.activeElement?.blur();
+  return draftReady && draftRevision !== savedRevision ? draftData() : null;
+};
+function saveDraft() {
+  if (!draftReady) return;
+  clearTimeout(draftTimer);
+  const revision = draftRevision;
+  $("draft").textContent = "保存中…";
+  writes = writes
+    .then(async () => {
+      if (revision !== draftRevision) return;
+      await send("/draft/save", draftData());
+      savedRevision = revision;
+      if (revision === draftRevision) {
+        $("draft").textContent = "✓ 草稿已保存";
+        $("draft").classList.remove("warn");
+      }
+    })
+    .catch((err) => {
+      $("draft").textContent = "保存失败 · 重试";
+      $("draft").classList.add("warn");
+      message(err.message);
+    });
+}
+async function restoreDraft(d) {
+  if (
+    d.format !== 1 ||
+    !required.every((k) => Array.isArray(d.theme.widgets[k]?.box))
+  )
+    throw Error("草稿格式不支持");
+  const photos = {};
+  for (const [key, data] of Object.entries(d.images)) {
+    if (!["day", "night"].includes(key)) throw Error("草稿图片错误");
+    photos[key] = {
+      data,
+      bitmap: await createImageBitmap(new Blob([bytes(data)])),
+    };
+  }
+  theme = d.theme;
+  images = photos;
+  aliases = d.aliases || {};
+  pane = panes.includes(d.pane) ? d.pane : "music";
+  selected = keys().includes(d.selected) ? d.selected : pane;
+  dark = !!d.dark;
+  resize(d.width, d.height);
+  $("draft").textContent = "✓ 草稿已恢复";
+}
 async function start() {
   templates = await (await fetch("/templates")).json();
   $("newTheme").onclick = newThemeDialog;
-  loadTheme(templates.find((t) => t.id === "lagoon"));
+  try {
+    const draft = await send("/draft/read", "{}");
+    if (draft) await restoreDraft(draft);
+  } catch (err) {
+    theme = null;
+    message("无法恢复上次草稿 · " + err.message);
+  }
+  if (!theme) loadTheme(templates.find((t) => t.id === "lagoon"));
+  draftReady = true;
+  $("draft").onclick = saveDraft;
   new ResizeObserver(draw).observe($("stage"));
-  window.onbeforeunload = (e) => {
-    if (undo.length) {
-      e.preventDefault();
-      e.returnValue = true;
-    }
-  };
 }
 start().catch((err) => message(err.message));

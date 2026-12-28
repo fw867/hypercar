@@ -97,15 +97,21 @@ internal data class LockedMapInput(
             }
             val pending = section(requests, input.size)
             val request = if (complete && pending.isEmpty()) "none" else
-                pending.singleOrNull()?.takeIf { " $pkg/" in it }
+                pending.singleOrNull()?.takeIf {
+                    " $pkg/" in it || window == "none" && dispatcher == "none" && task != null &&
+                        " name='<null>'" in it && result.find(it)?.groupValues?.get(1) == "NO_WINDOW"
+                }
                     ?.let { result.find(it)?.groupValues?.get(1) }
                     ?.takeIf { it == "OK" || it in failedRequests } ?: "unknown"
             val imeFrozen = input.field("imeFrozen")?.toBooleanStrictOrNull()
             var panel: Int? = null
             val otherEditor = lines.any { line ->
                 header.find(line)?.let { panel = it.groupValues[1].toIntOrNull() }
-                panel != id && (line == "mIsImeShowing=true" || line.startsWith("mImeInputTarget=Window{") ||
-                    line.startsWith("mInputMethodTarget=Window{"))
+                // The lock screen keeps a target even when there is no active editor.
+                // An actual IME, remote client/token or another app still vetoes focus.
+                val target = line.startsWith("mImeInputTarget=Window{") || line.startsWith("mInputMethodTarget=Window{")
+                val shade = panel == 0 && line.endsWith(" NotificationShade}")
+                panel != id && (line == "mIsImeShowing=true" || target && !shade)
             }
             return LockedMapInput(id, provider, task, window, dispatcher, request,
                 lines.field("mapFrozen")?.toBooleanStrictOrNull(), imeFrozen,
