@@ -32,6 +32,7 @@ mod opus_encode;
 mod speech_resource;
 mod aux_audio;
 mod aux_setup;
+mod ccnc;
 mod mic_probe;
 mod call_aac_eld;
 mod navigation_eld;
@@ -1124,6 +1125,7 @@ fn native_start_impl(
     control_fd: jint,
     socket_provider: JObject,
 ) -> jboolean {
+    ccnc::wheel::reset_wheel_state();
     if control_fd < 0 {
         emit_log("controlFd 非法");
         return JNI_FALSE;
@@ -1297,6 +1299,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeStopGra
 ) -> jboolean { let _lifecycle = ENGINE_LIFECYCLE.lock(); if stop_engine(true) { JNI_TRUE } else { JNI_FALSE } }
 
 fn stop_engine(graceful: bool) -> bool {
+    ccnc::wheel::reset_wheel_state();
     if graceful && ENGINE.lock().is_none() {
         emit_log("SESSION-CLOSE: skip TEARDOWN reason=no_engine");
         return true;

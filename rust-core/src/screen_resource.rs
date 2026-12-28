@@ -9,7 +9,7 @@ const ID9_UI_REBUILD_MIN_AGE: Duration = Duration::from_secs(2);
 const ID9_UI_REBUILD_MIN_GAP: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
-struct Id9BootstrapUiRecovery {
+pub(crate) struct Id9BootstrapUiRecovery {
     grant: u64,
     installed_at: std::time::Instant,
     first_request_ui: Option<std::time::Instant>,
@@ -23,7 +23,7 @@ impl Id9BootstrapUiRecovery {
 
 #[derive(Default)]
 pub(crate) struct ResourceStream {
-    negotiated: bool,
+    pub(crate) negotiated: bool,
     ever_installed: bool,
     startup_declaration: Option<(u64, Vec<u8>)>,
     // #531: a negotiated socket is not permission to install a video sender.
@@ -32,7 +32,9 @@ pub(crate) struct ResourceStream {
     ccnc_manual_take_pending: bool,
     pub(crate) installed: Option<GrantedTransport>,
     auto_retry_revision: Option<u64>,
-    id9_ui_recovery: Option<Id9BootstrapUiRecovery>,
+    pub(crate) id9_ui_recovery: Option<Id9BootstrapUiRecovery>,
+    // ccNC 专属：Unborrow 挡位门控 TEARDOWN+SETUP 重建的会话内状态。
+    pub(crate) ccnc_unborrow: crate::ccnc::unborrow::UnborrowGate,
 }
 
 fn hid_input_mode(id: &Value) -> Vec<u8> {
@@ -664,6 +666,19 @@ impl ScreenSession {
                 // against live ownership. Only a failed transport needs another SETUP.
                 let retained = self.params.ccnc_startup() || self.params.is_zhiduojing_aibox();
                 if retained && self.shared.is_some() && !failed && state.installed.is_some() {
+                    // ccNC 薄门控：仅限经历 Borrow 后的 Unborrow 归还，挡位门控重建；
+                    // aibox 及其他品牌完全不受影响，继续走下方官方复用路径。
+                    if self.params.ccnc_startup() && !self.params.is_zhiduojing_aibox() {
+                        let owned_now = modes.lock().screen_owned();
+                        if state.ccnc_unborrow.prev_owned == Some(true) && !owned_now {
+                            state.ccnc_unborrow.ever_borrowed = true;
+                        }
+                        state.ccnc_unborrow.prev_owned = Some(owned_now);
+                        if owned_now && can_open && state.ccnc_unborrow.ever_borrowed
+                            && crate::ccnc::unborrow::handle(self, modes, &mut state, revision).await? {
+                            return Ok(());
+                        }
+                    }
                     let label = if self.params.is_zhiduojing_aibox() { "AIBox" } else { "ccNC" };
                     // The event reader closes the video gate under this lock.
                     // A late ACK must not reopen it after a newer camera Borrow.
@@ -719,7 +734,7 @@ impl ScreenSession {
         }
     }
 
-    async fn establish_resource_stream(&self, state: &mut ResourceStream, modes: &Arc<Mutex<Modes>>,
+    pub(crate) async fn establish_resource_stream(&self, state: &mut ResourceStream, modes: &Arc<Mutex<Modes>>,
         revision: u64, transport_retry: bool) -> Result<bool,String> {
         let aibox = self.params.is_zhiduojing_aibox();
         let can_connect = || {
@@ -783,7 +798,7 @@ impl ScreenSession {
     }
 }
 
-fn validate_screen_teardown(reply: &crate::rtsp::RtspMessage, uuid: &str) -> Result<(), String> {
+pub(crate) fn validate_screen_teardown(reply: &crate::rtsp::RtspMessage, uuid: &str) -> Result<(), String> {
     const STAGE: &str = "SCREEN_TEARDOWN";
     crate::resource_trace::validate_ack(STAGE, reply)?;
     if reply.body.is_empty() { return Ok(()); }

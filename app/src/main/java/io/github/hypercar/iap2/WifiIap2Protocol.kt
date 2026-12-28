@@ -151,7 +151,8 @@ internal class WifiIap2Protocol(
         override fun isCurrentTrack(track: Iap2NowPlayingTrack): Boolean = nowPlayingTrack() == track
     }
     private val vehicle = Iap2VehicleStatusSession(onVehicleStatus, log)
-    private val location = Iap2VehicleLocationSession(onVehicleLocation, onWheelSpeed)
+    private val location = Iap2VehicleLocationSession(onVehicleLocation, onWheelSpeed,
+        ccncWheel = profileId == HeadUnitProfiles.HYUNDAI_CCNC_ID)
     private var identification: Iap2Messages.Identification? = null
     private val deferredIdentifications = ArrayDeque<Iap2Messages.Identification>()
     private var awaitingPostAuthIdentification = false

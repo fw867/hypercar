@@ -301,4 +301,7 @@ object RustCoreBridge {
     /** Rust 侧是否在运行（诊断）。 */
     external fun nativeIsRunning(): Boolean
 
+    /** hyundai_ccnc 专用：同步 0xfffb（$PASCD）实时挡位与轮速到 Rust 原子态。 */
+    external fun nativeUpdateWheelSpeed(gearCode: Int, speedDecimetersPerSecond: Long, receivedAtMillis: Long)
+
 }

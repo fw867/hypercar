@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.core.RustCoreBridge
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
@@ -40,6 +41,7 @@ data class Iap2WheelSpeed(
 internal class Iap2VehicleLocationSession(
     private val onLocation: (Iap2VehicleLocation?) -> Unit,
     private val onWheelSpeed: (Iap2WheelSpeed?) -> Unit,
+    private val ccncWheel: Boolean = false,
 ) {
     data class SubscriptionChange(val stopPrevious: Boolean, val start: Iap2QueuedControl?)
 
@@ -95,7 +97,7 @@ internal class Iap2VehicleLocationSession(
 
     fun expire(now: Long) {
         fix?.let { if (now - it.receivedAtMillis >= FIX_LIFETIME_MILLIS) clearFix() }
-        wheelSpeed?.let { if (now - it.receivedAtMillis >= WHEEL_SPEED_LIFETIME_MILLIS) clearWheelSpeed() }
+        // wheelSpeed 持久保留，不做 5s 过期清空（hyundai_ccnc 挡位/车速需常驻）。
     }
 
     fun reset() {
@@ -184,6 +186,10 @@ internal class Iap2VehicleLocationSession(
         val sample = Iap2WheelSpeed(lastSpeed, now, fields[3].single(), sampleTime, subscriptionGeneration)
         wheelSpeed = sample
         onWheelSpeed(sample)
+        if (ccncWheel) {
+            RustCoreBridge.nativeUpdateWheelSpeed(
+                sample.gear.code, (sample.metersPerSecond * 10).roundToLong(), sample.receivedAtMillis)
+        }
     }
 
     private fun clearFix() {
