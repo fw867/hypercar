@@ -1628,13 +1628,13 @@ private fun MusicCard(
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically) {
-                    PlayerButton(Icons.Rounded.SkipPrevious, carString(R.string.car_previous_track), 31, ink, touchSize = 44, etched = etched) { MusicBridge.previous() }
+                    PlayerButton(Icons.Rounded.SkipPrevious, carString(R.string.car_previous_track), 31, ink, touchSize = 44, etched = etched) { MusicBridge.previous(fromCard = true) }
                     val filled = style == DesktopStyle.CRYSTAL
                     PlayerButton(if (music.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                         if (music.playing) carString(R.string.car_pause) else carString(R.string.car_play),
                         if (filled) 32 else 40, if (filled) CarBg else ink, touchSize = 52,
                         etched = etched && !filled, fill = if (filled) CarAccent else Color.Transparent) { MusicBridge.playPause() }
-                    PlayerButton(Icons.Rounded.SkipNext, carString(R.string.car_next_track), 31, ink, touchSize = 44, etched = etched) { MusicBridge.next() }
+                    PlayerButton(Icons.Rounded.SkipNext, carString(R.string.car_next_track), 31, ink, touchSize = 44, etched = etched) { MusicBridge.next(fromCard = true) }
                 }
             } else {
                 val hint = if (MusicBridge.hasAccess(context)) carString(R.string.car_play_on_phone)

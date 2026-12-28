@@ -4,6 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Binder
 import android.os.Build
 import android.os.DeadObjectException
 import android.os.IBinder
@@ -20,6 +25,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import io.github.hypercar.BuildConfig
 import io.github.hypercar.carui.AmapEntry
+import io.github.hypercar.carui.APPLE_MUSIC_PACKAGE
 import io.github.hypercar.carui.MapPresentation
 import io.github.hypercar.carui.amapStartArguments
 import java.lang.reflect.Method
@@ -64,6 +70,25 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private val hostContext = ShellHostContext(context?.takeIf { it.packageName == BuildConfig.APPLICATION_ID },
         { it.applicationInfo.uid }, ::packageContextForCaller)
     private val appContext: Context? get() = hostContext.context
+
+    override fun seekAppleMusic(token: MediaSession.Token, mediaId: String, positionMs: Long): Boolean {
+        val context = appContext ?: return false
+        if (Binder.getCallingUid() != context.applicationInfo.uid || mediaId.isBlank()) return false
+        val identity = Binder.clearCallingIdentity()
+        try {
+            val player = MediaController(context.createPackageContext("com.android.shell", 0), token)
+            if (player.packageName != APPLE_MUSIC_PACKAGE) return false
+            val actions = player.playbackState?.actions ?: return false
+            val track = player.metadata ?: return false
+            if (actions and PlaybackState.ACTION_SEEK_TO == 0L ||
+                track.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) != mediaId ||
+                positionMs !in 0L..track.getLong(MediaMetadata.METADATA_KEY_DURATION)) return false
+            player.transportControls.seekTo(positionMs)
+            return true
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
 
     override fun divertedPlaybackCounts(): IntArray = readDivertedCounts(strict = false)
     override fun corsairDivertedPlaybackCounts(): IntArray = readDivertedCounts(strict = true)
