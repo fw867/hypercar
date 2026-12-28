@@ -21,12 +21,12 @@ internal class ClusterMapVideoState {
 
         // The active bit keeps an existing allocation alive. Only the ready bit can
         // admit a sample, SETUP or write. Never expose a stale card during recovery.
-        fun nativeFields(card: Long, permissionRevision: Long?, xiaomiDisplay: Boolean = false): LongArray {
+        fun nativeFields(card: Long, permissionRevision: Long?, projectedDisplay: Boolean = false): LongArray {
             // Match MapRecovery in cluster_screen.rs. A new grant can precede
             // the observer's next check. It never authorizes a write on its own.
             val recovery = when {
-                // Only a still-enabled Xiaomi session can wait for its own projected display.
-                waitingForDisplay && xiaomiDisplay -> 3L
+                // A bound CarWith or Car+ session may lose its display while switching windows.
+                waitingForDisplay && projectedDisplay -> 3L
                 !recoveringService -> 0L
                 permissionRevision != null -> 2L
                 else -> 1L

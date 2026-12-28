@@ -40,9 +40,12 @@ internal fun carWithMapIdentity(id: Int, info: Any, carPlus: Boolean = false,
         diagnostic.add("$id/$role/$uidClass/t${field("type")}/${field("logicalWidth")}x${field("logicalHeight")}")
     }
     if (owner.isEmpty() && !carPlus) return null
-    return CarWithMapIdentity.parse(arrayOf(id.toString(), field("uniqueId") ?: return null,
+    val display = CarWithMapIdentity.parse(arrayOf(id.toString(), field("uniqueId") ?: return null,
         field("name") ?: return null, uid ?: return null, owner,
-        field("type") ?: return null, field("logicalWidth") ?: return null, field("logicalHeight") ?: return null), carPlus)
+        field("type") ?: return null, field("logicalWidth") ?: return null, field("logicalHeight") ?: return null), carPlus) ?: return null
+    if (!carPlus || !display.carPlusOwner) return display
+    val dpi = runCatching { field("logicalDensityDpi")?.toIntOrNull() }.getOrNull()?.takeIf { it in 72..960 }
+    return if (dpi != null) display.copy(carPlusDpi = dpi) else display
 }
 
 private val windowOwner = Regex("""^\s*mOwnerUid=(\d+)\b.*?\s+package=([\w.]+)(?:\s|$)""")
@@ -473,6 +476,23 @@ internal object ShellCarWithMap {
     }
 
     fun matchesWindow(context: Context, source: CarWithMapIdentity): Boolean {
+        if (source.boundCarPlusMap) {
+            // The card can remain alive behind a fullscreen map. Re-select on
+            // the verifier worker, with a single budget below the native 300 ms.
+            val deadline = SystemClock.elapsedRealtime() + 240L
+            return carPlusWriteProof(source, { SystemClock.elapsedRealtime() < deadline },
+                query = { section ->
+                    carPlusProofDump({ SystemClock.elapsedRealtime() < deadline },
+                        { ShellInstrumentMap.binderWindowDump(section, deadline) },
+                        { ShellInstrumentMap.windowDump(section) })
+                },
+                select = { displays, windows ->
+                    val (api, service) = manager()
+                    val hosts = candidates(api, service, CarWithSourceProvider.Oppo.packageName)
+                    verifiedCarPlusWindow(context, hosts, displays, windows)?.first
+                },
+                stillBound = { matches(context, source) })
+        }
         if (source.xiaomiBaidu) return currentBaiduWindow(context, source) {} != null && matches(context, source)
         if (!source.xiaomiAmap || source.amapWindowToken == null) return false
         // A hidden card can survive a switch. Re-select among all CarWith displays
@@ -496,6 +516,7 @@ internal object ShellCarWithMap {
         val windows by lazy { ShellInstrumentMap.windowDump("windows", direct) }
         val selected = if (source.carPlusOwner) {
             val details = windows ?: return null
+            if (!completeCarPlusDump(displays) || !completeCarPlusDump(details)) return null
             verifiedCarPlusWindow(context, candidates(api, service, CarWithSourceProvider.Oppo.packageName), displays, details)
         } else {
             val owned = candidates(api, service, source.ownerPackage).filter { it.ownerUid == source.ownerUid }
@@ -575,22 +596,22 @@ internal object ShellCarWithMap {
             "no_carwith_candidate" else "no_virtual_display")
         if (matches.isEmpty() && !carPlus) return away("unverified_owner")
         // One bounded query for all candidates, independent of frame capture and off the UI thread.
-        val windows = ShellInstrumentMap.windowDump("displays")
+        val windows = (if (carPlus) carPlusObservationDump("displays") else ShellInstrumentMap.windowDump("displays"))
             ?: return if (carPlus) away("display_dump_failed") else null
         val details by lazy {
             val baidu = owner == CarWithSourceProvider.Xiaomi.packageName && hasBaiduCarTask(windows) &&
                 matches.any { hasBaiduCarTask(windows, it.id) }
-            ShellInstrumentMap.windowDump("windows", baidu).orEmpty()
+            if (carPlus) carPlusObservationDump("windows").orEmpty() else ShellInstrumentMap.windowDump("windows", baidu).orEmpty()
         }
         val selected = if (carPlus) {
-            if (details.isEmpty() || details.any { "DUMP TIMEOUT" in it }) return away("window_dump_failed")
+            if (details.isEmpty()) return away("window_dump_failed")
             var reason = "no_verified_carplus_window"
             verifiedCarPlusWindow(context, candidates, windows, details) { reason = it }?.first ?: return away(reason)
         } else if (owner == CarWithSourceProvider.Xiaomi.packageName) {
             xiaomiMapDisplay(matches, windows, { details }) { baiduMapUid(context) }
         } else activeCarWithMapDisplay(matches, windows) { details }
         if (selected != null) {
-            if (read(api, service, selected.id, selected.carPlusOwner, requirePowered = selected.boundXiaomiWindow) != selected.displayOnly())
+            if (read(api, service, selected.id, selected.carPlusOwner, requirePowered = selected.requiresWindowProof) != selected.displayOnly())
                 return if (carPlus) away("display_identity_changed") else null
             if (!selected.carPlusOwner && !dedicatedOwner(context, selected)) return null
         }
@@ -619,7 +640,35 @@ internal object ShellCarWithMap {
     fun matches(context: Context, source: CarWithMapIdentity): Boolean {
         val (api, service) = manager()
         if (source.carPlusOwner && source.windowToken == null) return false
-        return read(api, service, source.id, source.carPlusOwner, requirePowered = source.boundXiaomiWindow) == source.displayOnly() &&
+        return read(api, service, source.id, source.carPlusOwner, requirePowered = source.requiresWindowProof) == source.displayOnly() &&
             if (source.carPlusOwner) trustedCarPlusHost(context, source) else dedicatedOwner(context, source)
     }
+
+    // Discovery runs off the capture path. If the bounded Binder dump failed,
+    // retry the entire section via dumpsys, never splice partial responses.
+    private fun carPlusObservationDump(section: String) =
+        (ShellInstrumentMap.windowDump(section, true)?.takeIf(::completeCarPlusDump)
+            ?: ShellInstrumentMap.windowDump(section)?.takeIf(::completeCarPlusDump))
+}
+
+internal fun completeCarPlusDump(lines: List<String>) =
+    lines.any { it.isNotBlank() } && lines.none { "DUMP TIMEOUT" in it }
+
+// An oversized Binder response can fail before the deadline. Otherwise a
+// successful legacy capture would be rejected on every write on that ROM.
+internal inline fun carPlusProofDump(inTime: () -> Boolean, binder: () -> List<String>?,
+    shell: () -> List<String>?): List<String>? {
+    val lines = try { binder() } catch (_: Exception) { null }
+    if (!inTime()) return null
+    return lines ?: shell()?.takeIf { inTime() }
+}
+
+internal inline fun carPlusWriteProof(source: CarWithMapIdentity, inTime: () -> Boolean,
+    query: (String) -> List<String>?, select: (List<String>, List<String>) -> CarWithMapIdentity?,
+    stillBound: () -> Boolean): Boolean {
+    if (!source.boundCarPlusMap || !inTime()) return false
+    val displays = query("displays")?.takeIf(::completeCarPlusDump) ?: return false
+    if (!inTime()) return false
+    val windows = query("windows")?.takeIf(::completeCarPlusDump) ?: return false
+    return inTime() && select(displays, windows) == source && inTime() && stillBound() && inTime()
 }

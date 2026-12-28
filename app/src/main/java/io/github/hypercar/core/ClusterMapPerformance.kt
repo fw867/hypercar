@@ -35,6 +35,7 @@ internal class ClusterMapPerformance {
     private var amapFallback: Stage? = null
     private var amapMisses = 0
     private var amapSlow = 0
+    private var carPlusCapture = false
     private val mapWait = Stage()
     private val compose = Stage()
     private val codec = Stage()
@@ -66,7 +67,8 @@ internal class ClusterMapPerformance {
         capture.add(elapsedNs)
     }
     fun mapWait(elapsedNs: Long) = mapWait.add(elapsedNs)
-    fun amapSnapshot(fallback: Boolean, elapsed: Long, produced: Boolean) {
+    fun amapSnapshot(fallback: Boolean, elapsed: Long, produced: Boolean, carPlus: Boolean = false) {
+        carPlusCapture = carPlus
         val stage = if (fallback) amapFallback ?: Stage().also { amapFallback = it }
             else amapNative ?: Stage().also { amapNative = it }
         stage.add(elapsed)
@@ -103,7 +105,7 @@ internal class ClusterMapPerformance {
             "overlay_bytes=$overlayBytes stats=avg/p95/max " +
             "capture_us=${capture.report()} map_wait_us=${mapWait.report()} " +
             "compose_us=${compose.report()} codec_wait_us=${codec.report()}" +
-            if (native != "-" || fallback != "-") " xiaomi_amap_native_us=$native fallback_us=$fallback " +
+            if (native != "-" || fallback != "-") " ${if (carPlusCapture) "carplus" else "xiaomi"}_amap_native_us=$native fallback_us=$fallback " +
                 "snapshot_misses=$amapMisses snapshot_ge200ms=$amapSlow" else ""
         amapMisses = 0
         amapSlow = 0

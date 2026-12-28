@@ -2583,6 +2583,33 @@ pub(crate) mod tests {
     async fn bmw_initial_unborrow_then_request_ui_starts_type_110_once() {
         let mut modes = bmw_pending_initial_return();
         modes.receiver_request_ui_at(std::time::Instant::now());
+        assert_bmw_single_setup(modes).await;
+    }
+
+    #[tokio::test]
+    async fn bmw_reconnect_delayed_home_after_parking_starts_type_110_once() {
+        let mut modes = bmw_pending_initial_return();
+        let at = std::time::Instant::now();
+        let generation = Default::default();
+        for (ms, transfer, id) in [(5, 4, "return"), (2122, 3, "park"), (33933, 4, "park")] {
+            let mut fields = vec![("resourceID", Value::int(1)), ("transferType", Value::int(transfer)),
+                ("borrowID", Value::str(id))];
+            if transfer == 3 {
+                fields.extend([("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(1000))]);
+            }
+            let command = Value::dict(vec![("type", Value::str("changeModes")),
+                ("params", Value::dict(vec![("resources", Value::array(vec![Value::dict(fields)]))]))]);
+            modes.response_at(&command, &generation, at + Duration::from_millis(ms)).unwrap();
+            assert!(!modes.screen_owned());
+        }
+        let request = Value::dict(vec![("type", Value::str("requestUI")),
+            ("params", Value::dict(vec![("url", Value::str(""))]))]);
+        modes.receiver_main_ui(&request, at + Duration::from_millis(42804));
+        assert_bmw_single_setup(modes).await;
+    }
+
+    async fn assert_bmw_single_setup(modes: Modes) {
+        assert!(modes.screen_owned());
         let mut f = Fixture::new(modes).await;
         let task = f.reconcile();
         f.modes_reply(1).await;

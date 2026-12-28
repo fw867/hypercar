@@ -61,6 +61,8 @@ object CarUiCaster {
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var touchListener: CastTouchListener? = null
+    // A later touch on the music pane or Dock also supersedes delayed map focus recovery.
+    internal val latestCarPress get() = touchListener?.lastPress
 
     @Volatile private var caster: SpikeCaster? = null
     @Volatile private var displayId = -1
@@ -99,6 +101,7 @@ object CarUiCaster {
     internal val usesIndependentOutput: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
+    private val manualStopThrough = AtomicLong(-1L)
     internal val projectionGeneration get() = lifecycle.ticket()
     internal val splitDesktop get() = activeDesktop.pack.usesSplitLayout(usesIndependentOutput)
     internal fun ownsSplitDesktop(ticket: Long) = lifecycle.isCurrent(ticket) && splitDesktop
@@ -120,12 +123,13 @@ object CarUiCaster {
     internal suspend fun start(context: Context, attempt: Long = 0, onIssue: (HomeStartIssue?) -> Unit = {},
                                current: () -> Boolean = { true }): String {
         val ticket = lifecycle.ticket()
+        val reconnectAt = SystemClock.elapsedRealtime()
         return lifecycle.start(ticket, current, { stopLocked() }) create@{
             fun active() = lifecycle.isCurrent(ticket) && current()
             val app = context.applicationContext
             if (attempt <= 0 || usesIndependentOutput || running) {
                 return@create try {
-                    startLocked(app, ticket, attempt, current = ::active)
+                    startLocked(app, ticket, attempt, reconnectAt = reconnectAt, current = ::active)
                 } catch (failure: HomeStartFailure) {
                     // A live encoder change can tear down the old display before prepare fails.
                     if (active()) onIssue(failure.issue)
@@ -137,7 +141,7 @@ object CarUiCaster {
                 HyperCarRepo.log("CARUI-START: attempt=$attempt projection=$ticket elapsedMs=${SystemClock.elapsedRealtime() - started} $detail")
             }) { round ->
                 try {
-                    val detail = startLocked(app, ticket, attempt, initialRound = round, current = ::active)
+                    val detail = startLocked(app, ticket, attempt, initialRound = round, reconnectAt = reconnectAt, current = ::active)
                     if (active() && !running) throw HomeStartFailure(HomeStartFailure.Stage.OUTPUT, detail)
                     detail
                 } catch (failure: HomeStartFailure) {
@@ -287,6 +291,7 @@ object CarUiCaster {
         fun log(message: String) = HyperCarRepo.log(
             "CARUI-LIFECYCLE: attempt=$attempt engine=$engine elapsedMs=${SystemClock.elapsedRealtime()} " +
                 "uptimeMs=${SystemClock.uptimeMillis()} $message")
+        val backdrop = MapBackdropProbe(app, scope, lockedFrames, ::log)
         val activitySamples = Channel<ActivitySample>(Channel.CONFLATED)
         val mapWindow = AtomicReference<MapWindow?>()
         val homeWindow = AtomicReference<HomeWindow?>()
@@ -776,6 +781,21 @@ object CarUiCaster {
                 }
                 val encoder = if (sourcePage.map) MapController.fullscreenEncoder else home
                 val videoBinding = encoder?.videoBinding
+                if (canRepair && encoder != null && output?.backdrop != null &&
+                    output.display.id > 0 && output.display.owner === userService && !MapController.mapPausedForLock &&
+                    (output.mode == MapPresentation.FULLSCREEN) == sourcePage.map) {
+                    val composite = if (sourcePage.map) encoder.encoderSurface else output.backdrop.cardComposite
+                    val frame = if (sourcePage.map) MapController.lastFullscreenFrameAtMs else MapPreview.lastCardFrameAtMs()
+                    backdrop.poll(uptime, sourcePage, pipeline.rebuilds, output, composite, frame) {
+                        val latest = HyperCarRepo.snapshots.value.pipeline
+                        samePage() && !MapController.mapPausedForLock && encoder.isRunning &&
+                            encoder.videoBinding === videoBinding && latest.generation == pipeline.generation &&
+                            latest.rebuilds == pipeline.rebuilds && videoOnline(latest, SystemClock.elapsedRealtime()) &&
+                            output === MapPreview.currentProjectionOutput() &&
+                            displays?.getDisplay(output.display.id)?.state == Display.STATE_ON &&
+                            (!sourcePage.map || MapController.fullscreenEncoder === encoder && encoder.encoderSurface === composite)
+                    }
+                }
                 val observed = videoBinding?.observedFrames
                 val firstOutput = if (pipeline.sourceUnits == 0L && pipeline.writtenFrames == 0L &&
                     online && watchFrames && !pending && recovery == null && pageRequest != null &&
@@ -897,6 +917,7 @@ object CarUiCaster {
                 event = withTimeoutOrNull(500) { events.receive() }
             }
         } finally {
+            backdrop.close()
             edgeSample?.cancel()
             lockedFrames.clear()
             relaunch?.cancel()
@@ -914,6 +935,7 @@ object CarUiCaster {
         keepAudio: Boolean = false,
         preserveAudioRecovery: Boolean = keepAudio,
         initialRound: Int = 0,
+        reconnectAt: Long = SystemClock.elapsedRealtime(),
         current: () -> Boolean,
     ): String {
         if (!current()) return "会话已停止，取消界面启动"
@@ -1017,7 +1039,7 @@ object CarUiCaster {
         // Reclaim dead encoder displays without destroying the retained navigation task.
         trace?.log("home_prepare", "round=$initialRound")
         MapPreview.init(context)
-        MapPreview.prepareProjection(ticket, trace, boundService)
+        MapPreview.prepareProjection(ticket, trace, boundService, reconnectAt, manualStopThrough.get())
         displayService = boundService
         // Choose before reserving a map clock. Browser/Yadea keep their own output transport.
         val guard = HomeRenderGuard.create(context) { detail ->
@@ -1256,6 +1278,8 @@ object CarUiCaster {
         private val height: Int,
     ) : RustCoreBridge.TouchListener {
         @Volatile private var retired = false
+        @Volatile var lastPress: (() -> Boolean)? = null
+            private set
         private val gesture = CarTouchGesture()
 
         override fun onTouchFrame(engineGeneration: Long, screenGrant: Long, canvasWidth: Int, canvasHeight: Int,
@@ -1268,7 +1292,9 @@ object CarUiCaster {
             fun grantCurrent() = !retired && RustCoreBridge.nativeTouchGrantCurrent(engineGeneration, screenGrant)
             main.post {
                 if (retired) return@post
-                gesture.dispatch(frame, grant, grantCurrent() && MapController.touchPageStamp() == page) {
+                val current = grantCurrent() && MapController.touchPageStamp() == page
+                if (current && frame.masked == MotionEvent.ACTION_DOWN) lastPress = ::grantCurrent
+                gesture.dispatch(frame, grant, current) {
                     targetForDown(page, ::grantCurrent) { CarReceiverUi.state.value.screenOwned != false }
                 }
             }
@@ -1351,12 +1377,22 @@ object CarUiCaster {
         MapPreview.cancelRetiredCardGesture()
     }
 
+    internal fun noteManualMapStop(ticket: Long) {
+        manualStopThrough.updateAndGet { maxOf(it, ticket) }
+    }
+
     /** Retire synchronously; all cleanup stays off the UI thread. */
-    fun stopAsync(routeInProgress: (() -> Boolean?)? = null) {
+    fun stopAsync(manualDisconnect: Boolean? = null) {
+        // A new start may acquire the lifecycle lock before the queued stop. Its
+        // cleanup still has to honour a manual end, but never on the new ticket.
+        if (manualDisconnect == true) noteManualMapStop(lifecycle.ticket())
         val retired = lifecycle.retire()
-        val idleDisplay = if (running && routeInProgress != null)
-            MapPreview.idleDisplayAtDisconnect(retired - 1, routeInProgress) else null
-        scope.launch { lifecycle.stop(retired) { stopLocked(idleDisplay = idleDisplay) } }
+        scope.launch {
+            lifecycle.stop(retired) {
+                stopLocked()
+                if (manualDisconnect != null) MapPreview.parkAfterProjection(retired, manualStopThrough.get(), lifecycle)
+            }
+        }
     }
 
     private inline fun release(resource: String, block: () -> Unit) {
@@ -1365,7 +1401,6 @@ object CarUiCaster {
 
     private suspend fun stopLocked(
         keepAudio: Boolean = false,
-        idleDisplay: MapPreview.ProjectionDisplay? = null,
         preserveAudioRecovery: Boolean = false,
         mapStopped: Boolean = false,
     ) {
@@ -1388,10 +1423,6 @@ object CarUiCaster {
             SpikeShell.releaseDisplay(shellHomeDisplayId, retiringService)
         }
         shellHomeDisplayId = -1
-        if (idleDisplay != null && retiringService != null && retiringService == SpikeShell.userServiceBinder)
-            release("parked displays") {
-                MapPreview.parkAfterProjection(idleDisplay, retiringService) { lifecycle.isCurrent(idleDisplay.ticket + 1) }
-            }
         displayId = -1
         displayService = null
         release("encoder") { caster?.stop() }
@@ -1401,7 +1432,7 @@ object CarUiCaster {
 
         release("wake lock") { cpuLock?.takeIf { it.isHeld }?.release() }
         cpuLock = null
-        HyperCarRepo.log("CARUI: 投屏已停止（地图任务与导航保留，首页显示/编码器已释放）")
+        HyperCarRepo.log("CARUI: 投屏已停止，首页显示/编码器已释放")
     }
 
     /** Source changes explicitly relinquish the self-drawn map instead of retaining two navigators. */

@@ -49,7 +49,7 @@ class ClusterMapLayoutTest {
     @Test fun measuredUcarMarkerCentersOnBothSurfacesInCruiseAndGuidance() {
         // WinPlay: measured on the source, independently of the crop calculation.
         fun check(width: Int, height: Int, active: Boolean, markerX: Float, markerY: Float) {
-            val inset = layout.phoneUCarInset(width, height, 280, active)
+            val inset = layout.phoneUCarInset(width, height, 280, active, splitCard = width == 1792)
             val plan = checkNotNull(layout.capture(width, height, active, active, inset))
             val fit = layout.placement(plan, width, height, active, active, inset)
             val left = plan.left + plan.width / 2f - (view.width / 2f + fit.offsetX) / fit.scale
@@ -67,6 +67,69 @@ class ClusterMapLayoutTest {
         check(1792, 701, true, 1241f, 504f)
         check(1792, 695, true, 1241f, 500f)
         check(1792, 695, false, 1117f, 487f)
+    }
+
+    @Test fun narrowSplitAndWideCarPlusUseDifferentAnchorsWithoutChangingFullscreen() {
+        fun check(w: Int, h: Int, active: Boolean, inset: Float, markerX: Float) {
+            val plan = requireNotNull(layout.capture(w, h, active, active, inset))
+            val fit = layout.placement(plan, w, h, active, active, inset)
+            val x = (markerX - plan.left - plan.width / 2f) * fit.scale + fit.offsetX + view.width / 2f
+            assertEquals(820f, x, 2f)
+            assertTrue(plan.left >= 0 && plan.left + plan.width <= w)
+        }
+        for (active in listOf(false, true)) {
+            val split = layout.phoneUCarInset(1735, 707, 280, active, splitCard = true)
+            val full = layout.phoneUCarInset(1735, 707, 280, active)
+            assertTrue(split < full)
+            check(1735, 707, active, split, if (active) 1201f else 1081f)
+            val plus = layout.carPlusInset(2662, 812, 280, active)
+            assertEquals(full, plus, 0f)
+            check(2662, 812, active, plus, if (active) 1676f else 1552f)
+            assertEquals(0f, layout.carPlusInset(1280, 720, 280, active), 0f)
+            assertTrue(layout.carPlusInset(1510, 754, 280, active) <= 2f)
+            assertEquals(0f, ClusterMapLayout(view, view).carPlusInset(2662, 812, 280, active), 0f)
+        }
+    }
+
+    @Test fun carPlusAlignmentPaddingCannotChangeTheCenterOrJumpBetweenZoomLimits() {
+        for (active in listOf(false, true)) {
+            var previous: ClusterMapLayout.Placement? = null
+            for (w in 1504..1512) {
+                val inset = layout.carPlusInset(w, 754, 280, active)
+                val plan = requireNotNull(layout.capture(w, 754, false, active, inset))
+                val fit = layout.placement(plan, w, 754, false, active, inset, carPlus = true)
+                val x = (w / 2f - plan.left - plan.width / 2f) * fit.scale + fit.offsetX + view.width / 2f
+                assertEquals(820f, x, 4f)
+                previous?.let {
+                    assertEquals(it.zoom, fit.zoom, .005f)
+                    assertEquals(it.offsetY, fit.offsetY, 1f)
+                }
+                previous = fit
+            }
+        }
+    }
+
+    @Test fun carPlus565DiagnosticsUseTheDrawnCropAndSafeAxisForBothCapturePaths() {
+        for ((w, h) in listOf(1510 to 754, 2662 to 812)) {
+            for (active in listOf(false, true)) {
+                val inset = layout.carPlusInset(w, h, 280, active)
+                val plan = requireNotNull(layout.capture(w, h, false, active, inset))
+                val fit = layout.placement(plan, w, h, false, active, inset, carPlus = true)
+                val fallback = requireNotNull(plan.fallback(w, h))
+                for (legacy in listOf(false, true)) {
+                    val bw = if (legacy) 960 else plan.width
+                    val bh = if (legacy) (960f * h / w).toInt() else plan.height
+                    val crop = if (legacy) requireNotNull(fallback.visibleCrop(bw, bh)) else null
+                    val log = layout.carPlusAlignment(plan, w, inset, fit, bw, bh, crop)
+                    fun field(name: String) = log.substringAfter("$name=").substringBefore(' ').toFloat()
+                    assertEquals(820f, field("targetX"), 0f)
+                    assertEquals(820f, field("estimatedX"), if (legacy) 3f else 1f)
+                    assertEquals(field("estimatedX") - 820f, field("residualX"), .001f)
+                    assertEquals(fit.canvasScale(view, crop?.width ?: bw, crop?.height ?: bh), field("canvasScale"), 0f)
+                    if (w == 1510) assertTrue(fit.offsetX < -130f)
+                }
+            }
+        }
     }
 
     @Test fun onlyMeasuredLandscapeUCarUsesExtendedZoomAndNeverExposesAnEdge() {

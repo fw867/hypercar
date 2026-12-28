@@ -14,6 +14,7 @@ internal data class CarWithMapIdentity(
     val carPlusHostToken: String? = null,
     val baiduSurface: String? = null,
     val amapWindowToken: String? = null,
+    val carPlusDpi: Int? = null,
 ) {
     val xiaomiParent get() = ownerPackage == CarWithSourceProvider.Xiaomi.packageName && name == ownerPackage
     // Keep Xiaomi AMap distinct from both Baidu and untagged CarLife+ windows.
@@ -29,14 +30,19 @@ internal data class CarWithMapIdentity(
             uniqueId.substring(prefix.length).all { it in '0'..'9' }
     }
     val carPlusOwner get() = isCarPlusOwner(ownerPackage, ownerUid)
+    val boundCarPlusMap get() = id > 0 && type == 5 && windowToken != null && carPlusOwner &&
+        (ownerPackage.isNotEmpty() || carPlusHostToken != null)
+    val fastAmapCapture get() = xiaomiAmap || boundCarPlusMap
+    val requiresWindowProof get() = boundXiaomiWindow || boundCarPlusMap
     fun displayOnly() = copy(windowToken = null, carPlusHostToken = null, baiduSurface = null, amapWindowToken = null)
     fun wire() = arrayOf(id.toString(), uniqueId, name, ownerUid.toString(), ownerPackage,
         type.toString(), width.toString(), height.toString()).let { fields ->
+            val window = if (boundCarPlusMap && carPlusDpi != null) "carplus:$carPlusDpi:$windowToken" else windowToken
             when {
                 amapWindowToken != null -> fields + (AMAP_WINDOW + amapWindowToken)
                 xiaomiBaidu -> fields + (BAIDU_WINDOW + windowToken + ":" + requireNotNull(baiduSurface))
-                carPlusHostToken != null -> fields + arrayOf(requireNotNull(windowToken), carPlusHostToken)
-                windowToken != null -> fields + windowToken
+                carPlusHostToken != null -> fields + arrayOf(requireNotNull(window), carPlusHostToken)
+                window != null -> fields + window
                 else -> fields
             }
         }
@@ -61,7 +67,13 @@ internal data class CarWithMapIdentity(
             val amap = tagged?.takeIf { it.startsWith(AMAP_WINDOW) }?.removePrefix(AMAP_WINDOW)
             if (amap != null && (fields.size != 9 || fields[4] != CarWithSourceProvider.Xiaomi.packageName ||
                     !token.matches(amap))) return null
-            val window = baiduParts?.first() ?: tagged?.takeIf { amap == null }
+            // Keep the original host field and support older shell services without density.
+            val plus = tagged?.takeIf { it.startsWith("carplus:") }?.split(':', limit = 3)
+            val dpi = plus?.let {
+                if (it.size != 3) return null
+                it[1].toIntOrNull()?.takeIf { n -> n in 72..960 } ?: return null
+            }
+            val window = plus?.last() ?: baiduParts?.first() ?: tagged?.takeIf { amap == null }
             val baiduSurface = baiduParts?.last()
             // Anonymous displays have no package binding. Carry both verified
             // window identities through Binder, even if UCar survives a host switch.
@@ -71,6 +83,7 @@ internal data class CarWithMapIdentity(
             val uid = fields[3].toIntOrNull() ?: return null
             // A delegated Car+ display is only a candidate until the shell binds a visible UCar window.
             val carPlus = isCarPlusOwner(fields[4], uid) && (discoveringCarPlus || window != null)
+            if (dpi != null && !carPlus) return null
             if (window != null) {
                 if (!token.matches(window)) return null
                 if (!baidu && !carPlus && fields[4] !in StartupRequirements.SYSTEM_MAP_PACKAGES) return null
@@ -89,7 +102,7 @@ internal data class CarWithMapIdentity(
             if (id <= 0 || fields[1].isBlank() || !validName || uid < 0 ||
                 uid < 10000 && !(carPlus && uid == 1000) || type != 5 ||
                 w !in 1..16384 || h !in 1..16384) return null
-            return CarWithMapIdentity(id, fields[1], fields[2], uid, fields[4], type, w, h, window, host, baiduSurface, amap)
+            return CarWithMapIdentity(id, fields[1], fields[2], uid, fields[4], type, w, h, window, host, baiduSurface, amap, dpi)
                 .takeIf { !baidu || it.acceptsBaiduWindow() }
         }
     }
@@ -217,13 +230,14 @@ internal class CarWithMapBindingState<T : Any> {
     // Called under the observer's lifecycle lock. Rediscovering the same
     // surface keeps its ticket, but supersedes a pending capture's failure.
     fun clearAfterCapture(binding: Binding<T>, captureRevision: Long, currentRevision: Long): Boolean =
-        (!binding.source.boundXiaomiWindow || captureRevision == currentRevision) && clearIfCurrent(binding)
+        (captureRevision == currentRevision || !binding.source.requiresWindowProof) &&
+            clearIfCurrent(binding)
 
     // This runs on the bounded verifier, outside the native writer and the local
     // write lock. An identical display after a reconnect still has a new ticket.
     inline fun verifyWindow(binding: Binding<T>, matches: (CarWithMapIdentity) -> Boolean): Boolean {
         if (!isCurrent(binding)) return false
-        if (!binding.source.boundXiaomiWindow) return true
+        if (!binding.source.requiresWindowProof) return true
         return matches(binding.source) && isCurrent(binding)
     }
     fun acquireWrite(binding: Binding<T>): Long {

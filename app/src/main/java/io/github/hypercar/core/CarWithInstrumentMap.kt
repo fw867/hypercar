@@ -91,13 +91,13 @@ internal object CarWithInstrumentMap {
         // Native timeouts cannot cancel a Binder call. A late verifier may veto
         // its frame, but must never retire a binding that discovery has renewed.
         if (!state.verifyWindow(ticket) { SpikeShell.matchesCarWithMapWindow(ticket.service, it) }) return false
-        if (ticket.source.boundXiaomiWindow && HyperCarRepo.verifyInstrumentMapAccess() !== ticket.access) return false
+        if (ticket.source.requiresWindowProof && HyperCarRepo.verifyInstrumentMapAccess() !== ticket.access) return false
         return isCurrent(binding)
     }
 
     private fun retireIfCurrent(binding: Binding, captureRevision: Long) = synchronized(lifecycle) {
         if (published === binding && state.clearAfterCapture(binding.ticket, captureRevision, revisions.get())) {
-            if (binding.ticket.source.boundXiaomiWindow) probes.retire()
+            if (binding.ticket.source.requiresWindowProof) probes.retire()
             revisions.incrementAndGet()
             published = null
             foreground.observe(null, null)
@@ -159,8 +159,10 @@ internal object CarWithInstrumentMap {
             synchronized(lifecycle) {
                 probes.retire(request)
                 if (revisions.compareAndSet(request, request + 1)) {
-                    if (owner == CarWithSourceProvider.Xiaomi.packageName && now >= nextMapDiagnostic) {
-                        HyperCarRepo.log("CARWITH-MAP: CarWith waiting reason=observer_timeout")
+                    if ((owner == CarWithSourceProvider.Xiaomi.packageName || owner == CarWithSourceProvider.Oppo.packageName) &&
+                        now >= nextMapDiagnostic) {
+                        val label = if (owner == CarWithSourceProvider.Oppo.packageName) "Car+" else "CarWith"
+                        HyperCarRepo.log("CARWITH-MAP: $label waiting reason=observer_timeout")
                         nextMapDiagnostic = now + 30_000
                     }
                     published = null
@@ -189,6 +191,10 @@ internal object CarWithInstrumentMap {
                     foregroundAccess = access
                     if (source == null) {
                         if (missingSince == null) missingSince = now
+                        if (owner == CarWithSourceProvider.Oppo.packageName) {
+                            val finished = SystemClock.elapsedRealtime()
+                            nextProbe = finished + carPlusProbeDelay(finished - (missingSince ?: now))
+                        }
                         if (now >= nextMapDiagnostic || published != null) {
                             val reason = when {
                                 fields?.size == 2 && fields[0] == "away" -> fields[1]
@@ -208,7 +214,8 @@ internal object CarWithInstrumentMap {
                         val ticket = state.update(source, binder, access)
                         if (published?.ticket !== ticket) {
                             published = Binding(ticket)
-                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height} windowBound=${source.windowToken != null || source.boundXiaomiWindow} focused=${observation.focused} waitMs=$waitMs map=${source.mapProvider.name}")
+                            val density = if (source.boundCarPlusMap) " dpi=${source.carPlusDpi ?: "unknown"}" else ""
+                            HyperCarRepo.log("CARWITH-MAP: native map display=${source.id} provider=$label size=${source.width}x${source.height}$density windowBound=${source.windowToken != null || source.boundXiaomiWindow} focused=${observation.focused} waitMs=$waitMs map=${source.mapProvider.name}")
                         }
                     }
                 }
@@ -216,3 +223,6 @@ internal object CarWithInstrumentMap {
         }
     }
 }
+
+// Short reacquisition burst during a UCar task switch, then normal discovery cadence.
+internal fun carPlusProbeDelay(missingMs: Long) = if (missingMs in 0L until 2_000L) 250L else 1_000L

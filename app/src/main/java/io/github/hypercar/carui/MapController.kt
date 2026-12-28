@@ -9,7 +9,6 @@ import kotlinx.coroutines.withContext
 import io.github.hypercar.R
 import io.github.hypercar.core.MainScreenFirstFrame
 import io.github.hypercar.session.HyperCarRepo
-import io.github.hypercar.spike.IMapCardTouchAdmission
 import io.github.hypercar.spike.SpikeCaster
 import io.github.hypercar.spike.SpikeShell
 import java.util.concurrent.atomic.AtomicLong
@@ -218,7 +217,6 @@ object MapController {
     private var wakingControl = false
     private var pressedOverlay: MapHomeOverlay? = null
     private var pressedControl: MapControl? = null
-    private var touchLogs = 0
     private val touchExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "carui-map-touch").apply { isDaemon = true }
     }
@@ -233,8 +231,8 @@ object MapController {
     private var injectedMoveSeen = false
     private var injectedDisplay = -1
     private var injectedCancel: CarTouchFrame? = null
-    private var injectedAdmission: IMapCardTouchAdmission? = null
-    private var touchAdmission: IMapCardTouchAdmission? = null
+    private var injectedAdmission: MapPreview.MapTouch? = null
+    @Volatile private var touchAdmission: MapPreview.MapTouch? = null
 
     suspend fun init(context: Context, home: SpikeCaster) = transitions.withLock {
         appContext = context.applicationContext
@@ -667,7 +665,11 @@ object MapController {
                 cleanupFailed("未等到全屏地图的编码首帧")
                 return "继续显示地图卡片"
             }
-            if (MapPreview.projectedProvider.value == MapProvider.AMAP) imeDiagnostics = MapImeDiagnostics(id)
+            if (MapPreview.projectedProvider.value == MapProvider.AMAP) {
+                imeDiagnostics = MapImeDiagnostics(id) {
+                    appContext?.mapInputLocked() == false
+                }
+            }
             home.setPushing(false)
             home.setSuspended(true)
             CarUiCaster.independentVideoPageChanged()
@@ -779,6 +781,7 @@ object MapController {
     }
 
     private suspend fun finishFullscreenTouch() {
+        touchAdmission = null
         val finished = CompletableDeferred<Unit>()
         touchExecutor.execute {
             try { cancelInjectedTouch() } finally { finished.complete(Unit) }
@@ -834,7 +837,7 @@ object MapController {
     }
 
     /**
-     * 高德界面实时跟手触摸：DOWN/MOVE/UP 立即异步注入 D2（mode=ASYNC），不再等松手重放。
+     * 地图触摸送到原虚拟屏，边缘事件等待系统接收结果，MOVE 异步发送，不重放手势。
      * 顶部下滑退出；右侧工具栏的手势由本层消费，避免同时点到地图。
      */
     internal fun onTouch(frame: CarTouchFrame, page: CarTouchPage.Stamp, grantCurrent: () -> Boolean): Boolean {
@@ -849,12 +852,13 @@ object MapController {
         val masked = frame.masked
         if (masked == MotionEvent.ACTION_DOWN) {
             val request = pageRequest.get()
-            touchAdmission = object : IMapCardTouchAdmission.Stub() {
-                override fun isCurrent(): Boolean = fullscreenInputActive && touchPage.snapshot() == page &&
-                pageRequest.get() === request && !receiverBlocksMap() && grantCurrent()
+            touchAdmission = MapPreview.MapTouch(dId, page) {
+                fullscreenInputActive && touchPage.snapshot() == page &&
+                    pageRequest.get() === request && !receiverBlocksMap() && grantCurrent()
             }
         }
         val admission = touchAdmission ?: return true
+        if (masked == MotionEvent.ACTION_UP || masked == MotionEvent.ACTION_CANCEL) touchAdmission = null
         fun enqueue(injectEvent: () -> Unit) = touchExecutor.execute {
             touchPage.dispatch(page) {
                 if (admission.isCurrent()) injectEvent()
@@ -968,9 +972,7 @@ object MapController {
                     }
                     return true
                 }
-                val tapDiagnostics = imeDiagnostics.takeIf {
-                    !moved && kotlin.math.abs(x - downX) <= 10 && kotlin.math.abs(y - downY) <= 10
-                }
+                val tap = !moved && kotlin.math.abs(x - downX) <= 10 && kotlin.math.abs(y - downY) <= 10
                 if (exitGesture) {
                     exitGesture = false
                     if (y - downY > 120) {
@@ -979,16 +981,14 @@ object MapController {
                         val dt = downAt
                         enqueue {
                             inject(dId, 0, x, y, dt, admission = admission)
-                            inject(dId, 1, x, y, dt, admission = admission)
-                            tapDiagnostics?.tap()
+                            inject(dId, 1, x, y, dt, admission = admission, tap = tap)
                         }
                     }
                     return true
                 }
                 val dt = downAt
                 enqueue {
-                    inject(dId, action, x, y, dt, frame, admission)
-                    tapDiagnostics?.tap()
+                    inject(dId, action, x, y, dt, frame, admission, tap)
                 }
             }
             3 -> {
@@ -1015,11 +1015,11 @@ object MapController {
         !CarUiCaster.usesIndependentOutput && CarReceiverUi.state.value.limits.blockMapApp
 
     private fun inject(displayId: Int, action: Int, x: Int, y: Int, downTimeMs: Long,
-                       frame: CarTouchFrame? = null, admission: IMapCardTouchAdmission) {
+                       frame: CarTouchFrame? = null, admission: MapPreview.MapTouch, tap: Boolean = false) {
         val masked = action and MotionEvent.ACTION_MASK
         if ((receiverBlocksMap() || mapPausedForLock) && masked != MotionEvent.ACTION_CANCEL) return
         if (masked == MotionEvent.ACTION_DOWN) {
-            if (!admission.isCurrent()) return
+            if (!admission.claimDown()) return
             cancelInjectedTouch()
         } else if (injectedAdmission !== admission || injectedDisplay != displayId || injectedDownAt != downTimeMs) return
         val prioritize = masked != MotionEvent.ACTION_CANCEL &&
@@ -1028,7 +1028,7 @@ object MapController {
         val issuedAtNs = if (overlay != null) System.nanoTime() else 0L
         val now = SystemClock.uptimeMillis()
         val event = frame?.obtain(downTimeMs, now) ?: MotionEvent.obtain(downTimeMs, now, action, x.toFloat(), y.toFloat(), 0)
-        val result = try { SpikeShell.touchMapCard(displayId, event, admission) } finally { event.recycle() }
+        val result = try { admission.send(event, tap, imeDiagnostics) } finally { event.recycle() }
         if (masked == MotionEvent.ACTION_DOWN && result.startsWith("OK")) {
             injectedDisplay = displayId
             injectedDownAt = downTimeMs
@@ -1046,14 +1046,7 @@ object MapController {
             }
         }
         if (injectedDownAt == null) injectedCancel = null
-        if (!result.startsWith("OK")) {
-            if (masked != MotionEvent.ACTION_CANCEL && injectedAdmission === admission) cancelInjectedTouch()
-            if (touchLogs++ < 12) {
-                HyperCarRepo.log("CARUI-MAP: motion($action $x,$y) display=$displayId 失败: $result")
-            }
-        } else if (touchLogs++ < 6) {
-            HyperCarRepo.log("CARUI-MAP: motion($action $x,$y) display=$displayId OK")
-        }
+        if (result != "OK" && masked != MotionEvent.ACTION_CANCEL && injectedAdmission === admission) cancelInjectedTouch()
     }
 
     /** Stop projection only; retain the map display, task, route and native camera. */

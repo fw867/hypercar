@@ -9,6 +9,28 @@ import org.junit.Test
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SessionResourceLifecycleTest {
+    @Test fun expiryCannotPassAReconnectThatAlreadyStartedAtTheDeadline() = runTest {
+        val lifecycle = SessionResourceLifecycle()
+        val ticket = lifecycle.retire()
+        var display = MapPreview.ProjectionDisplay(ticket - 1, 18)
+        val park = ParkedAmap(display, 0, false)
+        val prepared = CompletableDeferred<Unit>()
+        val start = async {
+            lifecycle.start(ticket, { true }, {}) {
+                assertTrue(park.canReclaim(60_000, manualThrough = -1L))
+                prepared.await()
+                display = MapPreview.ProjectionDisplay(ticket, 18)
+            }
+        }
+        runCurrent()
+        val expiry = async { lifecycle.serializeMapExpiry { park.due(60_500, display, true, true) } }
+        runCurrent()
+        assertFalse(expiry.isCompleted)
+        prepared.complete(Unit)
+        start.await()
+        assertFalse(expiry.await())
+    }
+
     @Test fun restartReplacesDisplayUnderTheSameSessionTicket() = runTest {
         val lifecycle = SessionResourceLifecycle()
         val ticket = lifecycle.ticket()

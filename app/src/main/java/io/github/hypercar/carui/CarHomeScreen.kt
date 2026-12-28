@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.view.KeyEvent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -564,7 +565,7 @@ private fun CarHomeContent(
       val appearance = dashboard?.look(slot)
       val compact = dashboard != null && dashboard[slot].height < 328 * density.density
       val pane: @Composable (Modifier) -> Unit = { modifier ->
-          MusicCard(music, musicCardApps, displayedPackage, musicLabel, musicIcon,
+          MusicCard(homeSession, music, musicCardApps, displayedPackage, musicLabel, musicIcon,
               modifier, musicPicker, ::openMusicPicker,
               onClosePicker = { musicPicker = false }, limits = limits, lightPhase = lightPhase,
               appearance = appearance,
@@ -829,7 +830,7 @@ private fun CarHomeContent(
                         CarReceiverUi.showDestination(null)
                     }
                 } else if (destination == CarUiDestination.MUSIC || destination == CarUiDestination.NOW_PLAYING) {
-                    MusicCard(music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
+                    MusicCard(homeSession, music, musicApps, displayedPackage, musicLabel, musicIcon, Modifier.weight(1f).fillMaxWidth(),
                         musicPicker, ::openMusicPicker, { musicPicker = false }, limits, lightPhase, onSelectApp = ::selectMusicSource)
                 } else if (settings && !limits.nonMusicLists) {
                     val candidates = remember(musicApps, videoApps, customApps) {
@@ -1398,6 +1399,7 @@ private fun MusicCardLyrics(lyric: MusicLyric?, playing: Boolean, ink: Color) {
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun MusicCard(
+    homeSession: Long,
     music: NowPlaying,
     installed: List<MusicApps.Entry>,
     displayedPackage: String,
@@ -1591,12 +1593,12 @@ private fun MusicCard(
                     SideEffect { pending = null }
                 }
                 var drag by remember(session, track, seekable) { mutableStateOf<Float?>(null) }
-                val seek = if (seekable) Modifier.pointerInput(session, track) {
+                val seek = if (seekable) Modifier.pointerInput(homeSession, session, track) {
                     detectHorizontalDragGestures(
                         onDragEnd = {
                             drag?.let {
                                 pending = CardProgressHold(it)
-                                MusicBridge.seekFromLyrics(session, track, it)
+                                MusicBridge.seekFromLyrics(homeSession, session, track, it)
                             }
                             drag = null
                         },
@@ -1626,15 +1628,25 @@ private fun MusicCard(
                     }
                     Spacer(Modifier.height(10.dp))
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically) {
-                    PlayerButton(Icons.Rounded.SkipPrevious, carString(R.string.car_previous_track), 31, ink, touchSize = 44, etched = etched) { MusicBridge.previous(fromCard = true) }
-                    val filled = style == DesktopStyle.CRYSTAL
-                    PlayerButton(if (music.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        if (music.playing) carString(R.string.car_pause) else carString(R.string.car_play),
-                        if (filled) 32 else 40, if (filled) CarBg else ink, touchSize = 52,
-                        etched = etched && !filled, fill = if (filled) CarAccent else Color.Transparent) { MusicBridge.playPause() }
-                    PlayerButton(Icons.Rounded.SkipNext, carString(R.string.car_next_track), 31, ink, touchSize = 44, etched = etched) { MusicBridge.next(fromCard = true) }
+                // Dispose an in-flight press when the displayed player changes.
+                key(homeSession, session) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically) {
+                        PlayerButton(Icons.Rounded.SkipPrevious, carString(R.string.car_previous_track), 31, ink, touchSize = 44, etched = etched) {
+                            MusicBridge.cardKey(homeSession, session, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                        }
+                        val filled = style == DesktopStyle.CRYSTAL
+                        val action = if (music.playing) KeyEvent.KEYCODE_MEDIA_PAUSE else KeyEvent.KEYCODE_MEDIA_PLAY
+                        PlayerButton(if (music.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            if (music.playing) carString(R.string.car_pause) else carString(R.string.car_play),
+                            if (filled) 32 else 40, if (filled) CarBg else ink, touchSize = 52,
+                            etched = etched && !filled, fill = if (filled) CarAccent else Color.Transparent) {
+                            MusicBridge.cardKey(homeSession, session, action)
+                        }
+                        PlayerButton(Icons.Rounded.SkipNext, carString(R.string.car_next_track), 31, ink, touchSize = 44, etched = etched) {
+                            MusicBridge.cardKey(homeSession, session, KeyEvent.KEYCODE_MEDIA_NEXT)
+                        }
+                    }
                 }
             } else {
                 val hint = if (MusicBridge.hasAccess(context)) carString(R.string.car_play_on_phone)

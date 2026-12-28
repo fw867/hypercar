@@ -19,6 +19,7 @@ internal class Iap2StatusSubscriptions(
     requireConfirmedBluetoothProfiles: Boolean = false,
     private val phoneLists: Iap2PhoneListSubscription = Iap2PhoneListSubscription(),
     communicationsSampler: Iap2CommunicationsSampler? = null,
+    private val traceBmwHandoff: Boolean = false,
     private val observePower: () -> Iap2PowerObservation? = Iap2PowerSource::observe,
 ) {
     private class CallReply(val frame: Iap2Csm.Frame, val sample: Iap2CallSample.Known,
@@ -39,6 +40,7 @@ internal class Iap2StatusSubscriptions(
     private val bluetoothUpdates = Iap2BluetoothConnectionUpdates(bluetoothReceiver, bluetoothProfiles, requireConfirmedBluetoothProfiles)
     val bluetoothProfileSamplingGeneration get() = bluetoothUpdates.samplingGeneration
     private var powerFields = emptySet<Int>()
+    private var bluetoothPowerSince: Long? = null
     private var powerRequest: Set<Int>? = null
     @Volatile private var powerGeneration = 0L
     private var powerObservation: Iap2PowerObservation? = null
@@ -157,6 +159,9 @@ internal class Iap2StatusSubscriptions(
             }
             0xae02 -> {
                 if (frame.body.isNotEmpty()) return true
+                bluetoothPowerSince?.let { start ->
+                    log("BMW-HANDOFF: bluetooth 0xae02 stop_power_updates since_ae00_ms=${clock() - start} link_action=none")
+                }
                 clearPowerSubscription()
                 pending.remove(0xae03)
                 0xae00
@@ -237,6 +242,7 @@ internal class Iap2StatusSubscriptions(
                 val requested = fields.map { it.id }.toSet()
                 if (wifi && requested == powerRequest) return true
                 clearPowerSubscription()
+                if (!wifi && traceBmwHandoff) bluetoothPowerSince = clock()
                 powerRequest = requested
                 powerFields = requested.filterTo(mutableSetOf()) { it in 4..6 }
                 emptyList()
@@ -458,6 +464,7 @@ internal class Iap2StatusSubscriptions(
     }
 
     private fun clearPowerSubscription() {
+        bluetoothPowerSince = null
         powerGeneration++
         powerObservation?.close?.invoke()
         powerObservation = null

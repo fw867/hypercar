@@ -81,6 +81,10 @@ fun ConnectionStageCard(pipeline: PipelineDiagnostics, modifier: Modifier = Modi
             } else {
                 Text(p.activationLabel.localizedStatus(), color = if (p.activationFailure != null) error else neutral,
                     fontSize = 11.sp, lineHeight = 15.sp)
+                if (p.active && p.checkBmwBluetoothAddress) {
+                    Text(stringResource(R.string.phone_bmw_handoff_address), color = TextPrimary,
+                        fontSize = 11.sp, lineHeight = 15.sp)
+                }
                 fun activationColor(accepted: Boolean, attempted: Boolean = true) = when {
                     accepted -> success
                     p.activationFailure != null && attempted -> error

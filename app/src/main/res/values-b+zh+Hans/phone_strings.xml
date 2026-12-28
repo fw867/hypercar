@@ -303,6 +303,7 @@
     <string name="phone_shizuku_request_hint">"点下方按钮会弹出 Shizuku 的授权框；若没弹，请先在 Shizuku 里确认服务已启动。"</string>
     <string name="phone_shizuku_start_hint">"需要先打开 Shizuku 并启动服务（无线调试配对，或 root 启动）。"</string>
     <string name="phone_shizuku_install_hint">"自绘车机 UI 必须先安装 Shizuku，再启动服务并授权 HyperCar。点击安装可前往 GitHub 最新发布页。"</string>
+    <string name="phone_bmw_handoff_address">车机尚未发起 Wi-Fi iAP2。当前使用生成的蓝牙地址，若投屏退出，请启动并授权 Shizuku，或在高级设置填写本机真实蓝牙 MAC 后重连。</string>
     <string name="phone_device_identity_bluetooth_mac">"设备身份（蓝牙 MAC）"</string>
     <string name="phone_automatic">"自动"</string>
     <string name="phone_fallback_identifier">"备用标识为 %1$s"</string>

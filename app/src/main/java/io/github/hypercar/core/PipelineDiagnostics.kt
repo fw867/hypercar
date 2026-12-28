@@ -46,6 +46,7 @@ data class PipelineDiagnostics(
     val displayMaxFps: Int? = null,
     private val videoOutputMode: VideoOutputMode? = null,
     val videoProjectionFailed: Boolean = false,
+    val checkBmwBluetoothAddress: Boolean = false,
 ) {
     internal fun canReplace(previous: PipelineDiagnostics): Boolean =
         generation > previous.generation || (generation == previous.generation &&

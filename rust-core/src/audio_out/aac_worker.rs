@@ -113,7 +113,9 @@ pub(super) struct AacTiming {
 
 impl AacTiming {
     fn recovery_due(self, now: Instant, step: Duration, next: Self) -> bool {
-        self.recover_until.is_some() && self.live_until.is_some() && next.live_until.is_some() &&
+        // A descheduled encoder can also have an ordinary live AU near expiry.
+        // Drain once before feeding another complete AU, never extend its TTL.
+        self.live_until.is_some() && next.live_until.is_some() &&
             self.auxiliary == AuxiliaryPcm::None && next.auxiliary == AuxiliaryPcm::None &&
             self.rtp_generation.is_some() && self.rtp_generation == next.rtp_generation &&
             self.playback_generation == next.playback_generation &&
@@ -598,7 +600,7 @@ impl AacWorker {
                     recovery.as_ref().is_none_or(|state| state.can_retry(now, saturated));
                 // One zero-timeout read at the point where a reset would discard a
                 // complete input. Do not spend another mixer tick or change any TTL.
-                // An already encoded recovery AU may expire behind the next vendor input call.
+                // An already encoded music AU may expire behind the next vendor input call.
                 // Read it once, without waiting, preserving the original FIFO and deadlines.
                 let early = !retrying && !stale_codec && !reset_required && recovery.is_none() && new_units != 0 &&
                     submitted <= QUEUED_BLOCKS && pcm.submitted.front().is_some_and(|&head|
@@ -1190,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn early_drain_is_confined_to_pending_recovery_in_the_same_music_stream() {
+    fn early_drain_is_confined_to_deadline_pressure_in_the_same_music_stream() {
         let now = Instant::now();
         let step = crate::audio_pacing::period(48_000);
         let head = AacTiming { ts: 0, recover_until: Some(now + step * 2), live_until: Some(now + step * 8),
@@ -1201,10 +1203,16 @@ mod tests {
         assert!(!head.recovery_due(now - step, step, next));
         assert!(!head.recovery_due(now + step * 2, step, next));
         assert!(!next.recovery_due(now, step, next));
+        // A normal AU may already be queued when the encoder thread is descheduled.
+        let live = AacTiming { live_until: Some(now + step * 2), ..next };
+        assert!(live.recovery_due(now, step, next));
+        assert!(!live.recovery_due(now - step, step, next));
+        assert!(!live.recovery_due(now + step * 2, step, next));
         for different in [AacTiming { playback_generation: Some(3), ..next },
             AacTiming { rtp_generation: Some(0), ..next }, AacTiming { live_until: None, ..next },
             AacTiming { auxiliary: AuxiliaryPcm::Mixed, ..next }] {
             assert!(!head.recovery_due(now, step, different));
+            assert!(!live.recovery_due(now, step, different));
         }
     }
 

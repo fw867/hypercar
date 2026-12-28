@@ -5,6 +5,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ClusterMapPerformanceTest {
+    @Test fun carPlusSeparatesNativeMissesFromFallbackWithoutMislabelingCarWith() {
+        val perf = ClusterMapPerformance()
+        perf.begin(0)
+        perf.amapSnapshot(false, 120_000_000L, false, carPlus = true)
+        perf.amapSnapshot(true, 238_000_000L, true, carPlus = true)
+        val line = requireNotNull(perf.finish(15_000, true))
+        assertTrue("carplus_amap_native_us=120000" in line && "xiaomi" !in line)
+        assertTrue("snapshot_misses=1 snapshot_ge200ms=1" in line)
+    }
+
     @Test fun xiaomiAmapSeparatesCropAndRetryCostAndResetsAfterReporting() {
         val perf = ClusterMapPerformance()
         perf.begin(0)

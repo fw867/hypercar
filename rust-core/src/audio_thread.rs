@@ -1,5 +1,13 @@
 //! Nice adjustment and diagnostics for the dedicated Android audio pump and AAC worker.
 
+#[cfg(any(target_os = "android", test))]
+const TARGET: i32 = -16;
+
+#[cfg(any(target_os = "android", test))]
+fn request_audio_policy(nice: Option<i32>) -> bool {
+    nice.is_some_and(|n| n >= TARGET)
+}
+
 #[cfg(target_os = "android")]
 pub(crate) fn current_nice() -> Option<i32> {
     // Android/Linux PRIO_PROCESS with who=0 means the calling thread only.
@@ -20,6 +28,16 @@ pub(crate) fn current_nice() -> Option<i32> { None }
 
 #[cfg(target_os = "android")]
 pub(crate) fn prioritize(role: &str) {
+    // Android can also assign an audio scheduling group. A nice value alone
+    // doesn't request that policy. Do this once on the dedicated thread only.
+    let policy = request_audio_policy(current_nice()) && crate::with_env(|env| {
+        env.call_static_method("android/os/Process", "setThreadPriority", "(I)V",
+            &[jni::objects::JValue::Int(TARGET)])?.v()
+    }).is_some();
+    // Attaching to ART can rename native threads. Keep /proc identity checks
+    // strict so the IO sampler never attributes a recycled TID to this stream.
+    let name = if role == "pump" { c"hypercar-audio" } else { c"hypercar-aac" };
+    unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()); }
     let set = |nice| {
         if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } == 0 {
             Ok(())
@@ -27,7 +45,8 @@ pub(crate) fn prioritize(role: &str) {
             Err(std::io::Error::last_os_error())
         }
     };
-    crate::media_log::offer(priority_report(role, crate::audio_pacing::thread_id(), current_nice, set));
+    let report = priority_report(role, crate::audio_pacing::thread_id(), current_nice, set);
+    crate::media_log::offer(format!("{report} androidPriorityAccepted={policy}"));
 }
 
 #[cfg(not(target_os = "android"))]
@@ -41,7 +60,6 @@ fn priority_report(
     mut set: impl FnMut(i32) -> std::io::Result<()>,
 ) -> String {
     // Android THREAD_PRIORITY_AUDIO, VIDEO and FOREGROUND. A lower nice is more favorable.
-    const TARGET: i32 = -16;
     let initial = read();
     let mut actual = initial;
     let mut requested = None;
@@ -66,6 +84,14 @@ fn priority_report(
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn framework_scheduling_preserves_more_favorable_and_unknown_priorities() {
+        assert!(request_audio_policy(Some(0)));
+        assert!(request_audio_policy(Some(-16)));
+        assert!(!request_audio_policy(Some(-19)));
+        assert!(!request_audio_policy(None));
+    }
 
     #[test]
     fn preserves_higher_equal_or_unknown_priority() {

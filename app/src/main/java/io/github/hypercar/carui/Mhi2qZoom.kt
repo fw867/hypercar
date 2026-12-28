@@ -40,6 +40,7 @@ internal object Mhi2qZoom {
     // cancel only its own stream in ShellMapTouchState.
     fun run(binding: InstrumentMapSource.Binding, direction: Int, valid: () -> Boolean): Boolean {
         if (binding.displayId <= 0 || !valid()) return false
+        val owner = MapPreview.currentProjectionOutput()?.display?.takeIf { it.id == binding.displayId }?.owner ?: return false
         val frames = frames(binding.width, binding.height, direction)
         if (frames.isEmpty()) return false
         val admission = object : IMapCardTouchAdmission.Stub() {
@@ -48,7 +49,7 @@ internal object Mhi2qZoom {
         val start = SystemClock.uptimeMillis()
         fun send(frame: CarTouchFrame): Boolean {
             val event = frame.obtain(start, SystemClock.uptimeMillis())
-            return try { SpikeShell.touchMapCard(binding.displayId, event, admission) == "OK" }
+            return try { SpikeShell.touchMapCard(binding.displayId, event, admission, owner) == "OK" }
             finally { event.recycle() }
         }
         var cancel: CarTouchFrame? = null

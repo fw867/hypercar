@@ -9,8 +9,12 @@ import java.text.Normalizer
 
 internal const val NETEASE_PACKAGE = "com.netease.cloudmusic"
 internal const val KUGOU_PACKAGE = "com.kugou.android"
+internal const val KUGOU_LITE_PACKAGE = "com.kugou.android.lite"
+internal fun retainsSessionLyrics(pkg: String?) =
+    pkg == NETEASE_PACKAGE || pkg == KUGOU_PACKAGE || pkg == KUGOU_LITE_PACKAGE
+
 internal val NowPlaying.retainSessionLyrics: Boolean
-    get() = packageName == NETEASE_PACKAGE || packageName == KUGOU_PACKAGE
+    get() = retainsSessionLyrics(packageName)
 
 internal fun NowPlaying.lyricSeekPosition(session: Long, track: Long, fraction: Float): Long? {
     if (!available || !mediaDetails.canSeek || durationMs <= 0 || !fraction.isFinite() ||
@@ -47,13 +51,15 @@ internal data class MusicLyric(
     val atMs: Long? = null,
     val nextMs: Long? = null,
     val interlude: Boolean = false,
+    val player: String? = null,
 ) {
     fun follows(previous: MusicLyric): Boolean =
-        session == previous.session && track == previous.track && revision == previous.revision &&
+        player == previous.player && session == previous.session && track == previous.track && revision == previous.revision &&
             atMs != null && atMs == previous.nextMs && !interlude
 
     fun forPlayer(music: NowPlaying): String? = text.takeIf {
-        music.playing && revision == music.lyricRevision && session == music.mediaDetails.sessionRevision && track == music.mediaDetails.trackRevision
+        music.playing && (player == null || player == music.packageName) && revision == music.lyricRevision &&
+            session == music.mediaDetails.sessionRevision && track == music.mediaDetails.trackRevision
     }
 }
 
@@ -63,7 +69,7 @@ internal data class LyricNotice(
     val dedicatedTicker: Boolean = false,
 ) {
     companion object {
-        private val players = setOf("com.tencent.qqmusic", NETEASE_PACKAGE, KUGOU_PACKAGE, "cn.kuwo.player")
+        private val players = setOf("com.tencent.qqmusic", NETEASE_PACKAGE, KUGOU_PACKAGE, KUGOU_LITE_PACKAGE, "cn.kuwo.player")
         private val fields = setOf("currentlyric", "lyric", "lyrics", "lrc", "syncedlyrics",
             "synced_lyrics", "unsyncedlyrics", "unsynced_lyrics")
         fun supports(pkg: String) = pkg in players
@@ -184,7 +190,7 @@ internal class MusicLyrics {
     fun update(music: NowPlaying, wall: Long, now: Long, lrc: String? = null,
                qishui: java.util.NavigableMap<Long, String>? = null, queueId: Long? = null) {
         val details = music.mediaDetails
-        if (session != details.sessionRevision) clear()
+        if (session != details.sessionRevision || previousOwner?.player != music.packageName) clear()
         val oldOwner = previousOwner
         val owner = Owner(music.packageName, music.title, music.artist, details.itemId,
             music.album.takeIf { it.isNotBlank() }, music.durationMs.takeIf { music.retainSessionLyrics && it > 0 }, queueId)
@@ -262,6 +268,7 @@ internal class MusicLyrics {
     fun advance(music: NowPlaying, now: Long): Long? {
         val anchor = music.positionAnchor ?: return null
         if (!playing || !music.playing || waitingForPosition || now < expires || anchor.speed <= 0 ||
+            previousOwner?.player != music.packageName ||
             session != music.mediaDetails.sessionRevision || track != music.mediaDetails.trackRevision ||
             revision != music.lyricRevision) return null
         if (now < holdUntil) return holdUntil - now
@@ -292,7 +299,7 @@ internal class MusicLyrics {
     /** True only for subsequent lyric updates of an already identified posting. */
     fun post(music: NowPlaying, token: Any, event: LyricNotice, wall: Long, now: Long): Boolean {
         if (!playing || !music.playing || !LyricNotice.supports(event.player) || session != music.mediaDetails.sessionRevision ||
-            track != music.mediaDetails.trackRevision || event.player != music.packageName ||
+            track != music.mediaDetails.trackRevision || event.player != music.packageName || previousOwner?.player != event.player ||
             event.token != null && event.token != token || event.posted < since || event.posted <= latest ||
             wall - event.posted !in 0L until TTL || music.title.isBlank()) return false
         val title = normalize(music.title)
@@ -344,15 +351,20 @@ internal class MusicLyrics {
         livePosted = event.posted
         liveKey = event.key
         expires = now + TTL - (wall - event.posted)
-        current.value = MusicLyric(session, track, line, revision)
+        current.value = MusicLyric(session, track, line, revision, player = previousOwner?.player)
         return samePosting
     }
 
     private fun installTimed(event: LyricNotice, music: NowPlaying) {
         val lrc = event.explicit ?: return
         if (lrc != lastLrc) {
+            // Concept can repeat the previous WHOLE as a new notification
+            // after a queue change. Apply the same recording check as metadata.
+            val parsed = if (music.packageName == KUGOU_LITE_PACKAGE) {
+                readTimeline(music, previousOwner ?: return, lrc) ?: return
+            } else parse(lrc, music)
             lastLrc = lrc
-            timed = parse(lrc, music)
+            timed = parsed
         }
         timedKey = event.key
         timedPosted = event.posted
@@ -403,7 +415,7 @@ internal class MusicLyrics {
         current.value = MusicLyric(session, track, active.value, revision, listOf(
             before.getOrNull(1).orEmpty(), before.firstOrNull().orEmpty(), active.value,
             after.firstOrNull()?.value.orEmpty(), after.getOrNull(1)?.value.orEmpty()),
-            atMs = active.key, nextMs = after.firstOrNull()?.key, interlude = interlude)
+            atMs = active.key, nextMs = after.firstOrNull()?.key, interlude = interlude, player = previousOwner?.player)
     }
 
     private companion object {
@@ -412,7 +424,7 @@ internal class MusicLyrics {
         val spaces = Regex("""\s+""")
         fun normalize(value: String) = Normalizer.normalize(value, Normalizer.Form.NFKC)
             .trim().lowercase().replace(spaces, " ")
-        val appTitles = setOf("qq音乐", "酷狗音乐", "酷我音乐", "网易云音乐")
+        val appTitles = setOf("qq音乐", "酷狗音乐", "酷狗概念版", "酷狗音乐概念版", "酷我音乐", "网易云音乐")
         val timestamp = Regex("""\[(\d{1,3}):([0-5]\d)(?:\.(\d{1,3}))?]""")
         val statuses = setOf("正在播放", "播放中", "暂停", "已暂停", "暂停中", "暂无歌词", "纯音乐", "点击查看歌词", "加载中",
             "歌词加载中", "暂无歌词信息", "点击播放", "播放", "上一首", "下一首", "未知歌曲", "未知歌手", "unknown", "null")

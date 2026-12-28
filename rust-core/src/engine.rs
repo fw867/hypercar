@@ -4929,8 +4929,11 @@ mod main_audio_command_tests {
         let mut packet = [0; 4096];
         peer.recv(&mut packet).await.unwrap();
         let refill = || {
+            // The pump measures ingress age on Tokio time. Advancing three
+            // stalls must not age a newly supplied block past the 100 ms gate.
+            let received_at = tokio::time::Instant::now().into_std();
             for (tts, sample) in [(false, 8000i16), (true, 1000)] {
-                events.send(SourceEvent::AudioData { capture_nanos: None, media_lane: None, received_at: std::time::Instant::now(), tts,
+                events.send(SourceEvent::AudioData { capture_nanos: None, media_lane: None, received_at, tts,
                     rate: 48_000, channels: 2, data: sample.to_le_bytes().repeat(24_000) }).unwrap();
             }
             events.send(SourceEvent::audio_init(false, 48_000, 2)).unwrap();
@@ -4976,7 +4979,7 @@ mod main_audio_command_tests {
             let (marker, samples) = recv_pcm().await;
             assert!(marker);
             assert!(samples[0] > 1000 && samples.iter().all(|&value| value == samples[0]),
-                "repeated skips must not restart the fade");
+                "repeated skips must not restart the fade: {samples:?}");
             drain_catch_up();
         }
         for _ in 0..9 {

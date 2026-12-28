@@ -1,6 +1,6 @@
 package io.github.hypercar.spike;
 
-/** Checks the call and player state for a queued media recorder replacement. */
+/** Caller checks that the specific playback operation is still current. */
 interface IPlaybackMediaRefreshAdmission {
     boolean isCurrent();
 }

@@ -4,6 +4,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2StatusSubscriptionsTest {
+    @Test fun bmwPowerStopOnlyRetiresTheCurrentSubscriptionAndNeverTheAuthenticatedLink() {
+        var now = 100L
+        val events = mutableListOf<String>()
+        val session = Iap2StatusSubscriptions(log = { events.add(it) }, clock = { now }, traceBmwHandoff = true)
+        val start = Iap2Csm.Frame(0xae00, byteArrayOf())
+        val stop = Iap2Csm.Frame(0xae02, byteArrayOf())
+        session.authenticated()
+        session.handle(start)
+        now += 25_541L
+        session.handle(Iap2Csm.Frame(0xae02, byteArrayOf(1)))
+        session.handle(stop)
+        session.handle(stop)
+        assertTrue(session.isAuthenticated)
+        assertTrue(session.drain().isEmpty())
+        session.handle(start)
+        session.reset()
+        session.authenticated()
+        session.handle(stop)
+        assertTrue(events.filter { it.startsWith("BMW-HANDOFF:") }.single().contains("since_ae00_ms=25541 "))
+        session.handle(start)
+        assertEquals(0xae01, session.drain().single().messageId)
+    }
+
     @Test fun callDeclarationWithdrawsPendingReportsAndResetsAcrossLinks() {
         val session = Iap2StatusSubscriptions(callState = { Iap2CallSample.Known(Iap2CallState.ACTIVE) })
         val start = Iap2Csm.Frame(0x4154, byteArrayOf())

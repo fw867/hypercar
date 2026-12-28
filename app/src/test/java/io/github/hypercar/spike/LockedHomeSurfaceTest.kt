@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LockedHomeSurfaceTest {
+    @Test fun retirementCannotFinishAReattachedDisplayOrOneBelongingToAnotherProvider() {
+        fun admitted(id: Int = 18, name: String = "hypercar-map-amap", retiring: Boolean = true,
+                     attached: Boolean = false, finish: Boolean = true, current: Boolean = true) =
+            admitAmapDisplayRemoval(id, name, retiring, attached, finish, current)
+        assertTrue(admitted())
+        assertFalse(admitted(id = 0))
+        assertFalse(admitted(name = "hypercar-map-amap_auto"))
+        assertFalse(admitted(attached = true))
+        assertFalse(admitted(retiring = false))
+        assertTrue(admitted(retiring = false, attached = true, finish = false))
+        assertFalse(admitted(retiring = false, attached = true, finish = false, current = false))
+    }
+
     @Test fun powerAdmissionSeparatesMediaFromHomeMapsAndIdleMusic() {
         val media = "hypercar-media-card"
         assertTrue(projectionPowerTarget(18, media, media = true))
@@ -45,6 +58,24 @@ class LockedHomeSurfaceTest {
                 assertFalse(Thread.holdsLock(lock))
                 wait()
             }
+    }
+
+    @Test fun amapRedrawIsExclusiveToTheCurrentSecondaryUcarOutput() {
+        val d = Display()
+        fun retry(id: Int, name: String, wait: () -> Boolean = { true }) =
+            d.output.reconnectAmap(id, name, "same", "temp", wait)
+        assertFalse(retry(0, "hypercar-map-amap"))
+        assertFalse(retry(41, "hypercar-d1"))
+        assertFalse(retry(41, "hypercar-map-amap_auto"))
+        assertTrue(d.order.isEmpty())
+        assertFalse(retry(41, "hypercar-map-amap") { d.current = { false }; true })
+        assertEquals("old", d.attached)
+        d.current = { true }
+        assertFalse(retry(41, "hypercar-map-amap") { d.attached = "new"; true })
+        assertEquals("new", d.attached)
+        d.attached = "old"
+        assertTrue(retry(41, "hypercar-map-amap"))
+        assertEquals("same", d.attached)
     }
 
     @Test fun repairRequiresExactHostUidAndPrivilegedService() {

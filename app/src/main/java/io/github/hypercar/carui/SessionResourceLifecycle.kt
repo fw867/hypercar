@@ -16,6 +16,9 @@ internal class SessionResourceLifecycle {
     fun retire(): Long = generation.incrementAndGet()
     fun isCurrent(ticket: Long) = ticket == generation.get()
 
+    // Same lock order as start/stop: lifecycle first, then the map output lock.
+    suspend fun <T> serializeMapExpiry(expire: suspend () -> T): T = changes.withLock { expire() }
+
     suspend fun <T> start(ticket: Long, current: () -> Boolean, cleanup: suspend () -> Unit, create: suspend () -> T): T? =
         changes.withLock {
             if (!isCurrent(ticket) || !current()) return@withLock null

@@ -10,6 +10,7 @@ private const val FIRST_FRAME_TIMEOUT_MS = 2_000L
 internal class MapCardSurfaceRebind(
     private val attachedAtMs: Long,
     private val routeStartedAtMs: Long = attachedAtMs,
+    val activityRequested: Boolean = false,
 ) {
     @Volatile private var attempted = false
 
@@ -41,7 +42,7 @@ internal class MapCardSurfaceRebind(
 internal enum class MapCardSurfaceRestore { ATTACHED, RETIRED, FAILED }
 
 /** A late frame can dismiss only the retry belonging to its attachment. */
-internal class RetainedCardRetry<T : Any>(private val output: T?, private val frameFromMs: Long) {
+internal class RetainedCardRetry<T : Any>(private val output: T?, val frameFromMs: Long) {
     private val claimed = AtomicBoolean(false)
 
     fun matches(candidate: T?, atMs: Long): Boolean = output != null && candidate === output && atMs >= frameFromMs

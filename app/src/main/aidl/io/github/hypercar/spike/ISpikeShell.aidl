@@ -143,5 +143,11 @@ interface ISpikeShell {
     String restoreCurrentMediaPower(IBinder owner, int displayId, IMapCardTouchAdmission admission);
     /** Require complete output evidence for Corsair. Never downgrade to the legacy query. */
     int[] corsairDivertedPlaybackCounts();
-    boolean seekAppleMusic(in Token token, String mediaId, long positionMs);
+    boolean seekAppleMusic(in Token token, String mediaId, long positionMs, IPlaybackMediaRefreshAdmission admission);
+    /** Finish only the verified UCar display; never stop the package. */
+    String closeUcarDisplay(IBinder owner, int displayId, boolean retiring, boolean finishUcar,
+                            boolean lastAttempt, IMapCardTouchAdmission admission);
+    String reconnectAmapSurface(IBinder owner, int displayId, in Surface surface, IMapCardTouchAdmission admission);
+    /** Only re-focus an existing map task on its own display. Never launch an activity. */
+    String restoreMapFocus(IBinder owner, int displayId, int taskId, long issuedMs, IMapCardTouchAdmission admission);
 }

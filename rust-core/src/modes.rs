@@ -1,5 +1,6 @@
 //! Controller-side resource arbitration, matching CatPlay's initial modes and request semantics.
 use crate::bplist::{self, Value};
+use std::time::{Duration, Instant};
 
 const ANYTIME: i64 = 100;
 const USER_INITIATED: i64 = 500;
@@ -197,7 +198,28 @@ enum M2ProVideo {
 #[derive(Clone, Debug)]
 enum InitialScreenReturn {
     Anonymous,
-    AwaitingUi(std::time::Instant),
+    AwaitingUi(BmwScreenReturn),
+}
+
+#[derive(Clone, Debug)]
+struct BmwScreenReturn {
+    since: Instant,
+    // Remember previously returned IDs, including interleaved camera and parking
+    // returns. A live borrow always gets normal ID matching before this dedup.
+    returned: Vec<BorrowId>,
+    // Only a matched, protected borrow/return cycle can enable the late path.
+    overlay_at: Option<Instant>,
+}
+
+const BMW_RETURN_PAIR: Duration = Duration::from_secs(1);
+// #565: the named overlay lasted 32s and requestUI followed its return by 8.9s.
+// Both bounds are absolute. No timer, retransmission or local claim grants the screen.
+const BMW_INITIAL_RETURN_LIMIT: Duration = Duration::from_secs(60);
+const BMW_AFTER_OVERLAY: Duration = Duration::from_secs(15);
+
+fn unique_fields(entry: &Value, keys: &[&str]) -> bool {
+    entry.as_dict().is_some_and(|fields| keys.iter().all(|key|
+        fields.iter().filter(|(k, _)| k.as_str() == Some(*key)).count() == 1))
 }
 
 #[derive(Clone, Default, Debug)]
@@ -531,38 +553,119 @@ impl Modes {
     }
     fn sole_anonymous_screen_hold(&self) -> bool {
         let screen = &self.resources[0];
-        screen.current == 2 && screen.permanent == 1 && !self.receiver_screen_requested &&
+        screen.current == 2 && screen.permanent == 1 &&
             matches!(screen.borrows.as_slice(), [Borrow { id: BorrowId::Anonymous, unborrow: NEVER }])
     }
 
     pub(crate) fn configure_initial_screen_return(&mut self, info: &Value, profile: &str, desktop: bool, skip_handoff: bool) {
-        if profile != "bmw_id85" || desktop || skip_handoff || !self.sole_anonymous_screen_hold() { return; }
+        if profile != "bmw_id85" || desktop || skip_handoff || self.receiver_screen_requested ||
+            !self.sole_anonymous_screen_hold() { return; }
         let Some(entries) = info.get("modes").and_then(|m| m.get("resources")).and_then(Value::as_array) else { return; };
         let mut screen = entries.iter().filter(|v| resource_id(v) == Some(0));
         let Some(entry) = screen.next() else { return; };
-        if screen.next().is_none() && integer(entry, "transferType") == Some(3) &&
+        if screen.next().is_none() && unique_fields(entry, &["resourceID", "transferType", "transferPriority", "unborrowConstraint", "borrowID"]) &&
+            integer(entry, "transferType") == Some(3) &&
             priority(entry) == Some(USER_INITIATED) && entry.get("borrowID").and_then(Value::as_str) == Some("") {
             self.initial_screen_return = Some(InitialScreenReturn::Anonymous);
             crate::emit_log("MODES: BMW /info main screen borrowID=empty unborrow=1000");
         }
     }
 
+    // Runs on checked_change's staged copy, after ordinary borrowID matching.
+    // Take/Untake, anonymous or ambiguous live transactions retire the exception.
+    fn observe_initial_screen_return(&mut self, entry: &Value, before: &Resource, received: Instant, single: bool) {
+        use InitialScreenReturn::AwaitingUi;
+        let Some(pending) = self.initial_screen_return.take() else { return; };
+        if !single || !unique_fields(entry, &["resourceID", "transferType", "borrowID"]) { return; }
+        let Some(id @ (BorrowId::Text(_) | BorrowId::Number(_))) = BorrowId::parse(entry) else { return; };
+        let transfer = integer(entry, "transferType");
+        let unchanged = self.resources[0] == *before;
+        let AwaitingUi(mut evidence) = pending else {
+            if transfer == Some(4) && unchanged && !self.receiver_screen_requested && self.sole_anonymous_screen_hold() {
+                self.initial_screen_return = Some(AwaitingUi(BmwScreenReturn {
+                    since: received, returned: vec![id], overlay_at: None,
+                }));
+            }
+            return;
+        };
+        let age = received.saturating_duration_since(evidence.since);
+        if age > BMW_INITIAL_RETURN_LIMIT { return; }
+        match transfer {
+            Some(4) if unchanged && evidence.returned.contains(&id) => {
+                crate::emit_log("MODES: BMW initial screen duplicate unborrow ignored; deadline unchanged");
+            }
+            _ if received < evidence.overlay_at.unwrap_or(evidence.since) => return,
+            Some(4) if unchanged && evidence.overlay_at.is_none() && age <= BMW_RETURN_PAIR && evidence.returned.len() == 1 => {
+                // Different IDs are not duplicates. Require a complete named cycle.
+                crate::emit_log("MODES: BMW distinct startup returns; immediate UI match disabled");
+                evidence.returned.push(id);
+            }
+            Some(3) if unique_fields(entry, &["transferPriority", "unborrowConstraint"]) &&
+                priority(entry) == Some(USER_INITIATED) && constraint(entry, "unborrowConstraint") == Some(NEVER) => {
+                if !unchanged { evidence.overlay_at = Some(received); }
+            }
+            Some(4) if !unchanged && evidence.overlay_at.is_some() && before.borrows.iter().any(|b| b.id == id) => {
+                evidence.overlay_at = Some(received);
+                if !evidence.returned.contains(&id) {
+                    if evidence.returned.len() >= 64 { return; }
+                    evidence.returned.push(id);
+                }
+            }
+            _ => return,
+        }
+        if !unchanged {
+            crate::emit_log(&format!("MODES: BMW initial screen overlay transfer={transfer:?} remaining={} age_ms={}",
+                self.resources[0].borrows.len(), age.as_millis()));
+        }
+        self.initial_screen_return = Some(AwaitingUi(evidence));
+    }
+
+    pub(crate) fn receiver_main_ui(&mut self, command: &Value, received: Instant) {
+        // A deep link (e.g. mobilephone:) is not the explicit home request seen in #565.
+        if matches!(&self.initial_screen_return, Some(InitialScreenReturn::AwaitingUi(r)) if r.overlay_at.is_some()) {
+            let home = [Some(command), command.get("params")].into_iter().flatten().all(|v|
+                v.as_dict().is_some() && v.get("url").map_or(true, |url|
+                    unique_fields(v, &["url"]) && url.as_str() == Some("")));
+            if !home {
+                crate::emit_log("MODES: BMW delayed screen return ignored non-home requestUI");
+                return;
+            }
+        }
+        self.receiver_request_ui_at(received);
+    }
+
     // Only a main-display request from the receiver can complete this pair.
-    pub(crate) fn receiver_request_ui_at(&mut self, received: std::time::Instant) {
-        if let Some(InitialScreenReturn::AwaitingUi(at)) = self.initial_screen_return {
-            // Control and event readers can queue behind the same modes lock.
-            // An older UI request must neither consume the release nor grant the screen.
-            let Some(delta) = received.checked_duration_since(at) else { return; };
+    pub(crate) fn receiver_request_ui_at(&mut self, received: Instant) {
+        if let Some(InitialScreenReturn::AwaitingUi(r)) = &self.initial_screen_return {
+            let anchor = r.overlay_at.unwrap_or(r.since);
+            // The event and control readers can queue behind the same modes lock.
+            let Some(delta) = received.checked_duration_since(anchor) else { return; };
+            let age = received.saturating_duration_since(r.since);
+            let delayed = r.overlay_at.is_some();
+            // Require a fresh UI request after the last real return. During the
+            // original one-second pairing window an intervening camera still wins.
+            if !self.sole_anonymous_screen_hold() || delayed && (delta.is_zero() || age <= BMW_RETURN_PAIR) {
+                crate::emit_log(&format!("MODES: BMW initial screen requestUI deferred remaining={} age_ms={}",
+                    self.resources[0].borrows.len(), age.as_millis()));
+                return;
+            }
+            let valid = if delayed {
+                delta <= BMW_AFTER_OVERLAY && anchor.elapsed() <= BMW_AFTER_OVERLAY &&
+                    age <= BMW_INITIAL_RETURN_LIMIT && r.since.elapsed() <= BMW_INITIAL_RETURN_LIMIT
+            } else {
+                r.returned.len() == 1 && !self.receiver_screen_requested && delta <= BMW_RETURN_PAIR &&
+                    r.since.elapsed() <= BMW_RETURN_PAIR
+            };
             self.initial_screen_return = None;
-            let window = std::time::Duration::from_secs(1);
-            if delta <= window && at.elapsed() <= window && self.sole_anonymous_screen_hold() {
+            if valid {
                 let before = self.resources[0].clone();
                 self.resources[0].borrows.clear();
                 self.resources[0].current = self.resources[0].permanent;
                 self.receiver_screen_requested = true;
                 self.track_screen_change(&before);
-                crate::emit_log("MODES: BMW /info borrowID=empty matched by unborrow + main requestUI remaining=0");
             }
+            crate::emit_log(&format!("MODES: BMW /info borrowID=empty main requestUI delayed={delayed} accepted={valid} age_ms={} since_return_ms={} remaining={}",
+                age.as_millis(), delta.as_millis(), self.resources[0].borrows.len()));
         }
         self.request_ui();
     }
@@ -865,14 +968,8 @@ impl Modes {
                     return Err(reason);
                 }
                 let transfer = integer(v, "transferType");
-                // Only a main-screen transaction consumes the pending return. Audio and
-                // app updates preserve its original deadline and cannot arm a second one.
-                if id == 0 && matches!(next.initial_screen_return.take(), Some(InitialScreenReturn::Anonymous)) && values.len() == 1 &&
-                    transfer == Some(4) && next.resources[0] == before && next.sole_anonymous_screen_hold() &&
-                    matches!(BorrowId::parse(v), Some(BorrowId::Text(_) | BorrowId::Number(_))) &&
-                    ["borrowID", "resourceID", "transferType"].iter().all(|key|
-                        v.as_dict().is_some_and(|fields| fields.iter().filter(|(k, _)| k.as_str() == Some(*key)).count() == 1)) {
-                    next.initial_screen_return = Some(InitialScreenReturn::AwaitingUi(received));
+                if id == 0 {
+                    next.observe_initial_screen_return(v, &before, received, values.len() == 1);
                 }
                 if matches!(transfer, Some(3 | 4)) {
                     let matched = BorrowId::parse(v).is_some_and(|key| before.borrows.iter().any(|b| b.id == key));
@@ -1557,6 +1654,100 @@ mod tests {
     }
 
     #[test]
+    fn bmw_initial_duplicates_do_not_restart_or_cancel_the_immediate_window() {
+        for (second, delay, expected) in [
+            (Value::str("1"), 1000, true), (Value::str("1"), 1001, false),
+            (Value::int(1), 500, false), (Value::str("2"), 500, false),
+        ] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            let at = Instant::now();
+            assert!(m.change_at(&resources(vec![named(1, 4, Value::str("1"))]), at));
+            assert!(m.change_at(&resources(vec![named(1, 4, second)]), at + Duration::from_millis(500)));
+            m.receiver_request_ui_at(at + Duration::from_millis(delay));
+            assert_eq!(m.screen_owned(), expected);
+            assert_eq!(m.main_transport_generation(), u64::from(expected));
+        }
+    }
+
+    #[test]
+    fn bmw_delayed_home_request_requires_a_completed_named_cycle_and_fresh_ui() {
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let release = |id| resources(vec![named(1, 4, Value::str(id))]);
+        let hold = |id| resources(vec![held(1, Value::str(id))]);
+        let mut m = mgu_initial("bmw_id85", false, false, "");
+        assert!(m.change_at(&release("A"), at));
+        assert!(m.change_at(&release("A"), ms(5)));
+        assert!(m.change_at(&hold("camera"), ms(2122)));
+        assert!(m.change_at(&hold("park"), ms(2200)));
+        assert!(m.change_at(&release("camera"), ms(3000)));
+        m.receiver_request_ui_at(ms(3200));
+        assert!(!m.screen_owned());
+        assert_eq!(m.resources[0].borrows.len(), 2);
+        assert!(m.change_at(&release("park"), ms(33933)));
+        assert!(m.change_at(&release("park"), ms(33934)));
+        assert!(m.change_at(&release("A"), ms(33935)));
+        assert!(m.change_at(&release("camera"), ms(33936)));
+        m.receiver_request_ui_at(ms(33932)); // delayed event reader
+        m.receiver_request_ui_at(ms(33933));
+        m.request_ui();
+        m.receiver_main_ui(&Value::dict(vec![("params", Value::dict(vec![
+            ("url", Value::str("mobilephone:")),
+        ]))]), ms(35000));
+        assert!(!m.screen_owned());
+        assert_eq!(m.main_transport_generation(), 0);
+        let home = Value::dict(vec![("type", Value::str("requestUI"))]);
+        for n in [42804, 44501, 44844, 45001, 46483] {
+            m.receiver_main_ui(&home, ms(n));
+            assert!(m.screen_owned() && m.audio_owned());
+            assert_eq!(m.main_transport_generation(), 1);
+        }
+        assert!(m.change_at(&hold("camera"), ms(48000)));
+        m.receiver_main_ui(&home, ms(49000));
+        assert!(!m.screen_owned());
+    }
+
+    #[test]
+    fn bmw_delayed_return_has_two_fixed_deadlines_and_cannot_cross_sessions() {
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        for (returned, ui, expected) in [
+            (34000, 49000, true), (34000, 49001, false),
+            (50000, 60000, true), (50000, 60001, false),
+        ] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            let release = resources(vec![named(1, 4, Value::int(7))]);
+            assert!(m.change_at(&release, at));
+            // Reuse of a startup ID by a real borrow must still go through normal matching.
+            assert!(m.change_at(&resources(vec![held(1, Value::int(7))]), ms(2000)));
+            assert!(m.change_at(&release, ms(returned)));
+            assert!(m.change_at(&release, ms(returned + 9000)));
+            m.receiver_request_ui_at(ms(ui));
+            assert_eq!(m.screen_owned(), expected);
+            let mut next = mgu_initial("bmw_id85", false, false, "");
+            next.receiver_request_ui_at(ms(ui));
+            assert!(!next.screen_owned());
+        }
+    }
+
+    #[test]
+    fn bmw_delayed_return_never_clears_an_unmatched_or_new_hold() {
+        let at = Instant::now();
+        for (name, returned) in [("camera", "other"), ("", ""), ("park", "park")] {
+            let mut m = mgu_initial("bmw_id85", false, false, "");
+            assert!(m.change_at(&resources(vec![named(1, 4, Value::str("A"))]), at));
+            assert!(m.change_at(&resources(vec![held(1, Value::str(name))]), at + Duration::from_secs(2)));
+            assert!(m.change_at(&resources(vec![named(1, 4, Value::str(returned))]), at + Duration::from_secs(30)));
+            if name == "park" {
+                assert!(m.change_at(&resources(vec![held(1, Value::str("camera"))]), at + Duration::from_secs(31)));
+            }
+            m.receiver_request_ui_at(at + Duration::from_secs(40));
+            assert!(!m.screen_owned());
+            assert_eq!(m.main_transport_generation(), 0);
+        }
+    }
+
+    #[test]
     fn bmw_initial_return_never_unlocks_other_profiles_or_named_holds() {
         for (profile, desktop, skip, name) in [
             ("bmw_id9", false, false, ""), ("bmw_id6", false, false, ""), ("generic", false, false, ""),
@@ -1564,7 +1755,13 @@ mod tests {
         ] {
             let mut m = mgu_initial(profile, desktop, skip, name);
             assert!(m.change(&resources(vec![named(1, 4, Value::str("other"))])));
-            m.receiver_request_ui_at(std::time::Instant::now());
+            let at = Instant::now();
+            let mut immediate = m.clone();
+            immediate.receiver_request_ui_at(at);
+            assert!(!immediate.screen_owned());
+            assert!(m.change_at(&resources(vec![held(1, Value::str("camera"))]), at + Duration::from_secs(2)));
+            assert!(m.change_at(&resources(vec![named(1, 4, Value::str("camera"))]), at + Duration::from_secs(34)));
+            m.receiver_request_ui_at(at + Duration::from_secs(43));
             assert!(!m.screen_owned());
         }
     }
@@ -1575,10 +1772,9 @@ mod tests {
             let mut m = mgu_initial("bmw_id85", false, false, "");
             let release = resources(vec![named(1, 4, Value::str("other"))]);
             if case == 0 { assert!(!m.change(&resources(vec![named(1, 4, Value::bool(false))]))); }
+            else if case == 1 { assert!(m.change_at(&release, Instant::now() - Duration::from_secs(2))); }
             else { assert!(m.change(&release)); }
             match case {
-                1 => m.initial_screen_return = Some(InitialScreenReturn::AwaitingUi(
-                    std::time::Instant::now() - std::time::Duration::from_secs(2))),
                 2 | 3 => {
                     let name = if case == 2 { "camera" } else { "" };
                     assert!(m.change(&resources(vec![held(1, Value::str(name))])));
@@ -1819,6 +2015,34 @@ mod tests {
         modes.request_ui();assert!(modes.screen_owned());
         assert!(!modes.can_restore_screen(revision));
     }
+    #[test]
+    fn mgu_phone_context_then_protected_borrow_and_take_is_not_a_screen_return() {
+        let mut m = Modes::initial();
+        m.request_ui();
+        let grant = m.screen_grant_generation();
+        let phone = m.phone_entity();
+        let context = Value::dict(vec![
+            ("type", Value::str("changeUIContext")),
+            ("params", Value::dict(vec![("url", Value::str("mobilephone:"))])),
+        ]);
+        let generation = Default::default();
+        assert!(m.response(&context, &generation).is_none());
+        assert!(m.can_restore_screen(grant));
+        assert!(m.change(&resources(vec![held(1, Value::str("A"))])));
+        assert!(m.response(&context, &generation).is_none());
+        assert!(!m.screen_owned());
+        assert!(!m.can_restore_screen(grant));
+        assert!(m.change(&resources(vec![Value::dict(vec![
+            ("resourceID", Value::int(1)), ("transferType", Value::int(1)),
+            ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(500)),
+            ("borrowConstraint", Value::int(100)),
+        ])])));
+        assert_eq!(m.resources[0].permanent, 2);
+        assert!(!m.screen_owned());
+        assert!(m.resources[0].borrows.is_empty());
+        assert_eq!(m.phone_entity(), phone);
+    }
+
     #[test] fn ui_never_overrides_uninterruptible_screen_borrow() {
         let mut modes=Modes::initial();
         assert!(modes.change(&Value::dict(vec![("resources",Value::array(vec![Value::dict(vec![

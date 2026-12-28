@@ -25,7 +25,8 @@ object MusicApps {
     private val CANDIDATES = listOf(
         "com.tencent.qqmusic",      // QQ 音乐
         "com.luna.music",           // 汽水音乐
-        "com.kugou.android",        // 酷狗音乐
+        KUGOU_PACKAGE,             // 酷狗音乐
+        KUGOU_LITE_PACKAGE,        // 酷狗概念版
         "com.netease.cloudmusic",   // 网易云音乐
         "cn.kuwo.player",           // 酷我音乐
         "com.spotify.music",        // Spotify

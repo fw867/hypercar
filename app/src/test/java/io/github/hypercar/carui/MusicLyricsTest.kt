@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MusicLyricsTest {
+    @Test fun conceptLyricsCannotFollowTheSameSongToTheStandardPlayer() {
+        val lite = player.copy(packageName = "com.kugou.android.lite")
+        assertTrue(lite.retainSessionLyrics && LyricNotice.supports(lite.packageName))
+        val state = MusicLyrics()
+        state.update(lite, 100, 100, "[00:00]概念版第一句\n[00:06]第二句")
+        state.update(lite.at(7000, 200), 200, 200)
+        assertEquals("第二句", state.line.value?.forPlayer(lite))
+        val standard = lite.copy(packageName = KUGOU_PACKAGE)
+        assertNull(state.line.value?.forPlayer(standard))
+        state.update(standard, 300, 300)
+        assertNull(state.line.value)
+        assertFalse(state.post(lite, "session", notice.copy(player = lite.packageName, posted = 320), 320, 320))
+        assertNull(state.line.value)
+        assertFalse(retainsSessionLyrics("com.kugou.android.lite.fake"))
+    }
+
     private val player = NowPlaying(playing = true, title = "歌名", artist = "歌手", album = "专辑",
         packageName = "com.tencent.qqmusic", mediaDetails = MediaPlaybackDetails(sessionRevision = 1, trackRevision = 1))
     private val notice = LyricNotice(player.packageName, "session", "key", 100, player.title, "第一句", null, null)
@@ -16,7 +32,7 @@ class MusicLyricsTest {
         positionAnchor = MediaPlaybackPositionAnchor(pos, now, 1f))
 
     @Test fun aWholeLyricFromTwoTracksAgoCannotOccupyTheNewTimeline() {
-        for (pkg in listOf(NETEASE_PACKAGE, KUGOU_PACKAGE)) {
+        for (pkg in listOf(NETEASE_PACKAGE, KUGOU_PACKAGE, KUGOU_LITE_PACKAGE)) {
             val state = MusicLyrics()
             fun song(revision: Long) = player.copy(packageName = pkg, title = "曲目$revision",
                 mediaDetails = player.mediaDetails.copy(trackRevision = revision,
@@ -34,7 +50,7 @@ class MusicLyricsTest {
     }
 
     @Test fun lateQueueIdKeepsTheNewRecordingAndDoesNotRelaxSeekIdentity() {
-        for (pkg in listOf(NETEASE_PACKAGE, KUGOU_PACKAGE)) {
+        for (pkg in listOf(NETEASE_PACKAGE, KUGOU_PACKAGE, KUGOU_LITE_PACKAGE)) {
             val state = MusicLyrics()
             val a = player.copy(packageName = pkg, mediaDetails = player.mediaDetails.copy(itemId = 1))
             val b = a.copy(title = "新歌", mediaDetails = a.mediaDetails.copy(itemId = 2, trackRevision = 2))
@@ -47,6 +63,30 @@ class MusicLyricsTest {
             assertNull(state.line.value?.forPlayer(b))
             state.update(confirmed, 400, 400, whole, queueId = 20)
             assertEquals("第二句", state.line.value?.forPlayer(confirmed))
+        }
+    }
+
+    @Test fun conceptRejectsStaleNotificationTimelinesAcrossQueueChangesInBothDirections() {
+        val first = player.copy(packageName = KUGOU_LITE_PACKAGE)
+        val next = first.copy(mediaDetails = first.mediaDetails.copy(trackRevision = 2))
+        val old = "[00:00]原录音\n[00:06]原录音第二行"
+        val fresh = "[00:00]新录音\n[00:06]新录音第二行"
+        for (fromNotice in listOf(false, true)) {
+            val state = MusicLyrics()
+            fun send(song: NowPlaying, text: String, at: Long) {
+                state.post(song, "session", notice.copy(player = song.packageName, explicit = text,
+                    posted = at), at, at)
+            }
+            state.update(first, 100, 100, old.takeUnless { fromNotice }, queueId = 10)
+            if (fromNotice) send(first, old, 110)
+            assertEquals("原录音", state.line.value?.forPlayer(first))
+            state.update(next, 200, 200, old.takeIf { fromNotice }, queueId = 20)
+            send(next, old, 210)
+            assertNull(state.line.value)
+            send(next, fresh, 220)
+            assertEquals("新录音", state.line.value?.forPlayer(next))
+            send(next, old, 230)
+            assertEquals("新录音", state.line.value?.forPlayer(next))
         }
     }
 
@@ -76,7 +116,7 @@ class MusicLyricsTest {
     }
 
     @Test fun lateMetadataAndQueueIdKeepTheSameRecordingButNotAConflictingOne() {
-        for (pkg in listOf(NETEASE_PACKAGE, KUGOU_PACKAGE)) {
+        for (pkg in listOf(NETEASE_PACKAGE, KUGOU_PACKAGE, KUGOU_LITE_PACKAGE)) {
             val state = MusicLyrics()
             val a = player.copy(packageName = pkg, album = "",
                 mediaDetails = player.mediaDetails.copy(itemId = 18))
@@ -231,7 +271,7 @@ class MusicLyricsTest {
     }
 
     @Test fun kugouWithoutIdAndNeteaseRejectOldTimelineAcrossRapidChanges() {
-        for (pkg in listOf(KUGOU_PACKAGE, NETEASE_PACKAGE)) {
+        for (pkg in listOf(KUGOU_PACKAGE, NETEASE_PACKAGE, KUGOU_LITE_PACKAGE)) {
             val a = player.copy(packageName = pkg)
             val b = a.copy(title = "第二首", mediaDetails = a.mediaDetails.copy(trackRevision = 2))
             val again = a.copy(mediaDetails = a.mediaDetails.copy(trackRevision = 3))
@@ -453,7 +493,7 @@ class MusicLyricsTest {
             assertTrue(key, LyricNotice.lyricKey(key))
         for (key in listOf("unrelatedLyrics", "android.text", "lyric.extra", "album")) assertFalse(LyricNotice.lyricKey(key))
         for ((pkg, name) in mapOf("com.tencent.qqmusic" to "QQ音乐", "com.netease.cloudmusic" to "网易云音乐",
-            "com.kugou.android" to "酷狗音乐", "cn.kuwo.player" to "酷我音乐")) {
+            "com.kugou.android" to "酷狗音乐", KUGOU_LITE_PACKAGE to "酷狗概念版", "cn.kuwo.player" to "酷我音乐")) {
             val music = player.copy(packageName = pkg, appLabel = name)
             val source = notice.copy(player = pkg, title = name, token = null, explicit = null, ticker = "逐行显示")
             val state = MusicLyrics()

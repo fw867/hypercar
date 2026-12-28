@@ -75,10 +75,24 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
     // marker sits ~221px (cruise) or ~345px (guidance) right of the source
     // center on both the card and the fullscreen surface. These are effective
     // insets, not the width of a particular view or the spare crop columns.
-    fun phoneUCarInset(width: Int, height: Int, dpi: Int?, routeActive: Boolean): Float {
+    fun phoneUCarInset(width: Int, height: Int, dpi: Int?, routeActive: Boolean, splitCard: Boolean = false): Float {
         if (dpi == null || dpi <= 0 || width <= height || safe.width >= view.width) return 0f
         val dp = if (routeActive) 394f else 252f
-        return minOf(width * .5f, dp * dpi / 160f)
+        // Scale the reference panel down continuously on cards narrower than
+        // the measured 1024dp split. Never scale up on a wider card/fullscreen.
+        val density = if (splitCard) minOf(dpi / 160f, width / 1024f) else dpi / 160f
+        return minOf(width * .5f, dp * density)
+    }
+
+    fun carPlusInset(width: Int, height: Int, dpi: Int?, routeActive: Boolean): Float {
+        // A compact mini-map has no full UCar side panel. For a wide host
+        // use its own logical density, bounded by the available map height.
+        if (height <= 0 || width <= 2 * height) return 0f
+        val heightDpi = (height * 160f / 400f).roundToInt()
+        // Keep two map widths per height. A few surface-alignment pixels on
+        // a near-2:1 card must not be interpreted as a full-width sidebar.
+        val spare = width - 2 * height
+        return minOf(spare.toFloat(), phoneUCarInset(width, height, minOf(dpi ?: heightDpi, heightDpi), routeActive))
     }
 
     private fun panelWidth(width: Int, spare: Int, fullscreenGuidance: Boolean, ucarInset: Float): Float =
@@ -105,11 +119,27 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
         )
     }
 
+    // Geometry only, not a measurement of the icon. Use the actual bitmap and rounded
+    // fallback rectangle that drawMap receives, including non-zero viewport origins.
+    fun carPlusAlignment(plan: InstrumentMapCapture, sourceWidth: Int, inset: Float,
+                         fit: Placement, bitmapWidth: Int, bitmapHeight: Int, fallback: DisplayRect?): String {
+        val width = fallback?.width ?: bitmapWidth
+        val scale = fit.canvasScale(view, width, fallback?.height ?: bitmapHeight)
+        val anchor = (sourceWidth + inset) / 2f
+        val sampleX = if (fallback == null) (anchor - plan.left) * width / plan.width
+            else anchor * bitmapWidth / sourceWidth - fallback.x
+        val projected = view.x + view.width / 2f + (sampleX - width / 2f) * scale + fit.offsetX
+        val target = safe.x + safe.width / 2f
+        return "sourceAnchorX=$anchor targetX=$target estimatedX=$projected residualX=${projected - target} " +
+            "offsetPx=(${fit.offsetX},${fit.offsetY}) canvasScale=$scale"
+    }
+
     /** The capture RPC only accepts integer, aspect-filled crops. A portrait source can
      * have no spare columns, leaving the marker outside an 8px strip. Apply the minimum
      * extra uniform scale at composition, pinned vertically to the same source point. */
     fun placement(plan: InstrumentMapCapture, sourceWidth: Int, sourceHeight: Int,
-                  fullscreenGuidance: Boolean, routeActive: Boolean, ucarInset: Float = 0f): Placement {
+                  fullscreenGuidance: Boolean, routeActive: Boolean, ucarInset: Float = 0f,
+                  carPlus: Boolean = false): Placement {
         val base = maxOf(view.width.toFloat() / plan.width, view.height.toFloat() / plan.height)
         val panel = panelWidth(sourceWidth, sourceWidth - plan.width, fullscreenGuidance, ucarInset)
         val markerX = (sourceWidth + panel) / 2f - plan.left
@@ -120,13 +150,21 @@ internal class ClusterMapLayout(val view: DisplayRect, val safe: DisplayRect) {
         val required = if (delta > 0) target / markerX else (view.width - target) / (plan.width - markerX)
         // Fit the distance from the marker to the right edge when panning
         // alone is insufficient. Bound magnification on remote/narrow axes.
-        val maxZoom = if (ucarInset > 0f && delta < 0f && plan.left + plan.width == sourceWidth) 2.3f else 1.04f
+        // A Car+ card near 2:1 can have a centered marker and no sidebar.
+        // It still needs enough zoom to reach the off-center instrument axis.
+        val maxZoom = if ((ucarInset > 0f || carPlus) && delta < 0f && plan.left + plan.width == sourceWidth) 2.3f else 1.04f
         val zoom = (required / base).coerceIn(1f, maxZoom)
         val scale = base * zoom
         val limit = ((plan.width * scale - view.width) / 2f).coerceAtLeast(0f)
         val x = target - view.width / 2f - (markerX - plan.width / 2f) * scale
-        val markerY = sourceHeight * (if (ucarInset > 0f) { if (routeActive) .72f else .70f }
-            else if (routeActive) .75f else .5f) - plan.top
+        val compactY = if (routeActive) .75f else .5f
+        val panelY = if (routeActive) .72f else .70f
+        val anchorY = when {
+            ucarInset <= 0f -> compactY
+            carPlus -> compactY + (panelY - compactY) * (ucarInset / (sourceHeight * .5f)).coerceIn(0f, 1f)
+            else -> panelY
+        }
+        val markerY = sourceHeight * anchorY - plan.top
         val y = (plan.height / 2f - markerY.coerceIn(0f, plan.height.toFloat())) * (scale - base)
         return Placement(scale, x.coerceIn(-limit, limit), y, zoom)
     }

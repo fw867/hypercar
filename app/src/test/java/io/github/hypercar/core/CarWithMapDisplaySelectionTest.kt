@@ -4,6 +4,9 @@ import io.github.hypercar.spike.activeCarWithMapDisplay
 import io.github.hypercar.spike.carWithMapIdentity
 import io.github.hypercar.spike.carWithForeground
 import io.github.hypercar.spike.carPlusMapWindow
+import io.github.hypercar.spike.completeCarPlusDump
+import io.github.hypercar.spike.carPlusWriteProof
+import io.github.hypercar.spike.carPlusProofDump
 import io.github.hypercar.session.CarWithSourceProvider
 import org.junit.Assert.*
 import org.junit.Test
@@ -11,6 +14,39 @@ import org.junit.Test
 class CarWithMapDisplaySelectionTest {
     private val colorOsMap = CarWithMapIdentity(10248, "virtual:map", "Map", 1000, "", 5, 1510, 754)
     private val colorOsMain = colorOsMap.copy(id = 10247, uniqueId = "virtual:car", name = "Car", width = 2662, height = 812)
+
+    @Test fun carPlusFastCaptureTracksDensityAndBothWindowIdentities() {
+        val info = DisplayInfo(null, colorOsMain).apply { logicalDensityDpi = 280 }
+        val display = requireNotNull(carWithMapIdentity(colorOsMain.id, info, true))
+        assertEquals(280, display.carPlusDpi)
+        assertFalse(display.fastAmapCapture)
+        val bound = display.copy(windowToken = "123", carPlusHostToken = "abc")
+        assertTrue(bound.fastAmapCapture)
+        assertEquals(bound, CarWithMapObservation.parse(bound.wire() + "focused", CarWithSourceProvider.Oppo.packageName).source)
+        assertEquals(display, requireNotNull(CarWithMapIdentity.parse(bound.wire())).displayOnly())
+        assertNull(CarWithMapIdentity.parse(bound.copy(id = 0).wire()))
+        assertNull(CarWithMapIdentity.parse(bound.copy(carPlusHostToken = null).wire()))
+        assertNull(CarWithMapIdentity.parse(bound.copy(carPlusDpi = 0).wire()))
+        assertNull(CarWithMapIdentity.parse(bound.copy(carPlusDpi = 961).wire()))
+        val service = Any()
+        val state = CarWithMapBindingState<Any>()
+        val first = state.update(bound, service)
+        assertFalse(state.clearAfterCapture(first, 7, 8))
+        assertSame(first, state.current)
+        val resized = state.update(bound.copy(carPlusDpi = 300), service)
+        assertFalse(state.clearAfterCapture(first, 8, 8))
+        assertSame(resized, state.current)
+        assertTrue(state.clearAfterCapture(resized, 9, 9))
+    }
+
+    @Test fun carPlusRecoveryBoundsRetryAndRejectsTimedOutWindowSnapshots() {
+        assertEquals(250L, carPlusProbeDelay(0))
+        assertEquals(250L, carPlusProbeDelay(1999))
+        assertEquals(1000L, carPlusProbeDelay(2000))
+        assertFalse(completeCarPlusDump(listOf("")))
+        assertFalse(completeCarPlusDump(listOf("Window #0", "DUMP TIMEOUT: window")))
+        assertTrue(completeCarPlusDump(listOf("Window #0")))
+    }
 
     @Test fun xiaomiInventoryIsBoundedAndDoesNotAuthorizeAnonymousOrPhysicalDisplays() {
         val inventory = mutableListOf<String>()
@@ -79,6 +115,56 @@ class CarWithMapDisplaySelectionTest {
 
     private val cardFocus = display(10248, false).replace("abc10248 u0 com.miui.carlink/com.carwith.launcher.MainActivity",
         "1234 u0 com.oplus.ocar/.Launcher")
+
+    @Test fun carPlusWriteMustRecheckBothWindowsAndIgnoreLateResultsAfterRebinding() {
+        val service = Any()
+        val state = CarWithMapBindingState<Any>()
+        val card = requireNotNull(colorOsSelect())
+        val first = state.update(card, service)
+        val replacement = requireNotNull(colorOsSelect(car = colorOsCarWindow.replace("1234", "bbbb")))
+        val displays = listOf(display(0, true), display(10247, false), display(10248, true)).joinToString("\n").lines()
+        val windows = (colorOsCarWindow + "\n" + colorOsUcar(10248)).lines()
+        fun verify(lines: List<String> = windows, finish: () -> Boolean = { true }) =
+            state.verifyWindow(first) { src ->
+                carPlusWriteProof(src, { true }, { if (it == "displays") displays else lines },
+                    { d, w -> carPlusMapWindow(listOf(colorOsMain, colorOsMap), d, w, 10124, { 10314 })?.first }, finish)
+            }
+        assertTrue(verify())
+        assertFalse(verify(windows.map { it.replace("1234", "bbbb") }))
+        assertFalse(verify(windows + colorOsUcar(10247).lines()))
+        assertFalse(verify(windows + "DUMP TIMEOUT"))
+        assertFalse(verify { false })
+        assertSame(first, state.current)
+        assertTrue(verify())
+        assertFalse(verify { state.update(replacement, service); true })
+        assertFalse(state.clearAfterCapture(first, 5, 5))
+        assertEquals(0L, state.acquireWrite(first))
+        assertEquals(replacement, state.current?.source)
+    }
+
+    @Test fun oversizedProofCanUseAFreshShellDumpButOnlyInsideTheSameDeadline() {
+        var live = true
+        assertEquals(listOf("new"), carPlusProofDump({ live }, { null }, { listOf("new") }))
+        assertEquals(listOf("fast"), carPlusProofDump({ live }, { listOf("fast") }, { error("duplicate") }))
+        assertNull(carPlusProofDump({ live }, { null }, { live = false; listOf("late") }))
+        live = true
+        assertNull(carPlusProofDump({ live }, { live = false; null }, { error("expired") }))
+    }
+
+    @Test fun carPlusTimeoutDoesNotAuthorizeAStaleFrameOrRetireTheCurrentWindow() {
+        val card = requireNotNull(colorOsSelect())
+        for (expireAt in 1..4) {
+            var stage = 0
+            val accepted = carPlusWriteProof(card, { stage < expireAt },
+                { stage++; listOf("snapshot") }, { _, _ -> stage++; card }, { stage++; true })
+            assertFalse(accepted)
+            assertEquals(expireAt, stage)
+        }
+        assertFalse(carPlusWriteProof(card.copy(id = 0), { true }, { error("physical screen") },
+            { _, _ -> card }, { true }))
+        assertFalse(carPlusWriteProof(card, { true }, { listOf("snapshot") },
+            { _, _ -> card.copy(carPlusDpi = 300) }, { true }))
+    }
 
     @Test fun colorOsSkipsTheOldCardWhenFocusMovesBeforeVisibleWindows() {
         assertEquals(10248, colorOsSelect(focus = cardFocus)?.id)
@@ -361,6 +447,7 @@ class CarWithMapDisplaySelectionTest {
     }
 
     internal class DisplayInfo(@JvmField val ownerPackageName: String?, source: CarWithMapIdentity) {
+        @JvmField var logicalDensityDpi = 0
         @JvmField var state = 2
         @JvmField val ownerUid = source.ownerUid
         @JvmField val uniqueId = source.uniqueId

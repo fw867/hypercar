@@ -237,6 +237,7 @@ class Iap2SenderSession internal constructor(
     private var navigation = newNavigationSession()
     private val callStateSource = context?.let { Iap2CallStateSource() }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
+        traceBmwHandoff = profile.id == HeadUnitProfiles.BMW_ID85.id,
         callState = { callStateSource?.snapshot() ?: Iap2CallSample.Unavailable },
         observeCalls = { callStateSource?.setSubscribed(it) },
         phoneLists = Iap2AndroidPhoneLists.session(context, ::canSendPhoneLists))

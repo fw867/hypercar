@@ -13,6 +13,11 @@ internal fun projectionPowerTarget(id: Int, name: String, media: Boolean): Boole
 internal fun lockedProjectionCaller(hostUid: Int, callerUid: Int, serviceUid: Int): Boolean =
     callerUid == hostUid && (serviceUid == 2000 || serviceUid == 0)
 
+/** Only a parked map may be finished. A live retry may discard an empty display only. */
+internal fun admitAmapDisplayRemoval(id: Int, name: String, retiring: Boolean, attached: Boolean,
+                                     finishUcar: Boolean, current: Boolean): Boolean =
+    current && id > 0 && name == "hypercar-map-amap" && (if (retiring) !attached else !finishUcar)
+
 /** All output comparisons use the shell's own Surface references. Binder unmarshals a
  * new object even when the caller sends the same producer again. */
 internal class LockedProjectionOutput<T : Any>(
@@ -35,12 +40,20 @@ internal class LockedProjectionOutput<T : Any>(
 
     fun refresh(surface: T): Boolean = replace(previous, surface)
 
+    fun reconnectAmap(id: Int, name: String, replacement: T, temporary: T,
+                      awaitFrame: () -> Boolean): Boolean =
+        id > 0 && name == "hypercar-map-amap" && reconnect(replacement, temporary, awaitFrame)
+
     // Keep the display on during the handoff. Wait for one intermediate frame outside
     // the display lock so the compositor cannot coalesce two consecutive setSurface calls.
     fun reconnectHome(id: Int, name: String, displayFlags: Int, replacement: T, temporary: T,
                       awaitFrame: () -> Boolean): Boolean {
         if (!lockedProjectionTarget(id, name, map = false) || displayFlags and DISPLAY_FLAG_OWN_DISPLAY_GROUP == 0)
             return false
+        return reconnect(replacement, temporary, awaitFrame)
+    }
+
+    private fun reconnect(replacement: T, temporary: T, awaitFrame: () -> Boolean): Boolean {
         var rebound = false
         return try {
             rebound = replace(previous, temporary) && awaitFrame() && replace(temporary, replacement)

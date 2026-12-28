@@ -188,6 +188,23 @@ ROOT 样本由模拟器资料打包，包含 MGU 的 `release` 配置，现场 B
 
 报文实现见 [CSM 字段与数组解析](../app/src/main/java/io/github/hypercar/iap2/Iap2Messages.kt)、[蓝牙会话](../app/src/main/java/io/github/hypercar/iap2/Iap2SenderSession.kt)、[Wi-Fi iAP2](../app/src/main/java/io/github/hypercar/iap2/WifiIap2Protocol.kt)。
 
+### ID8.5 交接与主屏退出的对照
+
+两份日志都来自 734，接收端和手机不同。表中时间以各自的 `disableBluetooth` 写完为零点。
+
+| 观察项 | [MGU-56-BMW，11:54:33.133](https://github.com/user-attachments/files/36910293/hypercar-log-20261228-115525.txt) | [MGU-81，13:34:17.700](https://github.com/user-attachments/files/36911273/hypercar-log-20261228-133657.txt) |
+| --- | --- | --- |
+| 手机身份与端点 | 生成地址，控制器未核实，未取得 Wi-Fi 站点地址，mDNS 补拨 | 手动地址与控制器匹配，已取得 Wi-Fi 站点地址，ctrl 邀请 |
+| 写命令时与 RTSP 回复 | `WAIT_PEER`，+98 ms 收到 200 | `WAIT_PEER`，+9 ms 收到 200 |
+| Wi-Fi iAP2 | 到会话结束仍为零收包 | +63 ms 收到 Detect，+607 ms 进入 `READY_TRANSPORT` |
+| RFCOMM 结束 | +17,944 ms，未完成交接 | +671 ms，已完成交接 |
+
+MGU-56-BMW 四次非本地取消的 RFCOMM 均持续约 26 秒，结束前收到停止电源订阅的 `0xAE02`。其中一次重连没有新的 AirPlay 启动或 `disableBluetooth`，主屏也持续推流。固件 `devicemanager` 的 `+0x1193118` 附近确有 25,000 的计时参数，关联的是 `cbBTStartDisc` 的自动配对中止计时器，尚无证据表明它负责关闭本次 RFCOMM。
+
+固件 `carplay` 的 `mobilephone:` 位于图形上下文处理区域（`+0x5be5e8`）。11:54:51.112 收到 `changeUIContext`，11:54:51.123 车机借用主屏（`unborrowConstraint=1000`），手机只拆视频流，11:54:53.193 车机正式索回主屏。上下文通知不能用来推断电话状态或触发重新申请主屏。
+
+复测时保持原配对与档案，先只核实手机蓝牙地址，再对照 `SESSION-ORIGIN`、`BMW-HANDOFF`、`WIFI-IAP` 和 `MODES`。若同时启用 Shizuku，Wi-Fi 站点地址也可能变化，应分别记录。仅凭两份日志无法确定哪一个差异导致车机未发起 Wi-Fi iAP2。
+
 ## Wi-Fi 状态订阅、通话与音乐卡片
 
 固件 `libNmeIAP.so` 有电源、蓝牙连接、通话、通信及 Now Playing 的订阅或回调。定位点包括 `StartBluetoothConnectionUpdates`（`+0x1e6d38`）、`StartCallStateUpdates`（`+0x1e6e40`）、`OnCommunicationsUpdate`（`+0x1e8198`）、`OnNowPlayingUpdate`（`+0x208328`）和 `OnNowPlayingCoverArt`（`+0x201578`）。

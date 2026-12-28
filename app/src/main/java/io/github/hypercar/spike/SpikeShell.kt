@@ -104,11 +104,18 @@ object SpikeShell {
 
     fun isConnected(): Boolean = userServiceBinder != null
 
-    internal fun seekAppleMusic(token: android.media.session.MediaSession.Token, mediaId: String, positionMs: Long): Boolean? {
+    // null only before dispatch. Once the transaction starts, losing its reply
+    // must not cause a second seek through the app's MediaController.
+    internal fun seekAppleMusic(token: android.media.session.MediaSession.Token, mediaId: String,
+                                positionMs: Long, current: () -> Boolean): Boolean? {
+        val grant = ShizukuTools.currentGrant ?: return null
         val bound = currentBinding() ?: return null
-        return runCatching {
-            bound.service.seekAppleMusic(token, mediaId, positionMs)
-        }.getOrNull()
+        val admission = object : IPlaybackMediaRefreshAdmission.Stub() {
+            override fun isCurrent() = current() && ShizukuTools.currentGrant === grant &&
+                currentBinding() == bound
+        }
+        if (!admission.isCurrent()) return false
+        return bound.service.seekAppleMusic(token, mediaId, positionMs, admission)
     }
 
     internal fun divertedPlaybackCounts(strict: Boolean): IntArray? {
@@ -258,11 +265,18 @@ object SpikeShell {
     fun touchEvent(displayId: Int, event: MotionEvent): String =
         call("touchEvent") { it.touchEvent(displayId, event) }
 
-    internal fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission, owner: IBinder? = null): String =
+    internal fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission, owner: IBinder?): String =
         call("touchMapCard") {
-            if (owner != null && it.asBinder() !== owner) "ERR display owner changed"
+            if (displayId <= 0 || owner == null || it.asBinder() !== owner) "ERR display owner changed"
             else it.touchMapCard(displayId, event, admission)
         }
+
+    internal fun restoreMapFocus(expected: IBinder, id: Int, taskId: Int, issuedMs: Long, current: () -> Boolean): String {
+        val shell = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return "stale"
+        if (id <= 0 || taskId <= 0 || !current()) return "stale"
+        return runCatching { shell.restoreMapFocus(displayOwner, id, taskId, issuedMs, projectionAdmission(current)) }
+            .getOrElse { "unconfirmed_${it.javaClass.simpleName}" }
+    }
 
     internal fun startAmapActivity(id: Int, layout: MapPresentation, entry: AmapEntry, current: () -> Boolean): String =
         call("startAmapActivity") { service ->
@@ -297,7 +311,7 @@ object SpikeShell {
 
     internal fun matchesCarWithMapWindow(expected: IBinder, source: CarWithMapIdentity): Boolean {
         val bound = mapService()?.takeIf { it.asBinder() === expected } ?: return false
-        return source.boundXiaomiWindow && runCatching { bound.matchesCarWithMapWindow(processHost, source.wire()) }
+        return source.requiresWindowProof && runCatching { bound.matchesCarWithMapWindow(processHost, source.wire()) }
             .getOrDefault(false) && mapServiceBinder === expected
     }
 
@@ -477,7 +491,7 @@ object SpikeShell {
             putString(ShizukuApiConstants.USER_SERVICE_ARG_PROCESS_NAME, if (isolated) "spike_map" else "spike")
             putBoolean(ShizukuApiConstants.USER_SERVICE_ARG_DEBUGGABLE, BuildConfig.DEBUG)
             // UserService revisions also distinguish local installs sharing the same versionCode.
-            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 48)
+            putInt(ShizukuApiConstants.USER_SERVICE_ARG_VERSION_CODE, BuildConfig.VERSION_CODE + 51)
         }
         SpikeReport.add("SHELL", "bindUserService lane=${if (isolated) "map" else "shared"}")
         // The SDK caches callbacks by component and unbind(false) clears the whole set. Use the
@@ -601,11 +615,19 @@ object SpikeShell {
     }
 
     internal fun reconnectLockedHomeSurface(expected: IBinder, id: Int, surface: Surface, current: () -> Boolean): String {
+        return reconnectProjection(expected, id, surface, false, current)
+    }
+
+    internal fun reconnectAmapSurface(expected: IBinder, id: Int, surface: Surface, current: () -> Boolean): String =
+        reconnectProjection(expected, id, surface, true, current)
+
+    private fun reconnectProjection(expected: IBinder, id: Int, surface: Surface, map: Boolean, current: () -> Boolean): String {
         val shell = currentBinding()?.service?.takeIf { id > 0 && it.asBinder() === expected && surface.isValid }
             ?: return "stale"
         return runCatching {
-            if (current()) shell.reconnectLockedHomeSurface(displayOwner, id, surface, projectionAdmission(current))
-            else "stale"
+            if (!current()) "stale"
+            else if (map) shell.reconnectAmapSurface(displayOwner, id, surface, projectionAdmission(current))
+            else shell.reconnectLockedHomeSurface(displayOwner, id, surface, projectionAdmission(current))
         }.getOrElse { "failed=${it.javaClass.simpleName}" }
     }
 
@@ -675,6 +697,13 @@ object SpikeShell {
             ?: return "ERR display owner changed"
         bound.releaseDisplayById(displayId)
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
+    internal fun closeUcarDisplay(id: Int, expected: IBinder, retiring: Boolean, finishUcar: Boolean,
+                                  lastAttempt: Boolean, current: () -> Boolean): String = runCatching {
+        val bound = currentBinding()?.service?.takeIf { it.asBinder() === expected } ?: return "stale"
+        if (!current()) return "stale"
+        bound.closeUcarDisplay(displayOwner, id, retiring, finishUcar, lastAttempt, projectionAdmission(current))
+    }.getOrElse { "ERR ${it.javaClass.simpleName}" }
 
     // Only for a newly created, unpublished map reservation. A rebind may have
     // replaced currentBinding() before createDisplay returned. Never use the new service.

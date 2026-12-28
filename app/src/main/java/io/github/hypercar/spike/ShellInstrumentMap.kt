@@ -49,7 +49,7 @@ internal object ShellInstrumentMap {
         // Only the native crop uses the fast path. The existing full-source
         // fallback starts a separate, fully checked capture via dumpsys, so a
         // ROM with persistently oversized Binder dumps can still supply pixels.
-        val direct = fillBackground && source?.xiaomiAmap == true
+        val direct = fillBackground && source?.fastAmapCapture == true
         var lostWindow = false
         val result = readInstrumentMap(uid, user,
             window = {

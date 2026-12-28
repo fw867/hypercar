@@ -871,7 +871,7 @@ async fn negotiate_connection(
         // Untake can outrun the forceKeyFrame dispatcher, or arrive just as the
         // compatibility timer opens the gate but before any picture is written.
         let awaiting_m2pro_grant = previous_m2pro.is_some() && !modes.screen_owned();
-        if main_ui { modes.receiver_request_ui_at(message.received_at); }
+        if main_ui { modes.receiver_main_ui(&command, message.received_at); }
         let previous_audio = (box_session || ccnc).then(|| (modes.audio_owned(), reply_audio_generation.load(std::sync::atomic::Ordering::Acquire)));
         let response = modes.response_at(&command, &reply_audio_generation, message.received_at);
         if let Some((was_owned, before)) = previous_audio {
@@ -8495,6 +8495,19 @@ fn spawn_event_dispatcher(
                     // The event transport acknowledges this request. Observe context without
                     // inventing resource transfers or treating an arbitrary URL as an intent.
                     log_ui_command(&command);
+                    if screen_lifecycle.as_ref().is_some_and(|s| SessionOptions::is_mgu(&s.params))
+                        && crate::receiver_ui::destination(&command) == Some("mobilephone:")
+                        && crate::receiver_ui::main_target(&command, main_uuid.as_deref()) {
+                        // The mode handler may already have applied a subsequent transfer. This
+                        // is a snapshot at dispatch, not evidence of a call or a screen grant.
+                        let (phone, snapshot) = {
+                            let m = modes.lock();
+                            (m.phone_entity(), m.diagnostics())
+                        };
+                        emit_log(&format!("BMW-HANDOFF: RTSP#{} WIFI-IAP#{wifi_iap_id} context=mobilephone action=observe dispatch_age_ms={} phone_entity={phone} {snapshot} wifi_phase={} {}",
+                            control.trace_id(), msg.received_at.elapsed().as_millis(),
+                            crate::wifi_iap2::phase(wifi_iap_id), crate::wifi_iap2::ingress_summary(wifi_iap_id)));
+                    }
                 }
                 "hidSendReport" => {
                     // 两种布局都要认：

@@ -75,10 +75,10 @@ class ClusterMapVideoStateTest {
         assertTrue(restored.revision > guiding.revision)
     }
 
-    @Test fun onlyAnActiveUnboundXiaomiMapGetsTheExtendedDisplayWait() {
+    @Test fun onlyAnActiveUnboundCarWithOrCarPlusMapGetsTheExtendedDisplayWait() {
         val state = ClusterMapVideoState()
         val missing = state.observe(idle, allowed = true, bound = false, blocked = false, gatewaySelected = true)
-        val waiting = missing.nativeFields(11, 7, xiaomiDisplay = true)
+        val waiting = missing.nativeFields(11, 7, projectedDisplay = true)
         assertEquals(3L, waiting[4])
         assertEquals(0L, waiting[1])
         assertEquals(0L, missing.nativeFields(11, 7)[4])

@@ -303,6 +303,7 @@
     <string name="phone_shizuku_request_hint">"Tap the button below to open the authorization dialog. If it does not appear, open Shizuku and check that the service is running."</string>
     <string name="phone_shizuku_start_hint">"Open Shizuku and start the service using wireless debugging or root."</string>
     <string name="phone_shizuku_install_hint">"Install Shizuku, start its service, and authorize HyperCar to use the HyperCar interface. Tap Install to open the latest GitHub release."</string>
+    <string name="phone_bmw_handoff_address">The car has not started Wi-Fi iAP2. A generated Bluetooth address is in use. If projection exits, start and authorize Shizuku or enter the phone’s actual Bluetooth MAC in Advanced settings, then reconnect.</string>
     <string name="phone_device_identity_bluetooth_mac">"Device identity (Bluetooth MAC)"</string>
     <string name="phone_automatic">"Automatic"</string>
     <string name="phone_fallback_identifier">"Fallback identifier: %1$s"</string>

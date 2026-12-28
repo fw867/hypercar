@@ -318,6 +318,18 @@ object HyperCarRepo {
                 val receiver = sessionReceiverMac
                 val recovery = receiver?.let { PairingRecoveryAttempt(it, initialCredentials, initialSource) }
                 val bmwId85 = iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id
+                val bmwHandoff = if (bmwId85) {
+                    val identity = sessionPhoneIdentity?.takeIf {
+                        it.first == attempt && it.second.equals(receiver, true)
+                    }?.third
+                    BmwHandoffDiagnostics(
+                        discovery = handoff.confirmsDiscovery(confirmedTarget, sockets.network.networkHandle),
+                        invited = advertiser.lastInvitation != null,
+                        source = identity?.source,
+                        matched = identity?.controllerMatched == true,
+                        stationKnown = wifiStationSnapshot?.let { it.first == attempt && it.second == sockets.network } == true,
+                    )
+                } else null
                 val bluetoothProfileReceiver = if (bmwId85) {
                     receiver?.takeIf { PairingEvidence.receiverKey(it) != null }
                 } else {
@@ -395,6 +407,7 @@ object HyperCarRepo {
                 }
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
                     private val audioOrigin = AudioScheduling.Origin(attempt, callbackOwner, assessmentSource)
+                    override fun onPipeline(json: String) = rustListener.acceptPipeline(json, bmwHandoff)
                     override fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) {
                         audioOrigin.forward(mediaLog, line, eventWallMs)
                     }
@@ -1261,6 +1274,8 @@ object HyperCarRepo {
     }
     internal val xiaomiInstrumentMapSelected: Boolean get() = sessionCarSource == "carwith" &&
         carWithEntries.provider(connectionAttemptId) == CarWithSourceProvider.Xiaomi
+    internal val projectedInstrumentMapSelected: Boolean get() = sessionCarSource == "carwith" &&
+        carWithEntries.provider(connectionAttemptId) != null
 
     internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed &&
         carWithEntries.mapOwner(connectionAttemptId, sessionInstrumentMapEnabled) != null
@@ -2029,10 +2044,14 @@ object HyperCarRepo {
 
     fun disconnect(expectedAttempt: Long) {
         // Invalidate on the tap, before the asynchronous stop can wait on the previous connect job.
+        val mapTicket = CarUiCaster.projectionGeneration
         val oldRfcomm = iap2?.captureSessionClose()
         when (ConnectionStopPolicy.decide(true, expectedAttempt, connectionAttemptId, hasCurrentSession,
                 _snapshots.value.link, SettingsStore.autoConnect)) {
             ConnectionStopPolicy.Decision.STOP, ConnectionStopPolicy.Decision.STOP_AND_PAUSE -> {
+                // Transport loss may win the stop race after the tap was accepted.
+                if (sessionCarSource == "car_ui" && connectionAttemptId == expectedAttempt)
+                    CarUiCaster.noteManualMapStop(mapTicket)
                 oldRfcomm?.noteLocalStop()
                 iap2?.retireCafeHandoff(expectedAttempt, "pause")
                 carWithEntries.retire(expectedAttempt)
@@ -5587,7 +5606,7 @@ object HyperCarRepo {
         // Display and encoder cleanup can block in shell calls, so it runs asynchronously.
         sessionUiJob?.cancel()
         sessionUiJob = null
-        CarUiCaster.stopAsync(io.github.hypercar.navigation.AmapLinkNavigation::routeInProgress)
+        CarUiCaster.stopAsync(manualDisconnect = if (sessionCarSource == "car_ui") stopOrigin == "app_stop" else null)
         io.github.hypercar.navigation.NavigationSources.clear()
         sessionSockets?.invalidate() // 阻止旧引擎继续创建/移交 socket，先于 nativeStop。
         sessionSockets = null
@@ -8013,8 +8032,10 @@ object HyperCarRepo {
         private var activationGeneration = 0L
         private var activationKey = ""
         private var activationReports = 0
-        @Synchronized override fun onPipeline(json: String) {
-            val next = io.github.hypercar.core.PipelineDiagnostics.parse(json) ?: return
+        override fun onPipeline(json: String) = acceptPipeline(json, null)
+        @Synchronized fun acceptPipeline(json: String, bmwHandoff: BmwHandoffDiagnostics?) {
+            val parsed = io.github.hypercar.core.PipelineDiagnostics.parse(json) ?: return
+            val next = bmwHandoff?.annotate(parsed) ?: parsed
             if (!sessionLive.get() || proactiveActivation.get()?.rejected == true) return
             if (next.writtenFrames > 0 && next.videoChannelReady && next.recordAccepted &&
                 next.videoStream == "READY" && next.generation > closedPipelineGeneration.get() &&
@@ -8041,6 +8062,9 @@ object HyperCarRepo {
                 }
                 if (key != activationKey && activationReports < 16) {
                     activationKey = key; activationReports++
+                    if (bmwHandoff != null && next.wifiIap2 in listOf("WAIT_PEER_LONG", "READY_TRANSPORT")) {
+                        log("BMW-HANDOFF: attempt=$connectionAttemptId core=${next.generation} ${bmwHandoff.summary(next)}")
+                    }
                     log("ACTIVATION-GAP: attempt=$connectionAttemptId core=${next.generation} " +
                         "stage=${next.activationLabel} wifi_iap2=${next.wifiIap2} " +
                         "audio_setup=${next.audioReady} requestUI=${next.uiRequests}; " +

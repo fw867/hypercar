@@ -10,6 +10,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.SystemClock
 import io.github.hypercar.carui.DisplayRect
+import io.github.hypercar.carui.CarUiCaster
 import io.github.hypercar.carui.InstrumentMapSource
 import io.github.hypercar.carui.MapController
 import io.github.hypercar.carui.MapPresentation
@@ -56,6 +57,7 @@ class ClusterMapEncoder private constructor(
 
     private class SelfMap(private val binding: InstrumentMapSource.Binding) : MapInput {
         val phoneUCarDpi = binding.phoneUCarDpi
+        val splitCard = binding.presentation == MapPresentation.CARD && CarUiCaster.splitDesktop
         override val generation get() = binding.generation
         override val width get() = binding.width
         override val height get() = binding.height
@@ -73,7 +75,9 @@ class ClusterMapEncoder private constructor(
 
     private class CarWithMap(private val binding: CarWithInstrumentMap.Binding) : MapInput {
         val baidu get() = binding.ticket.source.xiaomiBaidu
-        val xiaomiAmap get() = binding.ticket.source.xiaomiAmap
+        val fastAmap get() = binding.ticket.source.fastAmapCapture
+        val carPlus get() = binding.ticket.source.boundCarPlusMap
+        val carPlusDpi get() = binding.ticket.source.carPlusDpi
         fun forEncoder() = CarWithInstrumentMap.forEncoder(binding)?.let(::CarWithMap)
         fun verifyWrite() = CarWithInstrumentMap.verifyWrite(binding)
         override val generation get() = binding.generation
@@ -130,7 +134,7 @@ class ClusterMapEncoder private constructor(
             val map = observeMap(card?.isCurrent() == true)
             val revision = if (HyperCarRepo.carWithInstrumentMapAllowed) ShizukuTools.currentGrant?.revision else null
             return map.nativeFields(card?.generation ?: 0L, revision,
-                xiaomiDisplay = map.waitingForDisplay && HyperCarRepo.xiaomiInstrumentMapSelected)
+                projectedDisplay = map.waitingForDisplay && HyperCarRepo.projectedInstrumentMapSelected)
         }
 
         internal fun hasMapImage(cardGeneration: Long, w: Int, h: Int): Boolean {
@@ -267,7 +271,7 @@ class ClusterMapEncoder private constructor(
     // Card rebinding can switch between AMap and Baidu without replacing this encoder.
     fun baiduWindowRequired(): Boolean = (card as? CarWithMap)?.baidu == true
 
-    fun isCarWithAmap(): Boolean = (card as? CarWithMap)?.xiaomiAmap == true
+    fun isCarWithAmap(): Boolean = (card as? CarWithMap)?.fastAmap == true
 
     fun verifyCardWrite(): Boolean {
         val source = card as? CarWithMap ?: return false
@@ -302,9 +306,12 @@ class ClusterMapEncoder private constructor(
     }
 
     private fun ucarInset(source: MapInput, active: Boolean): Float {
-        val dpi = (source as? SelfMap)?.phoneUCarDpi ?: return 0f
         if (!HyperCarRepo.bmwId85InstrumentSession) return 0f
-        return layout.phoneUCarInset(source.width, source.height, dpi, active)
+        return when {
+            source is SelfMap -> layout.phoneUCarInset(source.width, source.height, source.phoneUCarDpi, active, source.splitCard)
+            source is CarWithMap && source.carPlus -> layout.carPlusInset(source.width, source.height, source.carPlusDpi, active)
+            else -> 0f
+        }
     }
 
     private fun beginProbe(capture: CaptureLog, sync: Boolean): ClusterPixelProbe.Sample? {
@@ -332,35 +339,43 @@ class ClusterMapEncoder private constructor(
         val beganAt = SystemClock.elapsedRealtime()
         val inset = ucarInset(source, before.routeActive)
         val plan = layout.capture(source.width, source.height, fullscreenGuidance, before.routeActive, inset) ?: return null
-        val traceAmap = source is CarWithMap && source.xiaomiAmap
+        val traceAmap = source is CarWithMap && source.fastAmap
+        val carPlus = source is CarWithMap && source.carPlus
         val start = if (traceAmap) System.nanoTime() else 0L
         val native = source.snapshot(plan)
-        if (traceAmap) performance.amapSnapshot(false, System.nanoTime() - start, native != null)
+        if (traceAmap) performance.amapSnapshot(false, System.nanoTime() - start, native != null, carPlus)
         val fallback = if (native == null && source.isCurrent()) plan.fallback(source.width, source.height) else null
         val map = native ?: fallback?.let {
             val retryAt = if (traceAmap) System.nanoTime() else 0L
             val image = source.snapshot(it)
-            if (traceAmap) performance.amapSnapshot(true, System.nanoTime() - retryAt, image != null)
+            if (traceAmap) performance.amapSnapshot(true, System.nanoTime() - retryAt, image != null, carPlus)
             image
         } ?: return null
         if (mapSample(source)?.revision == before.revision) {
             // Only the legacy capture contains the full display. Never crop the native sample twice.
-            val crop = fallback?.visibleCrop(map.width, map.height)?.let {
+            val fallbackArea = fallback?.visibleCrop(map.width, map.height)
+            val crop = fallbackArea?.let {
                 Rect(it.x, it.y, it.right, it.bottom)
             }
             val capture = CaptureLog(source.generation, layout.view, layout.safe, map.width, map.height,
                 native != null, crop?.left ?: plan.left, crop?.top ?: plan.top, before.sceneRevision)
             val probe = beginProbe(capture, sync)
             observeGrid(map, crop, lastCaptureLog != capture, probe)
-            val placement = layout.placement(plan, source.width, source.height, fullscreenGuidance, before.routeActive, inset)
+            val alignCarPlus = carPlus && source.width > source.height && HyperCarRepo.bmwId85InstrumentSession
+            val placement = layout.placement(plan, source.width, source.height, fullscreenGuidance, before.routeActive, inset,
+                carPlus = alignCarPlus)
             if (lastCaptureLog != capture) {
                 lastCaptureLog = capture
+                val alignment = if (alignCarPlus) {
+                    " carPlusDpi=${source.carPlusDpi ?: "unknown"} " +
+                        layout.carPlusAlignment(plan, source.width, inset, placement, map.width, map.height, fallbackArea)
+                } else ""
                 HyperCarRepo.log("CLUSTER: map sample card=${capture.card} area=${areaWidth}x$areaHeight " +
                     "sample=${map.width}x${map.height} nativeCrop=${capture.nativeCrop} " +
                     "source=${source.width}x${source.height} crop=(${plan.left},${plan.top},${plan.width},${plan.height}) " +
                     "fallbackCrop=${crop?.toShortString() ?: "none"} zoom=${placement.zoom} ucarInset=$inset fullscreenGuidance=$fullscreenGuidance routeActive=${before.routeActive} " +
                     "overlayAllowed=${layout.showGuidanceOverlay} bannerTop=${layout.bannerTop.toInt()} bannerHeight=${layout.bannerHeight.toInt()} " +
-                    "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms")
+                    "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms$alignment")
             }
             return Frame(source, before.cue, map, placement, crop, before.revision, probe)
         }
