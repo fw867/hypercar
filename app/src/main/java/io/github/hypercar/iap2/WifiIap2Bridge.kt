@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.bluetooth.CarPbapStatus
 import io.github.hypercar.core.RustCoreBridge
+import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.session.HyperCarRepo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToLong
 
 /** JNI callbacks never block the RTSP reader; a bounded worker owns each protocol engine. */
 object WifiIap2Bridge {
@@ -127,7 +129,13 @@ object WifiIap2Bridge {
     }
 
     @Synchronized private fun publishWheelSpeed(worker: Worker, speed: Iap2WheelSpeed?) {
-        if (active === worker && !worker.closed) liveWheelSpeed.value = speed
+        if (active === worker && !worker.closed) {
+            liveWheelSpeed.value = speed
+            if (speed != null && worker.profileId == HeadUnitProfiles.HYUNDAI_CCNC_ID) {
+                RustCoreBridge.nativeUpdateWheelSpeed(speed.gear.code.toInt(),
+                    (speed.metersPerSecond * 10).roundToLong(), System.currentTimeMillis())
+            }
+        }
     }
 
     @Synchronized private fun clearVehicle(worker: Worker) {
@@ -144,7 +152,7 @@ object WifiIap2Bridge {
         data object ScreenSetupAccepted : Input
     }
 
-    private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String,
+    private class Worker(val id: Long, deviceId: String, deviceName: String, val profileId: String,
         confirmedToyotaRoute: Boolean, deviceUuidProfileId: String, sendTransportIdentifier: Boolean, private val bluetoothReceiver: String?,
         private val bluetoothReceiverCurrent: () -> Boolean, val projectionOwner: Long?) {
         private class Output(val bytes: ByteArray, val trace: Iap2LinkEngine.HudFrame?, val ticket: Long,

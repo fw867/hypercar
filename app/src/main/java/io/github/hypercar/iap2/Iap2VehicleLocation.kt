@@ -97,7 +97,7 @@ internal class Iap2VehicleLocationSession(
 
     fun expire(now: Long) {
         fix?.let { if (now - it.receivedAtMillis >= FIX_LIFETIME_MILLIS) clearFix() }
-        // wheelSpeed 持久保留，不做 5s 过期清空（hyundai_ccnc 挡位/车速需常驻）。
+        wheelSpeed?.let { if (now - it.receivedAtMillis >= WHEEL_SPEED_LIFETIME_MILLIS) clearWheelSpeed() }
     }
 
     fun reset() {
@@ -186,10 +186,6 @@ internal class Iap2VehicleLocationSession(
         val sample = Iap2WheelSpeed(lastSpeed, now, fields[3].single(), sampleTime, subscriptionGeneration)
         wheelSpeed = sample
         onWheelSpeed(sample)
-        if (ccncWheel) {
-            RustCoreBridge.nativeUpdateWheelSpeed(
-                sample.gear.code, (sample.metersPerSecond * 10).roundToLong(), sample.receivedAtMillis)
-        }
     }
 
     private fun clearFix() {

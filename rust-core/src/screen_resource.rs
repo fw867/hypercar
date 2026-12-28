@@ -670,13 +670,24 @@ impl ScreenSession {
                     // aibox 及其他品牌完全不受影响，继续走下方官方复用路径。
                     if self.params.ccnc_startup() && !self.params.is_zhiduojing_aibox() {
                         let owned_now = modes.lock().screen_owned();
-                        if state.ccnc_unborrow.prev_owned == Some(true) && !owned_now {
+                        if !owned_now {
                             state.ccnc_unborrow.ever_borrowed = true;
                         }
                         state.ccnc_unborrow.prev_owned = Some(owned_now);
-                        if owned_now && can_open && state.ccnc_unborrow.ever_borrowed
-                            && crate::ccnc::unborrow::handle(self, modes, &mut state, revision).await? {
-                            return Ok(());
+                        if owned_now && can_open && state.ccnc_unborrow.ever_borrowed {
+                            if crate::ccnc::unborrow::handle(self, modes, &mut state, revision).await? {
+                                return Ok(());
+                            }
+                            // handle 返回 false 后仅当旧 type 110 流仍然有效才允许复用：
+                            // generation 变更或 installed 已被 TEARDOWN 清空时交回外层
+                            // reconcile 循环重新加锁，避免以 conn_id=0 重建假流并误置 READY。
+                            let live = modes.lock();
+                            let live_transport = live.main_transport_generation();
+                            let live_revision = live.screen_grant_generation();
+                            drop(live);
+                            if live_transport != transport || live_revision != revision || state.installed.is_none() {
+                                continue;
+                            }
                         }
                     }
                     let label = if self.params.is_zhiduojing_aibox() { "AIBox" } else { "ccNC" };
