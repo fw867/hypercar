@@ -48,7 +48,9 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
     private data class CrossingOrigin(val distance: Long, val remaining: Long)
     private var beforeDirection: CrossingOrigin? = null
     private var replanning: TimedNavigationCue? = null
+    // Only a real type 14 may satisfy a new binding's lane timestamp check.
     private var lanesAt: Long? = null
+    private var lanesConfirmedAt: Long? = null
     private var initialLanes = emptyList<NavigationLane>()
     private var routePlan: RoutePlan? = null
     private var currentPath: Long? = null
@@ -201,8 +203,18 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
                     signal = null
                     signalEventAt = maxOf(signalEventAt, receivedAt)
                 }
-                if ((previous != null && !sameJunction) || !lanesFresh(now)) clearLanes()
-                val lanes = if (previous == null) initialLanes else previous.lanes.takeIf { sameJunction && lanesFresh(now) }.orEmpty()
+                // Car+ may send the lane layout only once on a long approach.
+                // A gap or a missing segment between two known segments breaks continuity.
+                val lostSegment = carPlus && (guidanceExpired(now) || path != currentPath ||
+                    path != null && segment != currentSegment)
+                if (!lanesFresh(now) || previous != null && (!sameJunction || lostSegment)) {
+                    clearLanes()
+                } else if (carPlus && sameJunction && path != null && segment != null &&
+                    guidance.isUsableInstrumentGuidance() && estimatedArrival != null &&
+                    routeDistance != null && routeDistance >= distance) {
+                    lanesConfirmedAt = now
+                }
+                val lanes = if (previous == null) initialLanes else previous.lanes.takeIf { lanesAt != null }.orEmpty()
                 initialLanes = emptyList()
                 rawManeuver = maneuver
                 if (path != null && currentPath != null && path != currentPath && routePlan?.path == currentPath) {
@@ -248,6 +260,7 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
                     NavigationLane(direction, selected in 0..12, selected.takeIf { it in 0..12 })
                 }
                 lanesAt = now.takeIf { lanes.isNotEmpty() }
+                lanesConfirmedAt = lanesAt
                 if (current == null) initialLanes = lanes else cue = current.copy(lanes = lanes)
                 // A lane event is not proof that the old distance/maneuver is still current.
                 return true
@@ -643,10 +656,11 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
         val currentLink = link.copy(routeGeneration = routeGeneration)
         return replanning?.cue ?: if (link.isUsableInstrumentGuidance()) currentLink.forHud(now) else fallback ?: currentLink
     }
-    private fun lanesFresh(now: Long): Boolean = lanesAt?.let { now - it in 0..15_000 } == true
+    private fun lanesFresh(now: Long): Boolean = lanesConfirmedAt?.let { now - it in 0..GUIDANCE_MAX_AGE_MS } == true
 
     private fun clearLanes() {
         lanesAt = null
+        lanesConfirmedAt = null
         initialLanes = emptyList()
     }
 
