@@ -11,6 +11,52 @@ import io.github.hypercar.carui.NowPlaying
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 
+// Android can parcel a stale cover into a fresh Bitmap with a different generation.
+// Keep the track identity and a fingerprint, not a bitmap or a second encoded copy.
+internal class CarWithDisplayCover {
+    private var previous: Key? = null
+    private val retired = ArrayDeque<Key>(2)
+    private data class Key(val owner: Long, val app: String, val item: Long?,
+        val title: String, val artist: String, val album: String, val fingerprint: Long) {
+        fun changed(next: Key) = title != next.title || artist != next.artist ||
+            item != null && next.item != null && item != next.item
+
+        fun sameAlbum(next: Key) = next.album.isNotBlank() && next.album == album && next.artist == artist
+
+        fun conflicts(next: Key, allowSharedAlbum: Boolean) = owner == next.owner && app == next.app &&
+            fingerprint == next.fingerprint && changed(next) &&
+            !(allowSharedAlbum && sameAlbum(next))
+    }
+
+    fun accept(owner: Long, track: Iap2NowPlayingTrack, fingerprint: Long, withoutQueue: Boolean = false): Boolean {
+        val old = previous
+        val next = Key(owner, track.app, track.item, track.title, track.artist, track.album, fingerprint)
+        if (old == null || old.owner != owner || old.app != next.app) {
+            retired.clear()
+        } else {
+            // A can still arrive after a quick A → B → C. Shared album art is
+            // valid on a switch, but must not replace C's own confirmed image.
+            val changed = old.changed(next)
+            // On a return to A we may already know A has different artwork
+            // from B, even when both tracks belong to the same album.
+            val known = if (changed) retired.lastOrNull { !it.changed(next) } else old
+            // After A → B → A with distinct artwork on one album, neither
+            // image is evidence for a new C, even if Android re-parceled it.
+            val mixedReturn = withoutQueue && known == null && old.sameAlbum(next) &&
+                retired.any { !it.changed(old) } &&
+                retired.any { it.sameAlbum(old) && it.fingerprint != old.fingerprint }
+            val share = if (known != null) known.fingerprint == fingerprint else !mixedReturn
+            if (old.conflicts(next, share) || retired.any { it.conflicts(next, share) }) return false
+            if (changed) {
+                if (retired.size == 2) retired.removeFirst()
+                retired.addLast(old)
+            }
+        }
+        previous = next
+        return true
+    }
+}
+
 /** Bitmap conversion stays off both iAP2 receive loops and the main thread. */
 internal object Iap2NowPlayingSource {
     internal val carLife = CarLifeMedia()
@@ -23,6 +69,7 @@ internal object Iap2NowPlayingSource {
     private var bitmapGeneration = 0
     private var generation = 0L
     private var encoded: ByteArray? = null
+    private val displayCover = CarWithDisplayCover()
     private var encodingPending = false
     private val worker by lazy { Executors.newSingleThreadExecutor { task ->
         Thread(task, "iap2-artwork").apply { isDaemon = true }
@@ -31,11 +78,15 @@ internal object Iap2NowPlayingSource {
     // Read the live session under the same monitor as JNI publication. A stale reader
     // cannot observe the old session, stall, and clear a newer fallback.
     private fun sessionState() = synchronized(carLife) {
-        MusicBridge.state.value.also(carLife::playerChanged)
+        val selected = MusicBridge.state.value.also(carLife::playerChanged)
+        carLife.displayPlayer(HyperCarRepo.projectionOwner.value, selected)
     }
 
-    fun receiveMedia(owner: Long, json: String, artwork: ByteArray?, carPlus: Boolean = false) = synchronized(carLife) {
-        carLife.receive(owner, json, MusicBridge.state.value, artwork, carPlus)
+    fun receiveMedia(owner: Long, json: String, artwork: ByteArray?, carPlus: Boolean = false) {
+        val carWith = !carPlus && HyperCarRepo.xiaomiInstrumentMapSelected
+        synchronized(carLife) {
+            carLife.receive(owner, json, MusicBridge.state.value, artwork, carPlus, carWith)
+        }
     }
 
     internal fun display(sample: Iap2NowPlaying, mode: InstrumentMusicMode, line: String?): Iap2NowPlaying {
@@ -61,9 +112,14 @@ internal object Iap2NowPlayingSource {
         else MusicBridge.lyric.value?.takeUnless { it.interlude }?.forPlayer(state)
 
     internal fun displayCurrent(sample: Iap2NowPlaying): Boolean {
-        sample.carPlusOwner?.let { owner ->
+        sample.displayPlayerOwner?.let { owner ->
+            val live = sessionState()
+            return live.displayOnlyOwner == owner && sample.track() == artworkKey(live) &&
+                sample.status == live.playbackStatus && HyperCarRepo.projectionOwner.value == owner
+        }
+        sample.fallbackOwner?.let { owner ->
             if (HyperCarRepo.projectionOwner.value != owner) return false
-            val live = carLife.fallback(owner, MusicBridge.state.value) ?: return false
+            val live = carLife.fallback(owner, sessionState()) ?: return false
             return live.track() == sample.track() && live.status == sample.status
         }
         val owner = sample.lyricOwner ?: return true
@@ -78,7 +134,7 @@ internal object Iap2NowPlayingSource {
             HyperCarRepo.noteInstrument(owner, InstrumentEvent.Fallback)
             return it
         }
-        return carLife.fallbackSnapshot(owner)
+        return if (state.available) null else carLife.fallbackSnapshot(owner)
     }
 
     internal fun liveTrack(): Iap2NowPlayingTrack {
@@ -95,23 +151,22 @@ internal object Iap2NowPlayingSource {
 
     internal fun liveStatus(): Int {
         val state = sessionState()
-        if (state.available) {
-            return state.playbackStatus
-        }
         val owner = HyperCarRepo.projectionOwner.value
-        return carLife.fallback(owner, state)?.status ?: carLife.fallbackStatus(owner) ?: 0
+        return carLife.fallback(owner, state)?.status
+            ?: if (state.available) state.playbackStatus else carLife.fallbackStatus(owner) ?: 0
     }
 
     /** Metadata-only receivers never start bitmap conversion or touch the artwork cache. */
     fun metadataSnapshot(): Iap2NowPlaying {
         val state = sessionState()
-        if (!state.available) return fallback(state)?.copy(artwork = null) ?: Iap2NowPlaying()
+        fallback(state)?.let { return it.copy(artwork = null) }
         return fromState(state, null, state.artworkPending)
     }
 
     @Synchronized fun snapshot(): Iap2NowPlaying {
         val state = sessionState()
-        if (!state.available) {
+        val alternate = fallback(state)
+        if (!state.available || alternate != null) {
             synchronized(lock) {
                 if (track != null || encodingPending) generation++
                 track = null
@@ -120,7 +175,7 @@ internal object Iap2NowPlayingSource {
                 encoded = null
                 encodingPending = false
             }
-            return fallback(state) ?: Iap2NowPlaying()
+            return alternate ?: Iap2NowPlaying()
         }
         return synchronized(lock) {
             val image = state.albumArt?.takeIf { !it.isRecycled }
@@ -135,12 +190,18 @@ internal object Iap2NowPlayingSource {
                 bitmapGeneration = imageGeneration
                 val ticket = ++generation
                 encodingPending = image != null
+                val displayOwner = state.displayOnlyOwner
+                val withoutQueue = state.displayWithoutQueue
                 if (image != null) worker.execute {
                     if (synchronized(lock) { generation != ticket }) return@execute
                     val result = runCatching { encode(image) }.getOrNull()
+                    val fingerprint = if (displayOwner != null && result != null)
+                        java.util.zip.CRC32().apply { update(result) }.value else null
                     synchronized(lock) {
                         if (generation == ticket) {
-                            if (!encoded.contentEquals(result)) encoded = result
+                            val accepted = displayOwner == null || fingerprint == null || nextTrack == null ||
+                                displayCover.accept(displayOwner, nextTrack, fingerprint, withoutQueue)
+                            if (accepted && !encoded.contentEquals(result)) encoded = result
                             encodingPending = false
                         }
                     }
@@ -152,10 +213,6 @@ internal object Iap2NowPlayingSource {
 
     private fun fromState(state: NowPlaying, artwork: ByteArray?, pending: Boolean): Iap2NowPlaying {
         val owner = HyperCarRepo.projectionOwner.value
-        carLife.fallback(owner, state)?.let {
-            HyperCarRepo.noteInstrument(owner, InstrumentEvent.Fallback)
-            return it
-        }
         if (!state.available) return Iap2NowPlaying()
         val positionAnchor = state.positionAnchor?.let {
             // Both transports poll with nanoTime. Convert from elapsedRealtime on each read
@@ -167,6 +224,8 @@ internal object Iap2NowPlayingSource {
             state.durationMs, state.positionMs, state.playbackStatus, artwork, appBundleId = state.packageName,
             details = state.mediaDetails, artworkPending = pending,
             positionAnchor = positionAnchor, canSeek = state.mediaDetails.canSeek)
+        // This observer never owns controls or the selected player's lyric stream.
+        state.displayOnlyOwner?.let { return nowPlaying.copy(displayPlayerOwner = it) }
         val sample = carLife.enrich(owner, state, nowPlaying)
         val mode = HyperCarRepo.instrumentMusicMode
         if (owner == null || mode == InstrumentMusicMode.Standard || !MusicBridge.ownsInstrumentLyrics(owner)) return sample

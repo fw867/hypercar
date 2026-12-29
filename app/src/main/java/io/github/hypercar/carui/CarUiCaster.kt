@@ -788,9 +788,9 @@ object CarUiCaster {
                     (output.mode == MapPresentation.FULLSCREEN) == sourcePage.map) {
                     val composite = if (sourcePage.map) encoder.encoderSurface else output.backdrop.cardComposite
                     val frame = if (sourcePage.map) MapController.lastFullscreenFrameAtMs else MapPreview.lastCardFrameAtMs()
-                    backdrop.poll(uptime, sourcePage, pipeline.rebuilds, output, composite, frame) {
+                    backdrop.poll(uptime, sourcePage, pipeline.rebuilds, output, composite, frame, interactive == false) {
                         val latest = HyperCarRepo.snapshots.value.pipeline
-                        samePage() && !MapController.mapPausedForLock && encoder.isRunning &&
+                        samePage() && power?.isInteractive == interactive && !MapController.mapPausedForLock && encoder.isRunning &&
                             encoder.videoBinding === videoBinding && latest.generation == pipeline.generation &&
                             latest.rebuilds == pipeline.rebuilds && videoOnline(latest, SystemClock.elapsedRealtime()) &&
                             output === MapPreview.currentProjectionOutput() &&

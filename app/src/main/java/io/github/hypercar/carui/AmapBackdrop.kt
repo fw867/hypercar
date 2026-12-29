@@ -5,6 +5,31 @@ import io.github.hypercar.iap2.Iap2VehicleLocation
 
 internal data class AmapProgress(val route: Long, val meters: Long)
 
+/** The home encoder includes the dock, so its black-frame check cannot see a black map card.
+ * Let one recorded screen-off sample run after the display settles, even if the previous
+ * page just sampled. Do not sample faster on normal frames, drags or layout changes. */
+internal class MapBackdropCadence {
+    enum class Sample { PERIODIC, LOCKED_CARD }
+
+    private var next = 0L
+    private var lockedCardCycle: Long? = null
+    private var settleAt: Long? = null
+
+    fun due(now: Long, recordedLock: Long?): Sample? {
+        if (recordedLock == null) {
+            settleAt = null
+        } else if (lockedCardCycle != recordedLock) {
+            lockedCardCycle = recordedLock
+            settleAt = now + 400
+        }
+        if (now < (settleAt ?: next)) return null
+        val sample = if (settleAt == null) Sample.PERIODIC else Sample.LOCKED_CARD
+        settleAt = null
+        next = now + 3_000
+        return sample
+    }
+}
+
 internal fun MapProvider.canRepairBackdrop(carMode: Boolean, width: Int, height: Int) =
     this == MapProvider.AMAP && carMode && width > height
 
@@ -66,6 +91,13 @@ internal class AmapBackdrop {
     companion object {
         const val WIDTH = 128
         const val HEIGHT = 72
+        fun describe(pixels: IntArray?) = when {
+            pixels == null || pixels.size != WIDTH * HEIGHT -> "unknown"
+            LockedFrameCheck.blackPixels(pixels) == true -> "black"
+            flatShade(pixels) != null -> "flat"
+            else -> "other"
+        }
+
         fun agree(source: Int?, composite: Int?): Int? =
             source?.takeIf { composite != null && kotlin.math.abs(composite - it) <= 12 }
 

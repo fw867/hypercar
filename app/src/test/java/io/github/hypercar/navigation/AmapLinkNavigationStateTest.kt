@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import io.github.hypercar.iap2.Iap2Csm
+import io.github.hypercar.iap2.Iap2Messages
 import io.github.hypercar.iap2.RouteGuidanceSession
 
 class AmapLinkNavigationStateTest {
@@ -566,6 +567,112 @@ class AmapLinkNavigationStateTest {
         state.accept(token, 5, JSONObject().put("maneuverID", 2), 104)
         assertTrue(state.snapshot(104)!!.lanes.isEmpty())
     }
+
+    private fun carPlusTurn(meters: Long, segment: Int = 2) = info(8, meters)
+        .put("pathID", 1).put("curSegIdx", segment).put("routeRemainDist", meters + 2500).put("routeRemainTime", 500)
+
+    private val laneEvent get() =
+        JSONObject("""{"laneCount":4,"backLane":[5,0,0,0],"frontLane":[5,255,255,255]}""")
+
+    @Test fun oneCarPlusLaneEventCoversTheWholeApproachToTheSameUTurn() {
+        val state = AmapLinkNavigationState()
+        val token = state.begin()
+        val car = CarWithNavigationState()
+        val source = car.begin()
+        val session = RouteGuidanceSession {}
+        session.declareReceiveSupport(true, laneGuidanceSupported = true, maneuverTextLimits = mapOf(
+            2 to Iap2Messages.GuidanceTextLimits(64, 64, 64, maneuverCapacity = 8, laneGuidanceCapacity = 8)))
+        session.handle(Iap2Csm.Frame(0x5200, Iap2Csm.u16(0, 2)))
+        fun approach(now: Long, meters: Long, segment: Int = 2) {
+            val turn = NavigationCue("掉头 测试路", 4, meters, nextRoad = "测试路", sourceName = "CarWith")
+            assertTrue(car.update(source, turn, now))
+            assertTrue(state.accept(token, 4, carPlusTurn(meters, segment), now, carPlus = true))
+        }
+        fun updates(now: Long) = session.updates(now, true, car.carPlusSnapshot(now, state.carPlusTrip(now), true))
+        fun laneFlag(frames: List<Iap2Csm.Frame>) = Iap2Csm.parseParams(frames.single { it.messageId == 0x5201 }.body)
+            .single { it.id == 0x12 }.value.single().toInt()
+
+        approach(900, 400)
+        assertTrue(state.accept(token, 14, laneEvent, 1000, carPlus = true))
+        val first = updates(1001)
+        assertEquals(1, first.count { it.messageId == 0x5204 })
+        assertEquals(1, laneFlag(first))
+        // Times and distances from a drive. Road name, lane choices and route identifiers are synthetic.
+        val samples = listOf(3014L to 384L, 8092L to 343L, 13126L to 295L, 18144L to 241L,
+            24170L to 166L, 29203L to 112L, 34237L to 49L)
+        for ((elapsed, meters) in samples) {
+            val now = 1000 + elapsed
+            approach(now, meters)
+            assertEquals("lanes at $meters m", 1, laneFlag(updates(now)))
+            val link = state.carPlusTrip(now)!!
+            assertEquals(1000L, link.lanesAt)
+            assertEquals(listOf(true, false, false, false), link.cue.lanes.map { it.recommended })
+        }
+        approach(37_000, 35, segment = 3)
+        assertEquals(0, laneFlag(updates(37_000)))
+        assertTrue(state.snapshot(37_000)!!.lanes.isEmpty())
+    }
+
+    @Test fun carPlusCannotReconfirmLanesFromIncompleteOrAnonymousGuidance() {
+        for (missing in listOf("pathID", "curSegIdx", "routeRemainTime", "routeRemainDist")) {
+            val state = AmapLinkNavigationState()
+            val token = state.begin()
+            fun sample(meters: Long) = carPlusTurn(meters).apply { remove(missing) }
+            state.accept(token, 4, sample(300), 1000, carPlus = true)
+            state.accept(token, 14, laneEvent, 1100, carPlus = true)
+            state.accept(token, 4, sample(230), 10_000, carPlus = true)
+            assertEquals(missing, 4, state.snapshot(16_100)!!.lanes.size)
+            assertTrue(missing, state.snapshot(16_101)!!.lanes.isEmpty())
+            state.accept(token, 4, carPlusTurn(200), 16_200, carPlus = true)
+            assertTrue(missing, state.snapshot(16_200)!!.lanes.isEmpty())
+        }
+    }
+
+    @Test fun carPlusCannotCarryLanesThroughMissingSegmentOrLostGuidance() {
+        val state = AmapLinkNavigationState()
+        val token = state.begin()
+        state.accept(token, 4, carPlusTurn(300), 1000, carPlus = true)
+        state.accept(token, 14, laneEvent, 1100, carPlus = true)
+        state.accept(token, 4, carPlusTurn(260).apply { remove("curSegIdx") }, 2000, carPlus = true)
+        state.accept(token, 4, carPlusTurn(230, 3), 3000, carPlus = true)
+        state.accept(token, 4, carPlusTurn(210, 3), 4000, carPlus = true)
+        assertTrue(state.snapshot(4000)!!.lanes.isEmpty())
+        state.accept(token, 14, laneEvent, 15_000, carPlus = true)
+        assertEquals(4, state.snapshot(15_000)!!.lanes.size)
+        state.accept(token, 4, carPlusTurn(190, 3), 19_001, carPlus = true)
+        assertTrue(state.snapshot(19_001)!!.lanes.isEmpty())
+    }
+
+    @Test fun carPlusLaneWithdrawalWinsOverFurtherUpdatesForTheSameTurn() {
+        val state = AmapLinkNavigationState()
+        val token = state.begin()
+        state.accept(token, 4, carPlusTurn(300), 1000, carPlus = true)
+        state.accept(token, 14, laneEvent, 1100, carPlus = true)
+        state.accept(token, 4, carPlusTurn(200), 10_000, carPlus = true)
+        assertEquals(4, state.snapshot(16_101)!!.lanes.size)
+        state.accept(token, 14, JSONObject().put("laneCount", 0), 16_200, carPlus = true)
+        state.accept(token, 4, carPlusTurn(150), 16_300, carPlus = true)
+        assertTrue(state.snapshot(16_300)!!.lanes.isEmpty())
+    }
+
+    @Test fun sameTurnUpdatesDoNotExtendLaneLifetimeForCarWithSystemCarLifeOrPlainLink() {
+        for (source in listOf("CarWith", "System CarLife", "Link")) {
+            val state = AmapLinkNavigationState()
+            val token = state.begin()
+            fun send(type: Int, data: JSONObject, at: Long) =
+                assertTrue(source, state.accept(token, type, data, at,
+                    xiaomiHud = source == "CarWith", systemHud = source == "System CarLife"))
+
+            send(4, carPlusTurn(300), 1000)
+            send(14, laneEvent, 1100)
+            send(4, carPlusTurn(230), 10_000)
+            assertEquals(source, 4, state.snapshot(16_100)!!.lanes.size)
+            assertTrue(source, state.snapshot(16_101)!!.lanes.isEmpty())
+            send(4, carPlusTurn(200), 16_200)
+            assertTrue(source, state.snapshot(16_200)!!.lanes.isEmpty())
+        }
+    }
+
     @Test fun lanesExpireIndependentlyAndDoNotFollowTheSameTurnOntoAnotherRoad() {
         val state = AmapLinkNavigationState(); val token = state.begin()
         val lanes = JSONObject().put("laneCount", 1)

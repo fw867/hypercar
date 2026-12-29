@@ -16,7 +16,7 @@ internal object CarWithNavigation {
         val token = HudSourceWrites.publish {
             BaiduNavigation.clearCarWith()
             CarWithInstrumentMap.invalidate()
-            state.begin()
+            state.begin(SystemClock.elapsedRealtime())
         }
         return JSONObject(json).put("carwith_navigation_token", token)
             .put("carwith_navigation_enabled", HyperCarRepo.carWithHudNavigationAllowed).toString()
@@ -29,15 +29,15 @@ internal object CarWithNavigation {
     }
 
     // Called under HudSourceWrites before publishing the new instrument binding.
-    fun onVerifiedMap(pkg: String, now: Long) {
-        if (state.observeMap(pkg, now)) BaiduNavigation.clearCarWith()
+    fun onVerifiedMap(pkg: String, now: Long, amapWindow: Long?) {
+        if (state.observeMap(pkg, now, amapWindow)) BaiduNavigation.clearCarWith()
     }
 
     fun receive(sourceToken: Long, json: String) {
         val mapRevision = state.mapRevision
         if (!state.accepts(sourceToken)) return
         if (json == "{\"reset\":true}") {
-            if (HudSourceWrites.publish { state.reset(sourceToken) {
+            if (HudSourceWrites.publish { state.reset(sourceToken, SystemClock.elapsedRealtime()) {
                     BaiduNavigation.clearCarWith()
                     CarWithInstrumentMap.invalidate()
                 } }) HyperCarRepo.log("HUD: CarWith route=source_reset")
@@ -55,7 +55,7 @@ internal object CarWithNavigation {
         var transition: CarWithNavigationState.Transition? = null
         val loggedCue = HudSourceWrites.publish {
             if (!HyperCarRepo.carWithHudNavigationAllowed) {
-                state.reset(sourceToken, BaiduNavigation::clearCarWith)
+                state.reset(sourceToken, SystemClock.elapsedRealtime(), BaiduNavigation::clearCarWith)
                 return@publish null
             }
             val cue = update?.second
@@ -79,30 +79,67 @@ internal object CarWithNavigation {
         }
     }
 
-    fun snapshot(forHud: Boolean = false): NavigationCue? = if (HyperCarRepo.carWithHudNavigationAllowed) {
+    // HUD-only discovery needs an actual Link sample. It grants neither a capture
+    // ticket nor a reason to set up type 111 when instrument video is disabled.
+    private fun hudBinding(sample: CarPlusLinkTrip?) =
+        if (sample != null || HyperCarRepo.carWithInstrumentMapAllowed) CarWithInstrumentMap.currentForHud() else null
+
+    private fun CarWithInstrumentMap.Binding?.amapWindow(carPlus: Boolean) = this?.takeIf {
+        if (carPlus) it.ticket.source.boundCarPlusAmap else it.ticket.source.boundXiaomiAmap
+    }?.hudGeneration
+
+    fun snapshot(forHud: Boolean = false): NavigationCue? {
+        if (!HyperCarRepo.carWithHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
         val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
         val continuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed
-        val binding = if (HyperCarRepo.carWithInstrumentMapAllowed) CarWithInstrumentMap.current() else null
-        val cue = if (forHud && binding != null && binding.ticket.source.xiaomiBaidu &&
-            HyperCarRepo.xiaomiInstrumentMapSelected) {
+        val carPlus = HyperCarRepo.carPlusLinkTripAllowed
+        val xiaomi = HyperCarRepo.xiaomiInstrumentMapSelected
+        val projectedHud = forHud && useLinkTrip && (carPlus || xiaomi)
+        val sample = when {
+            !projectedHud -> null
+            carPlus -> AmapLinkNavigation.carPlusTrip(now, forHud = true)
+            else -> AmapLinkNavigation.systemHudTrip(now)
+        }
+        val binding = when {
+            projectedHud -> hudBinding(sample)
+            HyperCarRepo.carWithInstrumentMapAllowed -> CarWithInstrumentMap.current()
+            else -> null
+        }
+        val cue = if (forHud && xiaomi && binding != null && binding.ticket.source.xiaomiBaidu) {
             state.liveGatewayTurn(now)?.let { BaiduNavigation.carWithSnapshot(binding, it, now) }
         } else if ((binding != null && binding.ticket.source.mapProvider != MapProvider.AMAP) || !state.allowsAmapLink()) {
             // Both HUD and type 111 use the gateway turn. Unknown layers also
             // must not read or seed the background phone AMap matcher.
             state.gatewaySnapshot(now)
+        } else if (projectedHud) {
+            return state.projectedHudSnapshot(now, sample, binding.amapWindow(carPlus), continuity, carPlus) {
+                HyperCarRepo.log(it)
+            }?.withCurrentHudProof { binding == null || CarWithInstrumentMap.isCurrentForHud(binding) }
         } else if (forHud && HyperCarRepo.systemCarLifeBmwHudTripAllowed) {
             state.systemHudSnapshot(now, AmapLinkNavigation.systemHudTrip(now)) { HyperCarRepo.log(it) }
-        } else if (HyperCarRepo.carPlusLinkTripAllowed) {
-            state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now, forHud), continuity)
+        } else if (carPlus) {
+            state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now, forHud), continuity,
+                binding.amapWindow(carPlus = true))
         } else {
-            state.snapshot(now, if (useLinkTrip) AmapLinkNavigation.clusterRoute(now, forHud) else null, continuity)
+            state.snapshot(now, if (useLinkTrip) AmapLinkNavigation.clusterRoute(now, forHud) else null, continuity,
+                binding.amapWindow(carPlus = false))
         }
-        // The gateway owns the turn and route lifetime. Only its matcher may add Link fields.
-        cue?.copy(usesMatchedTrip = useLinkTrip)
-    } else null
+        return cue?.copy(usesMatchedTrip = useLinkTrip)
+    }
 
-    fun ownedRouteGeneration(): Long? = state.ownedRouteGeneration(SystemClock.elapsedRealtime())
+    fun ownedRouteGeneration(): Long? {
+        val now = SystemClock.elapsedRealtime()
+        val carPlus = HyperCarRepo.carPlusLinkTripAllowed
+        if (!carPlus && !(HyperCarRepo.carLifeLinkTripAllowed && HyperCarRepo.xiaomiInstrumentMapSelected))
+            return state.ownedRouteGeneration(now)
+        val sample = if (carPlus) AmapLinkNavigation.carPlusTrip(now) else AmapLinkNavigation.systemHudTrip(now)
+        val binding = hudBinding(sample)
+        return state.projectedHudOwner(now, sample, binding.amapWindow(carPlus), carPlus,
+            current = { binding == null || CarWithInstrumentMap.isCurrentForHud(binding) }) {
+            HyperCarRepo.log(it)
+        }
+    }
 }
 
 internal object CarWithCueMapper {

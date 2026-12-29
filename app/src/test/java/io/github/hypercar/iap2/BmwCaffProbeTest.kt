@@ -35,11 +35,12 @@ class BmwCaffProbeTest {
     private val extended = BmwCaffProbe.Decision.ENTER_CTRL_GRACE
     private val dial = BmwCaffProbe.Decision.DIAL
 
-    private fun readyProbe(firstPair: Boolean = false) = BmwCaffProbe(314, id85FirstPair = firstPair).apply {
-        assertEquals(wait, poll("BMW", 0, false))
-        assertEquals(wait, poll("BMW", 2_999, false))
-        assertEquals(dial, poll("BMW", 3_000, false))
-    }
+    private fun readyProbe(firstPair: Boolean = false, reconnect: Boolean = false) =
+        BmwCaffProbe(314, id85FirstPair = firstPair, id85Reconnect = reconnect).apply {
+            assertEquals(wait, poll("BMW", 0, false))
+            assertEquals(wait, poll("BMW", 2_999, false))
+            assertEquals(dial, poll("BMW", 3_000, false))
+        }
 
     @Test fun onlyUnpairedId85WithoutReceiverCredentialsCanConfirmQuickAbsence() {
         for (profile in listOf("bmw_id85", "bmw_id9", "bmw_id6", "generic"))
@@ -159,8 +160,8 @@ class BmwCaffProbeTest {
         assertTrue(probe.attach {})
         assertFalse(probe.promote())
         var dials = 0
-        assertTrue(probe.connectFirstPair({ true }) { dials++ })
-        assertFalse(probe.connectFirstPair({ true }) { dials++ })
+        assertTrue(probe.connectId85({ true }) { dials++ })
+        assertFalse(probe.connectId85({ true }) { dials++ })
         assertEquals(1, dials)
         assertTrue(probe.promote())
     }
@@ -190,9 +191,9 @@ class BmwCaffProbeTest {
         assertTrue(probe.recordSdp(service.result == "present"))
         assertTrue(probe.attach {})
         var dials = 0
-        assertTrue(probe.connectFirstPair({ true }) { dials++ })
+        assertTrue(probe.connectId85({ true }) { dials++ })
         assertTrue(probe.promote())
-        assertFalse(probe.connectFirstPair({ true }) { dials++ })
+        assertFalse(probe.connectId85({ true }) { dials++ })
         assertEquals(1, dials)
     }
 
@@ -296,15 +297,21 @@ class BmwCaffProbeTest {
     }
 
     @Test fun inboundDuringFinalCheckOrPendingCtrlAckPreventsDialAndPromotion() {
-        for (inbound in listOf(true, false)) {
-            val probe = readyProbe(true)
+        for (reconnect in listOf(true, false)) for (inbound in listOf(true, false)) {
+            val probe = readyProbe(firstPair = !reconnect, reconnect = reconnect)
+            if (reconnect) {
+                var reads = 0
+                val service = probe.resolveService(false, false, { true }, { ++reads == 2 },
+                    id85KnownWifi = true) { "timeout" }
+                assertEquals("uuid-cache-after-timeout", service.source)
+            }
             assertTrue(probe.recordSdp(true))
             var closed = 0
             assertTrue(probe.attach { closed++ })
             val checking = CountDownLatch(1)
             val release = CountDownLatch(1)
             val result = FutureTask {
-                probe.connectFirstPair({
+                probe.connectId85({
                     checking.countDown()
                     check(release.await(2, TimeUnit.SECONDS))
                     inbound // ctrl ACK pending makes the final eligibility check fail
@@ -313,7 +320,7 @@ class BmwCaffProbeTest {
             Thread(result).apply { isDaemon = true; start() }
             assertTrue(checking.await(2, TimeUnit.SECONDS))
             assertFalse(probe.promote())
-            assertFalse(probe.connectFirstPair({ true }) { fail("duplicate dial") })
+            assertFalse(probe.connectId85({ true }) { fail("duplicate dial") })
             if (inbound) probe.cancel()
             release.countDown()
             assertFalse(result.get(2, TimeUnit.SECONDS))
@@ -330,7 +337,7 @@ class BmwCaffProbeTest {
         assertTrue(probe.attach { closed.countDown() })
         val dialing = CountDownLatch(1)
         val result = FutureTask {
-            probe.connectFirstPair({ true }) {
+            probe.connectId85({ true }) {
                 dialing.countDown()
                 check(closed.await(2, TimeUnit.SECONDS))
             }
@@ -421,14 +428,273 @@ class BmwCaffProbeTest {
     }
 
     @Test fun id85AndCompatibilityRetainTheirOwnCacheAndTimeoutRules() {
-        val cached = readyProbe().resolveService(false, false, { true }, { true }) { error("cache hit") }
+        val cached = readyProbe(reconnect = true).resolveService(false, false, { true }, { true }) { error("cache hit") }
         assertEquals("uuid-cache", cached.source)
         for (compatibility in listOf(false, true)) {
             var reads = 0
-            val service = readyProbe().resolveService(false, compatibility, { true }, { reads++; false }) {
+            val probe = readyProbe(reconnect = !compatibility)
+            val service = probe.resolveService(false, compatibility, { true }, { reads++; false }) {
                 assertEquals(2_500L, it)
                 "timeout"
             }
+            assertEquals(if (compatibility) 0 else 1, reads)
+            assertEquals("timeout", service.result)
+        }
+    }
+
+    @Test fun knownId85WifiCanUseLateCaffOnlyOnTimeoutWithoutASecondQueryOrDial() {
+        for (result in listOf("timeout", "absent", "unknown", "not-started", "cancelled", "present")) {
+            val probe = readyProbe(reconnect = true)
+            var reads = 0
+            var fetches = 0
+            val service = probe.resolveService(false, false, { true }, { ++reads == 2 },
+                id85KnownWifi = true) { budget ->
+                assertEquals(2_500L, budget)
+                fetches++
+                result
+            }
+            assertEquals(1, fetches)
+            assertEquals(if (result == "timeout") 2 else 1, reads)
+            assertEquals(if (result == "timeout") "uuid-cache-after-timeout" else "uuid-fetch", service.source)
+            val allowed = result == "timeout" || result == "present"
+            assertEquals(allowed, probe.recordSdp(service.result == "present"))
+            assertEquals(allowed, probe.attach {})
+            assertFalse(probe.attach {})
+            assertFalse(probe.promote())
+            var dials = 0
+            assertEquals(allowed, probe.connectId85({ true }) { dials++ })
+            assertFalse(probe.connectId85({ true }) { dials++ })
+            assertEquals(if (allowed) 1 else 0, dials)
+            assertEquals(allowed, probe.promote())
+            assertEquals(wait, probe.poll("BMW", 60_000, true))
+        }
+    }
+
+    @Test fun knownId85TimeoutRequiresPositiveCacheAndCurrentTargetAfterReadingIt() {
+        for (event in listOf("missing", "inbound", "invite", "network", "target")) {
+            val probe = readyProbe(reconnect = true)
+            var reads = 0
+            var current = true
+            val service = probe.resolveService(false, false, { current }, {
+                if (++reads == 2) {
+                    if (event == "inbound") probe.cancel()
+                    if (event in listOf("invite", "network", "target")) current = false
+                }
+                reads == 2 && event != "missing"
+            }, id85KnownWifi = true) { "timeout" }
+            assertEquals(2, reads)
+            assertEquals(if (event == "missing") "timeout" else "cancelled", service.result)
+            assertFalse(probe.recordSdp(service.result == "present"))
+            assertFalse(probe.attach {})
+        }
+    }
+
+    @Test fun pairedId85RetiresOnlyTheDialSocketIfCtrlOrInboundWinsDuringConnect() {
+        for (event in listOf("inbound", "ack", "revalidated")) {
+            val probe = readyProbe(reconnect = true)
+            val proof = io.github.hypercar.net.CtrlNetworkProof<String>()
+            proof.select("car")
+            assertTrue(proof.confirm("car", proof.revision(), "peer"))
+            val revision = proof.revision()
+            val inbox = io.github.hypercar.net.CtrlInvitationInbox<String, String, String> { _, _ -> }
+            val epoch = checkNotNull(inbox.select("car"))
+            var closed = 0
+            var dials = 0
+            assertTrue(probe.recordSdp(true))
+            assertTrue(probe.attach { closed++ })
+            assertFalse(probe.connectId85({
+                proof.ticket("car") != null && proof.revision() == revision && !inbox.awaitingAcknowledgement
+            }) {
+                dials++
+                assertFalse(probe.promote())
+                when (event) {
+                    "inbound" -> probe.cancel()
+                    "ack" -> assertTrue(inbox.beginAcknowledgement(checkNotNull(inbox.accept(epoch))))
+                    "revalidated" -> {
+                        proof.revoke("car")
+                        assertTrue(proof.confirm("car", proof.revision(), "peer"))
+                    }
+                }
+            })
+            assertFalse(probe.promote())
+            assertFalse(probe.connectId85({ true }) { dials++ })
+            probe.cancel()
+            assertEquals(1, dials)
+            assertEquals(1, closed)
+        }
+    }
+
+    @Test fun id85ConnectedDialYieldsOnlyItsOwnSocketAtAdmission() {
+        for (paired in listOf(false, true)) for (inbound in listOf(false, true)) {
+            val probe = readyProbe(firstPair = !paired, reconnect = paired)
+            val owners = RfcommConnections<java.io.Closeable>()
+            var oldCloses = 0
+            val outgoing = owners.register(java.io.Closeable { oldCloses++ })
+            assertTrue(probe.recordSdp(true))
+            assertTrue(probe.attach(outgoing::cancelSocket))
+            assertTrue(probe.connectId85({ true }) {})
+            val incoming = owners.register(java.io.Closeable { fail("closed the replacement") })
+            val inbox = io.github.hypercar.net.CtrlInvitationInbox<String, String, String> { _, _ -> }
+            val epoch = checkNotNull(inbox.select("car"))
+            val arrival = if (inbound) RfcommStamp(probe.attempt, 10) else null
+            if (!inbound) assertTrue(inbox.beginAcknowledgement(checkNotNull(inbox.accept(epoch))))
+            assertFalse(probe.promote { arrival == null && !inbox.awaitingAcknowledgement })
+            owners.admit(incoming)
+            probe.cancel()
+            assertFalse(probe.expireDial())
+            owners.forget(outgoing)
+            assertEquals(1, oldCloses)
+            assertSame(incoming, owners.session.get())
+            assertFalse(incoming.localStopRequested)
+            assertFalse(probe.promote())
+        }
+    }
+
+    @Test fun queuedId85ConnectTimeoutCannotRetireTheConnectedSocket() {
+        val probe = readyProbe(reconnect = true)
+        val inbound = Id85InboundGuard().apply { dialing(probe) }
+        assertTrue(probe.recordSdp(true))
+        assertTrue(probe.attach { fail("closed the connected dial") })
+        var returned = false
+        assertTrue(probe.connectId85({
+            if (returned) assertFalse(probe.expireDial())
+            true
+        }) { returned = true })
+        assertFalse(probe.expireDial())
+        val older = RfcommStamp(probe.attempt - 1, 10)
+        assertTrue(inbound.stale(older))
+        assertFalse(inbound.stale(RfcommStamp(0, 10)))
+        assertFalse(inbound.stale(RfcommStamp(probe.attempt, 10)))
+        assertTrue(probe.promote { true })
+        assertTrue(inbound.stale(older))
+        assertFalse(probe.expireDial())
+        probe.cancel()
+    }
+
+    @Test fun id85DialTimeoutAndInboundAtTheSameInstantOnlyCloseTheOutgoingSocket() {
+        for (paired in listOf(false, true)) for (timeoutFirst in listOf(false, true)) {
+            val probe = readyProbe(firstPair = !paired, reconnect = paired)
+            val inbound = Id85InboundGuard().apply { dialing(probe) }
+            val owners = RfcommConnections<java.io.Closeable>()
+            var outgoingCloses = 0
+            var incomingCloses = 0
+            val outgoing = owners.register(java.io.Closeable { outgoingCloses++ })
+            val incoming = owners.register(java.io.Closeable { incomingCloses++ })
+            val cleanup = mutableListOf<() -> Unit>()
+            assertTrue(probe.recordSdp(true))
+            assertTrue(probe.attach {
+                assertEquals(timeoutFirst, probe.dialTimedOut)
+                outgoing.markLocalStop()
+                cleanup.add(outgoing::cancelSocket)
+            })
+            val late = RfcommStamp(probe.attempt - 1, 8_000)
+            assertFalse(probe.connectId85({ true }) {
+                // Both accepts were stamped before the handler could take the
+                // admission lock. The older one must lose even after expiry.
+                if (timeoutFirst) assertTrue(probe.expireDial())
+                assertTrue(inbound.stale(late))
+                assertFalse(inbound.stale(RfcommStamp(probe.attempt, 8_000)))
+                probe.cancel()
+                owners.admit(incoming)
+                if (!timeoutFirst) assertFalse(probe.expireDial())
+            })
+            assertFalse(probe.promote())
+            assertEquals(timeoutFirst, probe.dialTimedOut)
+            assertTrue(outgoing.localStopRequested)
+            assertEquals(0, outgoingCloses)
+            assertTrue(inbound.stale(late))
+            assertFalse(inbound.stale(RfcommStamp(0, 8_000)))
+            assertFalse(inbound.stale(RfcommStamp(probe.attempt + 1, 8_000)))
+            cleanup.single().invoke()
+            owners.forget(outgoing)
+            assertEquals(1, outgoingCloses)
+            assertEquals(0, incomingCloses)
+            assertFalse(incoming.localStopRequested)
+            assertSame(incoming, owners.current.get())
+            assertSame(incoming, owners.session.get())
+        }
+    }
+
+    @Test fun id85TimedOutAcceptCannotReplaceAnInboundOnlyReconnect() {
+        for (paired in listOf(false, true)) {
+            val probe = readyProbe(firstPair = !paired, reconnect = paired)
+            var published = probe.attempt
+            val guard = Id85InboundGuard { published }
+            guard.dialing(probe)
+            val old = RfcommStamp(published, 8_000)
+            assertTrue(probe.recordSdp(true))
+            assertTrue(probe.attach {})
+            assertFalse(probe.connectId85({ true }) { assertTrue(probe.expireDial()) })
+            // Expiry alone does not retire the car's valid simultaneous accept.
+            assertFalse(guard.stale(old))
+            published++
+            val fresh = RfcommStamp(published, old.uptime)
+            // Same clock tick, no second DIAL, and no owner yet.
+            assertTrue(guard.stale(old))
+            assertFalse(guard.stale(fresh))
+            guard.admitted(fresh, fresh.copy(uptime = 8_010), primary = true)
+            published = 0L
+            assertTrue(guard.stale(old))
+            assertFalse(guard.stale(fresh))
+            assertTrue(guard.stale(RfcommStamp(0, 7_999)))
+            assertFalse(guard.stale(RfcommStamp(0, 8_001)))
+        }
+    }
+
+    @Test fun id85StandbyMayWakeANewAttemptOrReplaceAnExtraMarker() {
+        val probe = readyProbe(reconnect = true)
+        val guard = Id85InboundGuard().apply { dialing(probe) }
+        val standby = RfcommStamp(0, 8_000)
+        val successor = RfcommStamp(probe.attempt + 1, 8_010)
+        guard.admitted(standby.copy(uptime = 8_005), successor, primary = false)
+        assertFalse(guard.stale(standby))
+        guard.admitted(standby, successor, primary = true)
+        assertTrue(guard.stale(RfcommStamp(probe.attempt, 8_000)))
+        assertFalse(guard.stale(RfcommStamp(0, 8_011)))
+    }
+
+    @Test fun id85OlderNumberedAcceptCannotDisplaceANewerStandbyBeforePublication() {
+        val probe = readyProbe(reconnect = true)
+        val guard = Id85InboundGuard().apply { dialing(probe) }
+        val old = RfcommStamp(probe.attempt, 7_999)
+        val standby = RfcommStamp(0, 8_000)
+        guard.admitted(standby, standby.copy(uptime = 8_001), primary = true)
+        assertTrue(guard.stale(old))
+        assertFalse(guard.stale(standby))
+        assertFalse(guard.stale(RfcommStamp(probe.attempt + 1, 8_001)))
+    }
+
+    @Test fun compatibilityAndId6DoNotRetireEarlierInboundAttempts() {
+        val compatibility = BmwCaffProbe(314, inboundGraceMs = 8_000L)
+        assertFalse(compatibility.due("BMW", 0))
+        assertTrue(compatibility.due("BMW", 8_000))
+        val id6 = checkNotNull(Id6CaffProbeRounds(314).select(1))
+        assertFalse(id6.due("BMW", 0))
+        assertTrue(id6.due("BMW", 3_000))
+        for (probe in listOf(compatibility, id6)) {
+            val inbound = Id85InboundGuard { error("unexpected ID8.5 admission check") }
+            inbound.dialing(probe)
+            inbound.admitted(RfcommStamp(314, 100), RfcommStamp(314, 101), primary = true)
+            assertFalse(inbound.stale(RfcommStamp(1, 10)))
+        }
+    }
+
+    @Test fun id85DeadlineStillClosesABlockedDialOnce() {
+        val probe = readyProbe(reconnect = true)
+        var closes = 0
+        assertTrue(probe.recordSdp(true))
+        assertTrue(probe.attach { closes++ })
+        assertFalse(probe.connectId85({ true }) { assertTrue(probe.expireDial()) })
+        assertFalse(probe.expireDial())
+        assertFalse(probe.promote())
+        assertEquals(1, closes)
+    }
+
+    @Test fun knownWifiDoesNotChangeFirstPairOrCompatibilitySdp() {
+        for (compatibility in listOf(false, true)) {
+            var reads = 0
+            val service = readyProbe(firstPair = !compatibility).resolveService(false, compatibility,
+                { true }, { ++reads == 2 }, id85KnownWifi = true) { "timeout" }
             assertEquals(if (compatibility) 0 else 1, reads)
             assertEquals("timeout", service.result)
         }
@@ -606,6 +872,23 @@ class BmwCaffProbeTest {
         assertFalse(probe.due("BMW", 5_999))
         assertTrue(probe.due("BMW", 6_000))
         assertFalse(probe.due("BMW", 20_000))
+    }
+
+    @Test fun id6ConnectTimeoutCannotRevokeTheInitialDetectAfterPromotion() {
+        for (timeoutFirst in listOf(false, true)) {
+            val probe = BmwCaffProbe(1)
+            assertFalse(probe.due("BMW", 0))
+            assertTrue(probe.due("BMW", 3_000))
+            assertTrue(probe.recordSdp(true))
+            var closes = 0
+            assertTrue(probe.attach { closes++ })
+            if (timeoutFirst) assertTrue(probe.expireDial())
+            assertEquals(!timeoutFirst, probe.promote())
+            assertFalse(probe.expireDial())
+            assertEquals(timeoutFirst, probe.dialTimedOut)
+            assertEquals(timeoutFirst, probe.cancelled)
+            assertEquals(if (timeoutFirst) 1 else 0, closes)
+        }
     }
 
     @Test fun inboundWinsDuringSdpAndDuringConnectOrHandover() {

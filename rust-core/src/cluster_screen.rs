@@ -202,6 +202,36 @@ pub(crate) fn declares_diplay_displays(info: &Value) -> bool {
     declares_display(info, 110, DIPLAY_MAIN_UUID) && declares_display(info, 111, DIPLAY_ALT_UUID)
 }
 
+// #594: distinguish an omitted URL from a card/unsupported URL. A suggestion
+// nested on a panel is diagnostic only, never authorization to start a stream.
+pub(crate) fn hcp3_declarations(info: &Value) -> String {
+    fn suggestions(value: &Value) -> &'static str {
+        match value.get("altScreenSuggestUIURLs").map(Value::as_array) {
+            None => "absent",
+            Some(None) => "invalid",
+            Some(Some(urls)) if urls.is_empty() => "empty",
+            Some(Some(urls)) if urls.iter().filter_map(Value::as_str).any(|u| map_url_options(u).is_some()) => "map",
+            _ => "no_map",
+        }
+    }
+    let mut summary = format!("altScreenSuggestUIURLs={}", suggestions(info));
+    let panels = info.get("displays").and_then(Value::as_array).into_iter().flatten()
+        .filter(|d| display_kind(d) == Some(111));
+    for (index, panel) in panels.take(4).enumerate() {
+        let mut fields = panel.as_dict().into_iter().flatten().filter(|(k, _)| k.as_str() == Some("initialURL"));
+        let initial = match (fields.next().map(|(_, v)| v.as_str()), fields.next()) {
+            (_, Some(_)) => "duplicate",
+            (None, _) => "absent",
+            (Some(None), _) => "invalid",
+            (Some(Some("")), _) => "empty",
+            (Some(Some(url)), _) if map_url_options(url).is_some() => "map",
+            _ => "non_map_or_unsupported",
+        };
+        summary.push_str(&format!(" type111[{index}].initialURL={initial} panel_suggestions={}", suggestions(panel)));
+    }
+    summary
+}
+
 pub(crate) fn bmw_suggestion_list(info: &Value) -> String {
     let Some(value) = info.get("altScreenSuggestUIURLs") else { return "absent".into(); };
     let Some(urls) = value.as_array() else { return "invalid_type".into(); };
@@ -1195,19 +1225,26 @@ pub(crate) fn zoom_current(id: u64) -> bool {
 /// One mailbox for the control and event sockets of this session.
 pub(crate) struct Ingress {
     zoom_attempt: AtomicU64,
+    hcp3_trace: std::sync::OnceLock<u64>,
     state: parking_lot::Mutex<IngressState>,
     trace_count: AtomicUsize,
+    hcp3_other_trace_count: AtomicUsize,
     panels: parking_lot::Mutex<Vec<PanelView>>,
 }
 
 impl Default for Ingress {
     fn default() -> Self {
         Self { zoom_attempt: AtomicU64::new(0), state: parking_lot::Mutex::new(IngressState::Waiting(Vec::new())),
-            trace_count: AtomicUsize::new(0), panels: Default::default() }
+            hcp3_trace: Default::default(), trace_count: AtomicUsize::new(0),
+            hcp3_other_trace_count: AtomicUsize::new(0), panels: Default::default() }
     }
 }
 
 impl Ingress {
+    pub(crate) fn enable_hcp3_diagnostics(&self, trace: u64) {
+        let _ = self.hcp3_trace.set(trace);
+    }
+
     pub(crate) fn configure_views(&self, displays: &[Display]) {
         *self.panels.lock() = displays.iter().map(|d| PanelView { uuid: d.uuid.clone(),
             areas: d.view_areas.clone(), presentation: Presentation::from_display(d),
@@ -1312,12 +1349,21 @@ impl Ingress {
         let target = crate::receiver_ui::display_target(body).ok().flatten();
         let url = body.get("params").and_then(|params| params.get("url")).or_else(|| body.get("url"));
         let path = url.and_then(Value::as_str).map(|value| value.split('?').next().unwrap_or(value));
-        let instrument_target = target.as_ref().is_some_and(|id| {
-            same_uuid(id, BMW_IC_UUID) || same_uuid(id, BMW_STAGE_UUID) ||
-                matches!(&*self.state.lock(), IngressState::Active { uuids, .. } if uuids.iter().any(|uuid| same_uuid(uuid, id)))
+        let instrument_target = target.as_ref().and_then(|id| {
+            if same_uuid(id, BMW_IC_UUID) || same_uuid(id, BMW_STAGE_UUID) { return Some(true); }
+            match &*self.state.lock() {
+                IngressState::Active { uuids, .. } => Some(uuids.iter().any(|uuid| same_uuid(uuid, id))),
+                _ => None,
+            }
         });
-        if !instrument_target && !matches!(path, Some(MAP_URL | INSTRUMENT_ROOT)) { return; }
-        if self.trace_count.fetch_add(1, Ordering::Relaxed) >= 12 { return; }
+        let hcp3 = self.hcp3_trace.get();
+        let map_path = matches!(path, Some(MAP_URL | INSTRUMENT_ROOT));
+        if hcp3.is_none() && instrument_target != Some(true) && !map_path { return; }
+        // Before /info only the URL may identify an instrument request. Once
+        // attached, a command to the main UUID must not spend the panel budget.
+        if hcp3.is_some() && !instrument_target.unwrap_or(map_path) {
+            if self.hcp3_other_trace_count.fetch_add(1, Ordering::Relaxed) >= 4 { return; }
+        } else if self.trace_count.fetch_add(1, Ordering::Relaxed) >= 12 { return; }
         let uuid = target.filter(|id| crate::receiver_ui::validate_screen_uuid(id).is_ok());
         let kind = match url.and_then(Value::as_str) {
             Some(value) if map_url_options(value).is_some() =>
@@ -1325,8 +1371,13 @@ impl Ingress {
             _ if url.is_none() => "absent",
             _ => "unsupported",
         };
-        crate::emit_log(&format!("CLUSTER: command={command} uuid={} url_type={kind} result={reason}",
-            uuid.as_deref().unwrap_or("invalid_or_missing")));
+        if let Some(trace) = hcp3 {
+            let target = if uuid.is_some() { "present" } else { "invalid_or_missing" };
+            crate::emit_log(&format!("HCP3-CLUSTER: RTSP#{trace} command={command} target={target} url_type={kind} result={reason}"));
+        } else {
+            crate::emit_log(&format!("CLUSTER: command={command} uuid={} url_type={kind} result={reason}",
+                uuid.as_deref().unwrap_or("invalid_or_missing")));
+        }
     }
 
     pub(crate) fn queue(&self, command: &str, body: &Value, received_at: Instant, first_request: impl FnOnce() -> bool) {
@@ -1529,6 +1580,12 @@ impl Commands {
                 map_options: initial_map,
                 ..Default::default()
             });
+            if let Some(trace) = ingress.hcp3_trace.get() {
+                // Include valid early selections replayed by attach_displays. Drop
+                // the watch borrow before logging so the readers can still write.
+                let selection = hcp3_selection(&rx.borrow());
+                crate::emit_log(&format!("HCP3-CLUSTER: RTSP#{trace} listener=true selection={selection} probe={probe_reason}"));
+            }
             let map_context = foreground.filter(|_| matches!(displays.as_slice(), [display] if display.bmw_instrument))
                 .map(|foreground| {
                     let (ack, received) = watch::channel(None);
@@ -1539,6 +1596,9 @@ impl Commands {
             tasks.push(crate::callback_context::spawn(run(displays,session,rx,open_source,map_status,map_context,probe)));
             Self { ids, ingress: Some(ingress) }
         } else {
+            if let Some(trace) = ingress.hcp3_trace.get() {
+                crate::emit_log(&format!("HCP3-CLUSTER: RTSP#{trace} listener=false probe={probe_reason} matched={matched_displays}"));
+            }
             ingress.disable();
             Self { ids, ingress: None }
         }
@@ -1562,6 +1622,20 @@ impl Commands {
             if let Some(ingress) = &self.ingress { ingress.keyframe(&id, received_at); }
         }
         true
+    }
+}
+
+fn hcp3_selection(request: &Request) -> &'static str {
+    if request.has_live_grant() {
+        if request.last_selection.is_some() { "showUI_map" } else { "initial_map" }
+    } else if request.last_selection.is_some_and(|s| s.stop_ui) {
+        "stopUI"
+    } else if request.last_selection.is_some() {
+        "showUI_non_map"
+    } else if request.suggestion_index.is_some() {
+        "suggestion_available"
+    } else {
+        "waiting_for_map_showUI"
     }
 }
 
@@ -4634,6 +4708,65 @@ mod tests {
 
     fn accepted_alt_screen() -> Value {
         Value::dict(vec![("enabledFeatures", Value::array(vec![Value::str("altScreen")]))])
+    }
+
+    #[test]
+    fn hcp3_diagnostics_distinguish_panel_hints_without_promoting_them_to_map_grants() {
+        let empty = startup_info(None);
+        assert_eq!(hcp3_declarations(&empty),
+            "altScreenSuggestUIURLs=absent type111[0].initialURL=absent panel_suggestions=absent");
+        let mut panel = display(111, AUX);
+        let Value::Dict(fields) = &mut panel else { unreachable!() };
+        fields.push((Value::str("initialURL"), Value::str("maps:/car/instrumentcluster?mapsPresentation=instructioncard")));
+        fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![Value::str("maps:/car/instrumentcluster/map?private=secret")])));
+        let info = Value::dict(vec![("displays", Value::array(vec![panel, display(110, MAIN)])),
+            ("altScreenSuggestUIURLs", Value::array(vec![Value::str("other:/secret")]))]);
+        assert_eq!(hcp3_declarations(&info),
+            "altScreenSuggestUIURLs=no_map type111[0].initialURL=non_map_or_unsupported panel_suggestions=map");
+        let validated = Display::declared(&info).unwrap();
+        assert!(validated.initial_map.is_none() && validated.suggest_urls.is_empty());
+        assert!(validated.initial_other_content);
+    }
+
+    #[test]
+    fn hcp3_main_ui_cannot_consume_the_instrument_trace_budget() {
+        let ingress = Ingress::default();
+        ingress.enable_hcp3_diagnostics(23);
+        let at = Instant::now();
+        for _ in 0..16 {
+            ingress.queue("showUI", &command(MAIN, "music:"), at, || true);
+            ingress.queue("stopUI", &command(MAIN, ""), at, || true);
+        }
+        assert_eq!(ingress.trace_count.load(Ordering::Relaxed), 0);
+        ingress.queue("showUI", &command(AUX, MAP_URL), at, || true);
+        let rx = ingress.attach(AUX.into(), at, Request::default());
+        assert!(rx.borrow().has_live_grant());
+        for _ in 0..16 {
+            ingress.queue("showUI", &command(MAIN, MAP_URL), at, || true);
+        }
+        ingress.queue("stopUI", &command(AUX, ""), at + Duration::from_millis(1), || true);
+        assert_eq!(ingress.trace_count.load(Ordering::Relaxed), 2);
+        assert!(!rx.borrow().has_live_grant());
+    }
+
+    #[test]
+    fn hcp3_trace_observes_early_show_and_stop_without_changing_selection() {
+        let at = Instant::now();
+        for early_show in [false, true] {
+            let ingress = Ingress::default();
+            ingress.enable_hcp3_diagnostics(23);
+            ingress.queue("showUI", &command(MAIN, MAP_URL), at, || true);
+            if early_show { ingress.queue("showUI", &command(AUX, MAP_URL), at, || true); }
+            let rx = ingress.attach(AUX.into(), at, Request::default());
+            assert_eq!(hcp3_selection(&rx.borrow()), if early_show { "showUI_map" } else { "waiting_for_map_showUI" });
+            assert_eq!(rx.borrow().has_live_grant(), early_show);
+            ingress.queue("showUI", &command(AUX, MAP_URL), at + Duration::from_millis(1), || true);
+            assert_eq!(rx.borrow().show_revision, 1);
+            assert_eq!(hcp3_selection(&rx.borrow()), "showUI_map");
+            ingress.queue("stopUI", &command(AUX, ""), at + Duration::from_millis(2), || true);
+            assert_eq!(hcp3_selection(&rx.borrow()), "stopUI");
+            assert!(!rx.borrow().has_live_grant());
+        }
     }
 
     #[tokio::test]

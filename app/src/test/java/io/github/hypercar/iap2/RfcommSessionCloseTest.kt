@@ -106,6 +106,19 @@ class RfcommSessionCloseTest {
         assertSame(dial, connections.session.get())
     }
 
+    @Test fun firstReadFailureIsVisibleBeforeSocketCloseReturnsAndSurvivesAnotherFailure() {
+        lateinit var owner: RfcommTransport<Closeable>
+        var duringClose: String? = null
+        owner = RfcommTransport(Closeable {
+            if (owner.endedByIo && !owner.socketClosed) duringClose = owner.ioFailure
+            owner.finishIo(IOException("socket closed by reader"))
+        })
+        owner.readFailed(IOException("EOF")) {}
+        assertEquals("EOF", duringClose)
+        assertEquals("EOF", owner.ioFailure)
+        assertTrue(owner.socketClosed)
+    }
+
     @Test fun finishingTheWorkerCannotReleaseHandoffWhileSocketCloseStillBlocks() {
         val closing = CountDownLatch(1)
         val allowClose = CountDownLatch(1)

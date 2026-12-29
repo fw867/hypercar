@@ -1,5 +1,7 @@
 package io.github.hypercar.bluetooth
 
+import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.session.PairingEvidence
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -18,6 +20,61 @@ import org.junit.Test
  * `Remote Terminated`，iAP2 从未打开；成功那次没有 HFP 先行。
  */
 class CarProfileGuardTest {
+    @Test fun hondaNeedsBothCredentialsAndCompletedPairingBeforeProfileCleanup() {
+        fun allowed(identity: Boolean, credential: Boolean, paired: Boolean = true) =
+            CarProfilePolicy.confirmedForDrop(HeadUnitProfiles.HONDA_HFT1.id,
+                PairingEvidence(identity, credential).mayDropProfiles) { paired }
+        assertFalse(allowed(false, false))
+        assertFalse(allowed(true, false))
+        assertFalse(allowed(false, true))
+        assertFalse(allowed(true, true, paired = false)) // /info saved the marker, RECORD not accepted yet
+        assertTrue(allowed(true, true))
+    }
+
+    @Test fun hondaFirstPairKeepsAudioAcrossDelayedAclCheckAndPlaybackCallbacksUntilDisconnect() {
+        val guard = CarProfilePolicy.HondaAudio()
+        val peer = "AA:BB:CC:DD:EE:01"
+        var paired = false
+        fun allowed() = guard.allows(HeadUnitProfiles.HONDA_HFT1.id, peer) { paired }
+        assertFalse(allowed())
+        assertTrue(guard.protect(peer.lowercase()))
+        paired = true
+        assertFalse(allowed()) // ACL +4s after RECORD
+        assertFalse(guard.protect(peer, fromRecord = true))
+        assertFalse(allowed()) // later HFP or A2DP callback
+        assertTrue(guard.allows(HeadUnitProfiles.HONDA_HFT1.id, "AA:BB:CC:DD:EE:02") { true })
+        for (profile in listOf(HeadUnitProfiles.GENERIC, HeadUnitProfiles.BMW_ID85, HeadUnitProfiles.AUDI_MIB3)) {
+            assertTrue(guard.allows(profile.id, peer) { error("unrelated profile read pairing history") })
+            assertTrue(CarProfilePolicy.confirmedForDrop(profile.id, true) { error("unrelated outbound") })
+            assertFalse(CarProfilePolicy.confirmedForDrop(profile.id, false) { true })
+        }
+        assertTrue(guard.disconnected(peer, guard.lifetime))
+        assertFalse(guard.protect(peer.lowercase(), fromRecord = true))
+        assertTrue(allowed()) // next ACL, genuine paired reconnect
+        assertTrue(guard.protect(peer)) // an accepted first-pair RFCOMM can arm protection again
+        assertFalse(allowed())
+        guard.clear()
+        assertTrue(guard.protect(peer, fromRecord = true)) // standby socket preceded the guard
+        assertFalse(allowed())
+    }
+
+    @Test fun hondaDisconnectSurvivesConcurrentAdmissionButCannotClearANewGuard() {
+        val peer = "AA:BB:CC:DD:EE:01"
+        for (fromRecord in listOf(false, true)) {
+            val guard = CarProfilePolicy.HondaAudio()
+            val received = guard.lifetime
+            assertTrue(guard.protect(peer, fromRecord))
+            assertTrue(guard.disconnected(peer.lowercase(), received))
+            assertFalse(guard.protect(peer, fromRecord = true))
+            assertTrue(guard.allows(HeadUnitProfiles.HONDA_HFT1_ID, peer) { true })
+
+            guard.clear() // stop/start or profile change, same address
+            assertTrue(guard.protect(peer))
+            assertFalse(guard.disconnected(peer, received))
+            assertTrue(guard.protects(peer))
+        }
+    }
+
     @Test fun startupNeedsALockedPairedCarAndCoalescesRepeatedStarts() {
         val checks = CarProfilePolicy.StartupChecks()
         val cars = setOf("AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02")

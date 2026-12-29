@@ -1280,23 +1280,35 @@ object HyperCarRepo {
     internal val carWithInstrumentMapAllowed: Boolean get() = carWithHudNavigationAllowed &&
         carWithEntries.mapOwner(connectionAttemptId, sessionInstrumentMapEnabled) != null
 
+    internal val carWithHudMapAllowed: Boolean get() = sessionCarSource == "carwith" &&
+        carWithHudNavigationAllowed && carWithEntries.hudMapOwner(connectionAttemptId) != null
+
     // A single grant snapshot ties the broker to its revision, even on a rapid same-Binder regrant.
-    internal val instrumentMapAccess: CarWithEntryGate.MapAccess? get() {
+    internal val instrumentMapAccess get() = cachedMapAccess(hudOnly = false)
+    internal val mapObservationAccess get() = cachedMapAccess(hudOnly = !carWithInstrumentMapAllowed)
+    private fun mapAccessAllowed(hudOnly: Boolean) =
+        if (hudOnly) carWithHudMapAllowed && io.github.hypercar.core.CarWithInstrumentMap.hudWindowRequested
+        else carWithInstrumentMapAllowed
+
+    private fun cachedMapAccess(hudOnly: Boolean): CarWithEntryGate.MapAccess? {
         val attempt = connectionAttemptId
-        if (!carWithInstrumentMapAllowed) return null
+        if (!mapAccessAllowed(hudOnly)) return null
         val grant = ShizukuTools.currentGrant ?: return null
-        return carWithEntries.cachedMapAccess(attempt, true, grant.revision, grant.binder)
+        return carWithEntries.cachedMapAccess(attempt, true, grant.revision, grant.binder, hudOnly)
             ?.takeIf { grant === ShizukuTools.currentGrant }
     }
 
-    internal fun verifyInstrumentMapAccess(): CarWithEntryGate.MapAccess? {
+    internal fun verifyInstrumentMapAccess() = verifyMapAccess(hudOnly = false)
+    internal fun verifyMapObservationAccess() = verifyMapAccess(hudOnly = !carWithInstrumentMapAllowed)
+
+    private fun verifyMapAccess(hudOnly: Boolean): CarWithEntryGate.MapAccess? {
         val attempt = connectionAttemptId
-        if (!carWithInstrumentMapAllowed) return null
+        if (!mapAccessAllowed(hudOnly)) return null
         val grant = ShizukuTools.verifyGrant() ?: return null
-        val access = carWithEntries.mapAccess(attempt, carWithInstrumentMapAllowed, grant.revision) {
+        val access = carWithEntries.mapAccess(attempt, mapAccessAllowed(hudOnly), grant.revision, hudOnly) {
             grant.binder.takeIf { grant === ShizukuTools.currentGrant }
         }
-        return access?.takeIf { it === instrumentMapAccess }
+        return access?.takeIf { it === cachedMapAccess(hudOnly) }
     }
 
     private val mapBinding = java.util.concurrent.atomic.AtomicBoolean()
@@ -1306,21 +1318,21 @@ object HyperCarRepo {
 
     internal fun restoreMapService(access: CarWithEntryGate.MapAccess) {
         val app = appContext() ?: return
-        if (access !== instrumentMapAccess || !mapBinding.compareAndSet(false, true)) return
+        if (access !== mapObservationAccess || !mapBinding.compareAndSet(false, true)) return
         scope.launch {
             try {
-                if (access !== instrumentMapAccess || SpikeShell.mapServiceBinder != null) return@launch
+                if (access !== mapObservationAccess || SpikeShell.mapServiceBinder != null) return@launch
                 val start = android.os.SystemClock.elapsedRealtime()
                 val lane = mapRecovery.begin(access, start) ?: return@launch
                 log("CARWITH-MAP: grant=ready shell=missing bind=$lane")
                 val result = if (lane == MapShellRecovery.Lane.MAP) {
-                    SpikeShell.bindIsolatedMap(app, access.broker) { access === instrumentMapAccess }
+                    SpikeShell.bindIsolatedMap(app, access.broker) { access === mapObservationAccess }
                 } else {
                     // Recheck after taking the shared bind mutex. Never reprobe or detach a
                     // host just established by a call, projection or audio capture.
-                    SpikeShell.connect(app, mapOnly = true) { access === instrumentMapAccess && !SpikeShell.isConnected() }
+                    SpikeShell.connect(app, mapOnly = true) { access === mapObservationAccess && !SpikeShell.isConnected() }
                 }
-                if (access !== verifyInstrumentMapAccess()) return@launch
+                if (access !== verifyMapObservationAccess()) return@launch
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (SpikeShell.mapServiceBinder != null) {
                     mapRecovery.ready(access)
@@ -1907,7 +1919,8 @@ object HyperCarRepo {
             if (mac != null && PairingEvidence.receiverKey(mac) == null) {
                 return@withContext "无效的车机地址，未清除配对信息"
             }
-            stopStandbyListening() // RFCOMM callbacks must not recreate credentials during reset.
+            // Retire queued profile checks before deleting the evidence they used.
+            stopStandbyListening(standbyReady = false)
             runCatching {
                 if (mac == null) {
                     val summary = PairingReset.runAll(ctx, ::log)
@@ -3867,7 +3880,7 @@ object HyperCarRepo {
                 !paired && PairingEvidence.read(context.filesDir, address).receiverCredentialPresent)
         }.getOrDefault(false)
         private val probe = if (compatibility) BmwCaffProbe(attempt, inboundGraceMs = 8_000L)
-            else BmwCaffProbe(attempt, id85FirstPair = firstPair)
+            else BmwCaffProbe(attempt, id85FirstPair = firstPair, id85Reconnect = id85 && !firstPair)
         private var coordinatorBaseline = baseline
         private var job: Job? = null
 
@@ -3932,10 +3945,19 @@ object HyperCarRepo {
                             break
                         if (peer.bondState != BluetoothDevice.BOND_BONDED) break
                         val network = boundNetwork
+                        val proofRevision = advertiser.networkProofRevision()
                         val ctrlReady = network != null && ctrlAdvertiser === advertiser &&
                             peer.address.equals(wifiReceiverMac, ignoreCase = true) && advertiser.listeningOn(network)
+                        val knownNetwork = network?.takeIf { probe.id85Reconnect && ctrlReady }
                         coordinator.pollBmwProbe(probe, peer, since, ctrlReady, null, null, null) {
-                            waiting() && (!(compatibility || firstPair) || ctrlAllowsFallback())
+                            // Read the pending ACK last, even if ctrl became ready during SDP.
+                            // Avoid taking the advertiser monitor inside Bluetooth admission.
+                            waiting() && (!probe.id85Reconnect || carSelection == projectionTargetEpoch.captureCarSelection()) &&
+                                (knownNetwork == null || boundNetwork == knownNetwork &&
+                                    peer.address.equals(wifiReceiverMac, ignoreCase = true) &&
+                                    advertiser.isAdvertising && advertiser.hasNetworkProof(knownNetwork) &&
+                                    advertiser.networkProofRevision() == proofRevision) &&
+                                ctrlAllowsFallback()
                         }
                         delay(300)
                     }
@@ -8208,6 +8230,11 @@ object HyperCarRepo {
                                     "——本次不写「已配对」标记",
                             )
                         } else {
+                            // A standby RFCOMM can be admitted before the profile guard starts.
+                            // Protect that first ACL before publishing successful pairing to callbacks.
+                            if (headUnitProfile.id == HeadUnitProfiles.HONDA_HFT1_ID && !SettingsStore.isCarPaired(mac)) {
+                                CarProfileGuard.protectHondaFirstPair(mac, fromRecord = true)
+                            }
                             SettingsStore.markCarPaired(mac, carName, fallbackProfileId)
                             sessionPhoneIdentity?.takeIf { it.first == diagnosticId && it.second.equals(mac, true) &&
                                 it.second.equals(sessionReceiverMac, true) }?.let { (_, receiver, identity) ->
@@ -9474,20 +9501,15 @@ object HyperCarRepo {
                                         "蓝牙会话次数=${coordinator.sessionStartCount} 已收Wi-Fi凭据=${seen?.ssid != null}，保持广播与监听",
                                 )
                             }
-                        } else if (seen == null && coordinator.sessionStartCount == 0 && wifiReceiverMac == null) {
-                            log(
-                                "SESSION: 等待 iAP2 会话 ${waited}s（$acl）——" +
-                                    "请确认「Apple CarPlay」已为该设备启用，继续保持监听",
-                            )
+                        } else if (seen == null) {
+                            log(KnownWifiWaitCopy.missingEndpointProgress(
+                                waited, acl, coordinator.isSessionActive,
+                                KnownWifiWaitCopy.sessionsThisRound(coordinator.sessionStartCount, roundSessionBaseline),
+                            ))
                         } else {
                             log(
-                                if (seen == null) {
-                                    "SESSION: 仍在等车机端点（还没收到 0x5703/0x4301，已等 ${waited}s）" +
-                                        "——链路保持中，请在车机上点一次「Apple CarPlay/手机」"
-                                } else {
-                                    "SESSION: 仍在等车机地址（ssid=${seen.ssid ?: "-"} port=${seen.airPlayPort} " +
-                                        "ips=${seen.ipAddresses}，已等 ${waited}s）"
-                                },
+                                "SESSION: 仍在等车机地址（ssid=${seen.ssid ?: "-"} port=${seen.airPlayPort} " +
+                                    "ips=${seen.ipAddresses}，已等 ${waited}s）",
                             )
                         }
                     }
@@ -10241,6 +10263,7 @@ object HyperCarRepo {
         val config = org.json.JSONObject(SettingsStore.engineConfigJson("127.0.0.1", 0, deviceMac, "",
             receiverBluetoothMac = if (systemCarLife) wakePeer ?: SettingsStore.targetCarMac else null,
             carWithSource = true, headUnitProfile = headUnitProfile,
+            xiaomiCarWith = sessionCarSource == "carwith" && provider == CarWithSourceProvider.Xiaomi,
             systemCarLifeSource = systemCarLife, systemCarLifeCallAudio = sessionCallAudioEnabled,
             carPlusCallAudio = sessionCallAudioEnabled))
         val systemSelection = if (systemCarLife) systemCanvasSelection(diagnosticId, profile) else null

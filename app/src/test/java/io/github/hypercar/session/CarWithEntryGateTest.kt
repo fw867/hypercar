@@ -143,6 +143,50 @@ class CarWithEntryGateTest {
         assertNull(gate.mapOwner(12, enabled = true))
     }
 
+    @Test fun hudWindowCheckDoesNotAuthorizeInstrumentCaptureOrChangeThePinnedProvider() {
+        val gate = CarWithEntryGate {}
+        val broker = Any()
+        for (provider in listOf(CarWithSourceProvider.Oppo, CarWithSourceProvider.Xiaomi)) {
+            gate.begin(1, provider)
+            val hud = requireNotNull(gate.mapAccess(1, true, 7, hudOnly = true) { broker })
+            assertEquals(provider.packageName, hud.owner)
+            assertSame(hud, gate.cachedMapAccess(1, true, 7, broker, hudOnly = true))
+            assertSame(hud, gate.mapAccess(1, true, 7, hudOnly = true) { broker })
+            assertNull(gate.mapOwner(1, enabled = true))
+            assertNull(gate.cachedMapAccess(1, true, 7, broker))
+            assertNull(gate.mapAccess(1, true) { error("no type-111 grant") })
+            gate.retire(1)
+            assertNull(gate.hudMapOwner(1))
+        }
+        gate.begin(2, CarWithSourceProvider.Oppo, CarWithSourceProvider.Xiaomi.packageName)
+        assertNull(gate.mapAccess(2, true, hudOnly = true) { error("conflicting providers") })
+        gate.begin(3, CarWithSourceProvider.Xiaomi, "com.baidu.carlife.xiaomi", systemCarLife = true)
+        val video = requireNotNull(gate.mapAccess(3, true) { broker })
+        assertNull(gate.hudMapOwner(3))
+        assertNull(gate.mapAccess(3, true, hudOnly = true) { error("system CarLife+ keeps its own policy") })
+        assertSame(video, gate.cachedMapAccess(3, true, 0, broker))
+    }
+
+    @Test fun hudWindowProofRetiresOnRegrantAndLateObserverCannotReplaceNextAttempt() {
+        val gate = CarWithEntryGate {}
+        val broker = Any()
+        gate.begin(1, CarWithSourceProvider.Oppo)
+        val old = requireNotNull(gate.mapAccess(1, true, 1, hudOnly = true) { broker })
+        val fresh = gate.mapAccess(1, true, 2, hudOnly = true) { broker }
+        assertNotNull(fresh)
+        assertNotSame(old, fresh)
+        assertNull(gate.cachedMapAccess(1, true, 1, broker, hudOnly = true))
+        lateinit var next: CarWithEntryGate.MapAccess
+        assertNull(gate.mapAccess(1, true, 2, hudOnly = true) {
+            gate.begin(2, CarWithSourceProvider.Xiaomi, CarWithSourceProvider.Xiaomi.packageName)
+            next = requireNotNull(gate.mapAccess(2, true, 2) { broker })
+            broker
+        })
+        assertSame(next, gate.cachedMapAccess(2, true, 2, broker))
+        assertSame(next, gate.mapAccess(2, true, 2, hudOnly = true) { broker })
+        assertEquals(CarWithSourceProvider.Xiaomi.packageName, next.owner)
+    }
+
     @Test fun lossDuringNegotiationCannotRestoreAnEarlierMapGrant() {
         val gate = CarWithEntryGate {}
         val broker = Any()

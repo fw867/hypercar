@@ -12,6 +12,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.session.PairingEvidence
 import io.github.hypercar.settings.SettingsStore
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -46,7 +48,8 @@ object CarProfileGuard {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val generation = AtomicLong()
     private val startupChecks = CarProfilePolicy.StartupChecks()
-    private var guardProfile: String? = null
+    private val hondaAudio = CarProfilePolicy.HondaAudio()
+    @Volatile private var guardProfile: String? = null
     @Volatile private var freshCarAddress: String? = null
 
     @Volatile
@@ -57,7 +60,7 @@ object CarProfileGuard {
     var enabled: Boolean = false
         private set
 
-    private var receiver: BroadcastReceiver? = null
+    @Volatile private var receiver: BroadcastReceiver? = null
     private var appContext: Context? = null
     private var logSink: ((String) -> Unit)? = null
     @Volatile private var preserveAudio: () -> Boolean = { false }
@@ -83,6 +86,31 @@ object CarProfileGuard {
         generation.incrementAndGet()
     }
 
+    internal fun protectHondaFirstPair(
+        address: String,
+        fromRecord: Boolean = false,
+        epoch: Long? = null,
+    ) = BtProfiles.dropGate.admit {
+        if (!enabled || guardProfile != HeadUnitProfiles.HONDA_HFT1_ID) return@admit
+        if (epoch != null && epoch != generation.get()) return@admit
+        // The accepted socket may precede the ACL hint for an automatically selected car.
+        if (SettingsStore.targetCarMac?.equals(address, true) == false) return@admit
+        if (!hondaAudio.protect(address, fromRecord)) return@admit
+        generation.incrementAndGet()
+        lastEnforceAt.remove(address.uppercase())
+    }
+
+    internal fun protectsHondaAudio(address: String) = hondaAudio.protects(address)
+
+    private fun hondaDisconnected(address: String, lifetime: Any) = BtProfiles.dropGate.admit {
+        if (!enabled || guardProfile != HeadUnitProfiles.HONDA_HFT1_ID) return@admit
+        val target = address.equals(knownCar(), true)
+        if (!target && !hondaAudio.protects(address)) return@admit
+        if (!hondaAudio.disconnected(address, lifetime) || !target) return@admit
+        generation.incrementAndGet()
+        lastEnforceAt.remove(address.uppercase())
+    }
+
     /** The same MAC can reconnect before the previous ACL's delayed media check. */
     @Synchronized internal fun onCorsairDisconnected(address: String) {
         if (!enabled || !keepCallAudio || !address.equals(knownCar(), ignoreCase = true)) return
@@ -102,6 +130,7 @@ object CarProfileGuard {
             preserveAudio = preserve
             if (guardProfile != profileId || this.keepCallAudio != keepCallAudio) {
                 guardProfile = profileId
+                hondaAudio.clear()
                 generation.incrementAndGet()
                 lastEnforceAt.clear()
                 this.keepCallAudio = keepCallAudio
@@ -117,16 +146,22 @@ object CarProfileGuard {
         fun log(msg: String) = logSink?.invoke(msg)
         val r = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
+                val lifetime = hondaAudio.lifetime
+                val epoch = generation.get()
+                if (this !== receiver) return
                 val action = intent?.action ?: return
+                if (action == BluetoothDevice.ACTION_ACL_DISCONNECTED && guardProfile != HeadUnitProfiles.HONDA_HFT1_ID) return
                 @Suppress("DEPRECATION")
                 val device: BluetoothDevice? =
                     intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                 if (device == null) return
                 val address = runCatching { device.address }.getOrNull() ?: return
-                if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                if (action == BluetoothDevice.ACTION_ACL_CONNECTED || action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
                     val transport = intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
                     val type = try { device.type } catch (_: SecurityException) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
-                    if (CarAclPolicy.isClassicCarLink(transport, type)) onCarConnected(app, device, address)
+                    if (!CarAclPolicy.isClassicCarLink(transport, type)) return
+                    if (action == BluetoothDevice.ACTION_ACL_CONNECTED) onCarConnected(app, device, address, epoch)
+                    else hondaDisconnected(address, lifetime)
                     return
                 }
                 if (action != BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED &&
@@ -139,6 +174,7 @@ object CarProfileGuard {
                     context = app,
                     device = device,
                     address = address,
+                    epoch = epoch,
                     reason = if (action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED) "HFP 已连接" else "A2DP 已连接",
                 )
             }
@@ -147,6 +183,7 @@ object CarProfileGuard {
             addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
             addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
         }
         // Bluetooth 来自独立高权限 UID；NOT_EXPORTED 会漏收该进程的广播。
         // 仅订阅系统保护的蓝牙 action，并继续校验经典传输和目标地址。
@@ -174,7 +211,7 @@ object CarProfileGuard {
         worker.execute {
             fun current() = enabled && epoch == generation.get() && address.equals(knownCar(), true) &&
                 SettingsStore.isCarPaired(address) && !preserveAudio()
-            if (!current() || !io.github.hypercar.session.PairingEvidence.read(app.filesDir, address).mayDropProfiles)
+            if (!current() || !PairingEvidence.read(app.filesDir, address).mayDropProfiles)
                 return@execute
             val device = runCatching {
                 app.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter
@@ -184,7 +221,7 @@ object CarProfileGuard {
             val profiles = BtProfiles.connectedNames(app, address)
                 .filterNot { keepCallAudio && it == BtProfiles.CALL_AUDIO_NAME }
             if (profiles.isEmpty() || !current()) return@execute
-            enforce(app, device, address, "启动时已连接", epoch)
+            enforce(app, device, address, "启动时已连接", epoch, startup = true)
         }
     }
 
@@ -193,6 +230,7 @@ object CarProfileGuard {
         // with the final per-profile disconnect, never with proxy acquisition or polling.
         BtProfiles.dropGate.admit {
             enabled = false
+            hondaAudio.clear()
             freshCarAddress = null
             generation.incrementAndGet()
             preserveAudio = { false }
@@ -208,12 +246,19 @@ object CarProfileGuard {
     }
 
     /** 独立于自动唤醒入口：手动连接关闭 autoConnect 时也接收 ACL。 */
-    fun onCarConnected(context: Context, device: BluetoothDevice, address: String) {
-        val epoch = generation.get()
-        if (!enabled || preserveAudio() || !address.equals(knownCar(), ignoreCase = true)) return
-        enforce(context, device, address, "ACL 连上（立即）")
+    fun onCarConnected(context: Context, device: BluetoothDevice, address: String) =
+        onCarConnected(context, device, address, generation.get())
+
+    private fun onCarConnected(context: Context, device: BluetoothDevice, address: String, epoch: Long) {
+        if (!enabled || epoch != generation.get() || preserveAudio() || !address.equals(knownCar(), ignoreCase = true)) return
+        // Do not schedule a delayed check for a car that was unpaired at the ACL edge.
+        if (!hondaAudio.allows(guardProfile, address, SettingsStore::isCarPaired)) {
+            protectHondaFirstPair(address, epoch = epoch)
+            return
+        }
+        enforce(context, device, address, "ACL 连上（立即）", epoch)
         mainHandler.postDelayed({
-            if (epoch == generation.get()) enforce(context, device, address, "ACL 连上 +4s 复查")
+            enforce(context, device, address, "ACL 连上 +4s 复查", epoch)
         }, 4_000)
     }
 
@@ -221,30 +266,46 @@ object CarProfileGuard {
      * 立刻断一次该车机的 HFP/A2DP（后台线程；内部有 [CarProfilePolicy.MIN_INTERVAL_MILLIS] 节流）。
      * @return true = 本次已排队；停止/目标切换后排队任务会放弃
      */
-    @Synchronized fun enforce(
+    @Synchronized private fun enforce(
         context: Context,
         device: BluetoothDevice,
         address: String,
         reason: String,
-        startupEpoch: Long? = null,
+        epoch: Long,
+        startup: Boolean = false,
     ): Boolean {
+        if (!enabled || generation.get() != epoch) return false
         val target = knownCar()
         val now = SystemClock.elapsedRealtime()
-        val last = lastEnforceAt[address.uppercase()] ?: 0L
+        val key = address.uppercase()
+        val last = lastEnforceAt[key] ?: 0L
         if (!CarProfilePolicy.shouldEnforce(target, address, now, last)) {
             // 目标不匹配 / 节流中：静默（节流命中时最多记一行，避免刷屏）
             return false
         }
-        val epoch = generation.get()
-        if (startupEpoch != null && startupEpoch != epoch) return false
-        if (!enabled || preserveAudio()) return false
-        lastEnforceAt[address.uppercase()] = now
         val keepCall = keepCallAudio
+        val profile = guardProfile
+        fun allowed() = enabled && epoch == generation.get() && keepCall == keepCallAudio &&
+            address.equals(knownCar(), ignoreCase = true) && !preserveAudio() &&
+            (!startup || SettingsStore.isCarPaired(address)) &&
+            hondaAudio.allows(profile, address, SettingsStore::isCarPaired)
+        if (!allowed()) return false
+        lastEnforceAt[key] = now
+        // A retired callback must not consume the next ACL's immediate check.
+        if (epoch != generation.get()) {
+            lastEnforceAt.remove(key, now)
+            return false
+        }
         worker.execute {
-            fun allowed() = enabled && epoch == generation.get() && keepCall == keepCallAudio &&
-                address.equals(knownCar(), ignoreCase = true) && !preserveAudio() &&
-                (startupEpoch == null || SettingsStore.isCarPaired(address))
             if (!allowed()) return@execute
+            // Keep disk IO outside dropGate and off the ACL broadcast thread.
+            val mayDrop = profile != HeadUnitProfiles.HONDA_HFT1_ID ||
+                PairingEvidence.read(context.filesDir, address).mayDropProfiles
+            if (!allowed()) return@execute
+            if (!mayDrop) {
+                logSink?.invoke("BT-GUARD: $reason → 本田首配或缺少本车凭证，保留 HFP/A2DP")
+                return@execute
+            }
             fun withoutCallAudio(names: List<String>) =
                 if (keepCall) names.filterNot { it == BtProfiles.CALL_AUDIO_NAME } else names
             val before = withoutCallAudio(BtProfiles.connectedNames(context, address))

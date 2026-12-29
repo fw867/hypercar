@@ -3,6 +3,7 @@ package io.github.hypercar.iap2
 import io.github.hypercar.navigation.HudSignal
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.NavigationLane
+import io.github.hypercar.navigation.ProjectedHudSource
 import io.github.hypercar.navigation.UpcomingNavigationManeuver
 import java.math.BigDecimal
 import java.util.BitSet
@@ -174,7 +175,8 @@ internal class RouteGuidanceSession(
 
     private data class Guidance(val state: Int, val source: String, val routeGeneration: Long?,
                                 val maneuver: Int?, val road: String, val nextRoad: String,
-                                val generatedTurnLabel: Int?, val sourceInstruction: String?, val autoSequence: Int?) {
+                                val generatedTurnLabel: Int?, val sourceInstruction: String?, val autoSequence: Int?,
+                                val projected: ProjectedHudSource?) {
         val active: Boolean get() = state == 1 || state == 5
     }
 
@@ -183,7 +185,8 @@ internal class RouteGuidanceSession(
             // A generated instruction has a stable turn label. Free-form map instructions can
             // carry a real change of maneuver even when the other fields stay the same.
             Guidance(turn.state, turn.sourceName, turn.routeGeneration, turn.maneuver, turn.currentRoad, turn.nextRoad,
-                turn.generatedTurnLabel, if (turn.generatedTurnLabel == null) turn.instruction else null, turn.autoManeuverSequence)
+                turn.generatedTurnLabel, if (turn.generatedTurnLabel == null) turn.instruction else null,
+                turn.autoManeuverSequence, turn.projectedHudSource)
         }
 
     private fun waitingForTrip(cue: NavigationCue?): Boolean = cue?.state == 1 &&
@@ -286,7 +289,9 @@ internal class RouteGuidanceSession(
             // the phone must replace the previous arrow immediately, even on the same road.
             val autoTurnChanged = previousGuidance?.autoSequence != currentGuidance?.autoSequence ||
                 currentGuidance?.autoSequence != null && currentGuidance.routeGeneration != previousGuidance?.routeGeneration
-            if (newCarLifeTurn || autoTurnChanged || previousGuidance?.active == true &&
+            val projectedChanged = currentGuidance?.projected != null &&
+                currentGuidance.projected != previousGuidance?.projected
+            if (newCarLifeTurn || autoTurnChanged || projectedChanged || previousGuidance?.active == true &&
                 (currentGuidance?.active != true || currentGuidance.state == 5 && previousGuidance.state != 5)) nextUpdate = 0
             guidanceVersion++
             guidance = currentGuidance
@@ -622,7 +627,11 @@ internal class RouteGuidanceSession(
                     cache.active = true
                 }
             }) else null
-            add(0x5201, concat(*fields.toTypedArray()), referencesLanes = laneGroups != null, requiredTrip = trip,
+            // A queued projected withdrawal is stale if the same turn regained lanes
+            // before byte one. Check the empty source too, without requiring a grant.
+            val withdrawsProjectedLanes = current?.projectedHudSource != null &&
+                source == null && component in publishedLaneGuidance
+            add(0x5201, concat(*fields.toTypedArray()), referencesLanes = laneGroups != null || withdrawsProjectedLanes, requiredTrip = trip,
                 supplemental = replayStatus, laneCurrent = laneReferencesCurrent,
                 checksPreview = acceptsPreview(component),
                 retainHudFieldsOnRetirement = retainTrip) {

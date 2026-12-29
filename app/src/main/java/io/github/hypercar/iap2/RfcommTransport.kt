@@ -78,7 +78,10 @@ internal class RfcommTransport<S : Closeable>(
 
     private enum class End { STOPPING, LOCAL, IO }
     private enum class GuardedAdmission { ADMITTED, READ_PENDING, REVOKED }
-    private data class IoState(val end: End? = null, val writeCommitted: Boolean = false, val readPending: Boolean = false)
+    private data class IoState(
+        val end: End? = null, val writeCommitted: Boolean = false, val readPending: Boolean = false,
+        val failure: String? = null,
+    )
     private val io = AtomicReference(IoState())
 
     // A paired receiver can complete the handshake before it wakes the app.
@@ -149,6 +152,7 @@ internal class RfcommTransport<S : Closeable>(
     private var completedSynchronization = 0L
     val isCancelled: Boolean get() = io.get().end == End.LOCAL
     val endedByIo: Boolean get() = io.get().end == End.IO
+    val ioFailure: String? get() = io.get().failure
     val localStopRequested: Boolean get() = when (io.get().end) {
         End.STOPPING, End.LOCAL -> true
         else -> false
@@ -433,10 +437,14 @@ internal class RfcommTransport<S : Closeable>(
 
     private fun finishWrite() { io.updateAndGet { it.copy(writeCommitted = false) } }
 
-    fun endIo() {
+    fun endIo() = finishIo(null)
+
+    // Publish the first failure together with End.IO. Socket.close() may still
+    // be blocked when the handshake worker reaches its deadline.
+    fun finishIo(error: Throwable?) {
         io.updateAndGet { state ->
             when (state.end) {
-                null -> state.copy(end = End.IO)
+                null -> state.copy(end = End.IO, failure = error?.message)
                 End.STOPPING -> state.copy(end = End.LOCAL)
                 else -> state
             }
@@ -465,7 +473,7 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     fun readFailed(error: Throwable, finishChannel: (Throwable) -> Unit) {
-        endIo() // The writer may hold the channel lock until this socket is closed.
+        finishIo(error) // The writer may hold the channel lock until this socket is closed.
         finishChannel(error)
     }
 

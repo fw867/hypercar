@@ -51,6 +51,7 @@ struct Feed {
     codec: Option<VideoCodec>, size: Option<(u32,u32)>, source_fps: Option<u32>,
     formats: [Option<CarLifeEvent>;3], handshake: bool,
     navigation: Arc<Mutex<NavigationCache>>,
+    xiaomi_carwith: bool,
     pending_media: Option<(Instant, CarLifeEvent)>,
     // Lane numbers increase across reconnects. 3 = initialized, waiting for audible MEDIA.
     playback: (u64, u8),
@@ -70,11 +71,16 @@ impl Feed {
     }
     fn playback_state(&mut self, lane: u64, state: u8) {
         if lane < self.playback.0 { return; }
-        // Metadata belongs to CMD, which may already have published the next song.
-        // Replacement INIT (3) resets playback readiness, not the CMD session.
-        if state == 3 && self.playback == (lane, 1) { return; }
         if state != 0 && self.playback == (lane, state) { return; }
-        if state == 0 { self.pending_media = None; }
+        // attach() replays the latest MEDIA state before any undelivered CMD. On Xiaomi,
+        // don't let RESUME or a replacement stream confirm an earlier song and its JPEG.
+        // A CMD before the first INIT or after PAUSE can still describe the next song.
+        let replacement = (lane != self.playback.0 && self.playback.1 != 0) ||
+            (state == 3 && matches!(self.playback.1, 1 | 2));
+        if state == 0 || (self.xiaomi_carwith && (state == 2 || replacement)) {
+            self.pending_media = None;
+        }
+        if state == 3 && self.playback == (lane, 1) { return; }
         self.playback = (lane, state);
         if let Some(tx) = &self.target {
             let _ = tx.send((CarLifeEvent::NowPlayingStatus(state), FrameOrigin::Live));
@@ -366,7 +372,10 @@ fn prepare_source(
     let (hub,mut events)=CarLifeHub::connect(config,"127.0.0.1".into(),stop.clone(),Some(display.clone()),
         reopen)?;
     let hub=Arc::new(hub);
-    let feed=Arc::new(Mutex::new(Feed { hub: Arc::downgrade(&hub), ..Feed::default() }));let sink=feed.clone();
+    let feed = Arc::new(Mutex::new(Feed {
+        hub: Arc::downgrade(&hub), xiaomi_carwith: cfg.xiaomi_carwith && !system, ..Feed::default()
+    }));
+    let sink = feed.clone();
     let task=tokio::spawn(async move {while let Some(event)=events.recv().await {sink.lock().receive(event);}});
     slot.current=Some(Prepared{system,owner,hub,feed,display,microphone,vehicle_gps,theme,source_budget,stop,task});
     drop(slot);
@@ -536,6 +545,44 @@ mod tests {
         assert!(rx.try_recv().is_err());
         feed.receive(signal(9, 3));
         assert!(matches!(rx.try_recv(), Ok((CarLifeEvent::NowPlayingStatus(3), _))));
+    }
+
+    #[test]
+    fn only_xiaomi_drops_undelivered_songs_on_pause_or_replacement_stream() {
+        for xiaomi_carwith in [true, false] {
+            for (lane, state) in [(7, 2), (7, 3), (8, 3), (8, 1)] {
+                let mut feed = Feed { xiaomi_carwith, ..Feed::default() };
+                feed.playback_state(7, 1);
+                drop(feed.attach());
+                feed.receive(CarLifeEvent::MediaInfo("old".into(), Some(vec![1])));
+                feed.playback_state(lane, state);
+                feed.playback_state(lane, 1);
+                let mut rx = feed.attach();
+                let replayed = std::iter::from_fn(|| rx.try_recv().ok())
+                    .any(|(event, _)| matches!(event, CarLifeEvent::MediaInfo(..)));
+                assert_eq!(replayed, !xiaomi_carwith);
+            }
+        }
+    }
+
+    #[test]
+    fn xiaomi_keeps_a_fresh_cmd_before_startup_init_or_after_pause() {
+        for paused in [false, true] {
+            let mut feed = Feed { xiaomi_carwith: true, ..Feed::default() };
+            if paused {
+                feed.playback_state(7, 1);
+                feed.receive(CarLifeEvent::MediaInfo("old".into(), Some(vec![1])));
+                feed.playback_state(7, 2);
+            }
+            feed.receive(CarLifeEvent::MediaInfo("new".into(), Some(vec![2])));
+            if !paused { feed.playback_state(7, 3); }
+            feed.playback_state(7, 1);
+            let mut rx = feed.attach();
+            let songs = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|(event, _)| match event {
+                CarLifeEvent::MediaInfo(name, art) => Some((name, art)), _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(songs, vec![("new".to_owned(), Some(vec![2]))]);
+        }
     }
 
     #[test]

@@ -8,6 +8,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KnownWifiWaitCopyTest {
+    @Test fun aClosedRfcommSessionDoesNotKeepTheEndpointWaitMarkedActive() {
+        fun progress(count: Int, active: Boolean) = KnownWifiWaitCopy.missingEndpointProgress(
+            94, "acl", active, KnownWifiWaitCopy.sessionsThisRound(count, 5),
+        )
+        assertTrue(progress(5, false).contains("等待 iAP2 会话"))
+        assertTrue(progress(6, false).contains("当前会话已结束"))
+        assertTrue(progress(7, true).contains("会话进行中"))
+    }
+
     @Test fun firstPairHintOnlyReplacesGenericWaitAndClearsWhenProgressResumes() {
         val waiting = "等待车机开启 CarPlay"
         val hint = KnownWifiWaitCopy.bmwPairingStep(waiting, true)

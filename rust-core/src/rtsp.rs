@@ -197,6 +197,7 @@ fn parse_rtsp_messages_with<T>(buf: &mut Vec<u8>, mut collect: impl FnMut(RtspMe
         let mut lines = head_text.split("\r\n");
         let first_line = lines.next().unwrap_or("").trim().to_string();
         let mut headers: HashMap<String, String> = HashMap::new();
+        let mut conflicting_cseq = false;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
@@ -205,6 +206,8 @@ fn parse_rtsp_messages_with<T>(buf: &mut Vec<u8>, mut collect: impl FnMut(RtspMe
                     if let Some(previous) = headers.get(&key) {
                         if previous != &value { return Err("RTSP conflicting Content-Length".into()); }
                     }
+                } else if key == "cseq" && headers.get(&key).is_some_and(|previous| previous != &value) {
+                    conflicting_cseq = true;
                 }
                 headers.insert(key, value);
             }
@@ -222,7 +225,7 @@ fn parse_rtsp_messages_with<T>(buf: &mut Vec<u8>, mut collect: impl FnMut(RtspMe
             break;
         }
         let body = buf[head_end + 4..total].to_vec();
-        let message = RtspMessage {
+        let mut message = RtspMessage {
             received_at: std::time::Instant::now(),
             response_order: 0,
             hid_screen_grant: None, screen_reset: None,
@@ -231,6 +234,9 @@ fn parse_rtsp_messages_with<T>(buf: &mut Vec<u8>, mut collect: impl FnMut(RtspMe
             headers,
             body,
         };
+        // A late reply with two different CSeq values cannot be attributed to
+        // either request. Keep framing and leave both transactions untouched.
+        if conflicting_cseq && message.is_response() { message.headers.remove("cseq"); }
         messages.push(collect(message, &buf[..head_end + 4]));
         buf.drain(..total);
     }
@@ -874,7 +880,7 @@ pub(crate) enum FeedbackFailure { Timeout, Rejected, EmptyServerError }
 pub(crate) enum InstrumentSetupKind { Probe, Selected, SelectedWithGrace }
 
 enum RequestPurpose<'a> {
-    Ordinary, SessionSetup, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
+    Ordinary, SessionSetup, NbtTunnel, FeedbackRetry(FeedbackFailure), BluetoothHandoff,
     ModeFeedback(&'a Mutex<crate::modes::Modes>, Option<&'static str>, Option<ModeWriteCondition<'a>>),
     AudiMib3Release,
     InstrumentSetup(InstrumentSetupKind, &'a DeferredReply, ReplyCancellation<'a>), NavigationDuck(&'a DeferredReply),
@@ -912,6 +918,9 @@ struct SessionHeader {
 
 impl SessionHeader {
     fn observe_response(&self, msg: &RtspMessage, cseq: i32, pending: Option<&PendingReply>, trace_id: u64) {
+        // Data-stream acceptance is checked by the tunnel owner after this
+        // reader delivers the reply. It cannot rename the live media session.
+        if pending.is_some_and(|reply| reply.isolated_session) { return; }
         let mbux = self.mbux.load(Ordering::Relaxed);
         if !mbux && !pending.is_some_and(|reply| reply.is_setup) { return; }
 
@@ -1560,6 +1569,13 @@ impl RtspChannel {
             timeout, None, RequestPurpose::Ordinary, check).await
     }
 
+    pub(crate) async fn request_iap_tunnel(&self, method: &str, body: &[u8], nbt: bool, check: CheckedWrite<'_>)
+        -> Result<RtspMessage, RequestError> {
+        let purpose = if nbt { RequestPurpose::NbtTunnel } else { RequestPurpose::Ordinary };
+        self.request_resolved(method, self.absolute_session_uri().unwrap_or("/"), body,
+            "application/x-apple-binary-plist", &[], Duration::from_secs(2), None, purpose, Some(check)).await
+    }
+
     pub(crate) async fn send_mode_feedback(&self, modes: &Mutex<crate::modes::Modes>, body: &[u8]) -> Result<RtspMessage, String> {
         self.send_live_modes(modes, body, Duration::from_secs(3), None).await
     }
@@ -1857,7 +1873,11 @@ impl RtspChannel {
         let bluetooth_handoff = matches!(purpose, RequestPurpose::BluetoothHandoff);
 
         {
-            self.pending.lock().insert(cseq, PendingReply { tx, trace_head: id9_kind.is_some(), is_setup: method == "SETUP", idc23_trace: idc23_trace.cloned(), idc23_queue: queue.cloned() });
+            let isolated_session = matches!(purpose, RequestPurpose::NbtTunnel);
+            self.pending.lock().insert(cseq, PendingReply {
+                tx, trace_head: id9_kind.is_some(), is_setup: method == "SETUP" && !isolated_session,
+                isolated_session, idc23_trace: idc23_trace.cloned(), idc23_queue: queue.cloned(),
+            });
             // Only probe diagnostics survive retirement of their reply waiter.
             if matches!(purpose, RequestPurpose::InstrumentSetup(InstrumentSetupKind::Probe, ..)) {
                 let mut replies = self.session_end.probe_setup_replies.lock();
@@ -2309,6 +2329,7 @@ struct PendingReply {
     tx: oneshot::Sender<(RtspMessage, Option<Vec<u8>>)>,
     trace_head: bool,
     is_setup: bool,
+    isolated_session: bool,
     idc23_trace: Option<Arc<idc23_trace::Request>>,
     idc23_queue: Option<Arc<idc23_trace::Queue>>,
 }
@@ -2503,7 +2524,7 @@ async fn read_messages<'a>(
 
         // 2) 切出完整 RTSP 消息并派发
         let messages = match parse_rtsp_messages_with(stream, |message, head| {
-            let capture = message.is_response() && message.cseq().is_some_and(|cseq| {
+            let capture = message.is_response() && !(100..200).contains(&message.status()) && message.cseq().is_some_and(|cseq| {
                 let pending = pending.lock();
                 pending.get(&cseq).is_some_and(|request| {
                     if request.is_setup && message.status() == 200 && session_end.aibox_startup.get().is_some() {
@@ -2536,6 +2557,9 @@ async fn read_messages<'a>(
         let mut responses = Vec::new();
         for (mut msg, raw_head, head_len, command, mode_change) in messages {
             if msg.is_response() {
+                // Interim replies do not retire the waiter for the final SETUP
+                // or TEARDOWN result, or change the live Session header.
+                if (100..200).contains(&msg.status()) { continue; }
                 response_order += 1;
                 msg.response_order = response_order;
                 if let Some(c) = msg.cseq() {

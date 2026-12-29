@@ -108,7 +108,10 @@ internal class BmwCaffProbe(
     val attempt: Long,
     val inboundGraceMs: Long = NORMAL_GRACE_MS,
     val id85FirstPair: Boolean = false,
+    val id85Reconnect: Boolean = false,
 ) {
+    val id85Dial get() = id85FirstPair || id85Reconnect
+
     companion object {
         const val NORMAL_GRACE_MS = 3_000L
         const val CTRL_GRACE_MS = 15_000L
@@ -138,9 +141,11 @@ internal class BmwCaffProbe(
         private set
     @Volatile var cancelled = false
         private set
+    @Volatile var dialTimedOut = false
+        private set
     private var closePending: (() -> Unit)? = null
     private var advertised = false
-    private enum class Dial { READY, CONNECTING, CONNECTED }
+    private enum class Dial { READY, CONNECTING, VERIFYING, CONNECTED }
     private var dial = Dial.READY
     private var uuidQuery: Id85UuidQuery? = null
     private var ctrlReadyLast = false
@@ -172,6 +177,7 @@ internal class BmwCaffProbe(
         compatibility: Boolean,
         current: () -> Boolean,
         cached: () -> Boolean,
+        id85KnownWifi: Boolean = false,
         nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
         confirmOnline: () -> Boolean = { true },
         onQuickAbsent: (Long) -> Unit = {},
@@ -191,7 +197,7 @@ internal class BmwCaffProbe(
         if (!compatibility && cached()) {
             return Service(if (active()) "present" else "cancelled", "uuid-cache")
         }
-        if (id85FirstPair && !active()) return Service("cancelled", "none")
+        if (id85Dial && !active()) return Service("cancelled", "none")
         val canConfirm = id85FirstPair && !id6 && !compatibility
         val started = if (canConfirm) nowMs() else 0L
         val result = fetch(if (id6Fallback) ID6_SDP_MS else DEFAULT_SDP_MS)
@@ -208,9 +214,13 @@ internal class BmwCaffProbe(
             val confirmed = fetch(DEFAULT_SDP_MS)
             return Service(if (active()) confirmed else "cancelled", "confirmation-fetch")
         }
-        // A late platform cache update may outlive ACTION_UUID. Never override an explicit absence.
-        if (id6Fallback && result == "timeout" && cached()) {
-            return Service(if (active()) "present" else "cancelled", "uuid-cache-after-timeout")
+        // Some stacks populate the target's cache without delivering ACTION_UUID in time.
+        // First-pair queries already check it in await(). Never replace an explicit absence.
+        val recheck = id6Fallback || (id85Reconnect && id85KnownWifi && !id6 && !compatibility)
+        if (recheck && result == "timeout") {
+            val hit = cached()
+            if (!active()) return Service("cancelled", "uuid-cache-after-timeout")
+            if (hit) return Service("present", "uuid-cache-after-timeout")
         }
         return Service(result, "uuid-fetch")
     }
@@ -261,9 +271,9 @@ internal class BmwCaffProbe(
     }
 
     /** Reserve once, then sample inbound/ctrl after any lock contention, immediately before connect. */
-    fun connectFirstPair(stillWaiting: () -> Boolean, connect: () -> Unit): Boolean {
+    fun connectId85(stillWaiting: () -> Boolean, connect: () -> Unit): Boolean {
         synchronized(this) {
-            if (!id85FirstPair || finished || closePending == null || dial != Dial.READY) return false
+            if (!id85Dial || finished || closePending == null || dial != Dial.READY) return false
             dial = Dial.CONNECTING
         }
         // Neither checking the target nor blocking on Bluetooth may hold up cancellation.
@@ -274,13 +284,38 @@ internal class BmwCaffProbe(
         connect()
         synchronized(this) {
             if (finished) return false
+            dial = Dial.VERIFYING
+        }
+        // A ctrl request can still be writing its 200 response when connect returns.
+        // Its asynchronous publication/cancellation need not have reached us yet.
+        if (finished || !stillWaiting()) {
+            cancel()
+            return false
+        }
+        synchronized(this) {
+            if (finished) return false
             dial = Dial.CONNECTED
             return true
         }
     }
 
-    @Synchronized fun promote(): Boolean {
-        if (finished || closePending == null || (id85FirstPair && dial != Dial.CONNECTED)) return false
+    /** A queued connect timer no longer owns a socket that returned from connect(). */
+    @Synchronized fun expireDial(): Boolean {
+        if (finished || (id85Dial && (dial == Dial.VERIFYING || dial == Dial.CONNECTED))) return false
+        // Closing the socket can wake the connect worker immediately.
+        dialTimedOut = true
+        cancel()
+        return true
+    }
+
+    @Synchronized fun promote(id85Waiting: () -> Boolean = { true }): Boolean {
+        if (finished || closePending == null || (id85Dial && dial != Dial.CONNECTED)) return false
+        // The accept thread publishes its arrival before taking the admission lock.
+        // An invitation may also be waiting for its 200 response, not yet published.
+        if (id85Dial && (!id85Waiting() || finished)) {
+            cancel()
+            return false
+        }
         closePending = null
         finished = true
         return true
@@ -293,6 +328,35 @@ internal class BmwCaffProbe(
         uuidQuery?.close()
         closePending?.invoke()
         closePending = null
+    }
+}
+
+/** The listener can outlive a probe. A timeout or a successful inbound handoff
+ * must not make an older accept eligible to replace the new session. */
+internal class Id85InboundGuard(private val currentAttempt: () -> Long = { 0L }) {
+    @Volatile private var latestAttempt = 0L
+    @Volatile private var lastPrimaryAt = 0L
+
+    // Writers hold the Bluetooth admission lock. Readers include the accept thread.
+    fun dialing(probe: BmwCaffProbe) {
+        if (probe.id85Dial && probe.attempted) latestAttempt = maxOf(latestAttempt, probe.attempt)
+    }
+
+    fun admitted(arrival: RfcommStamp, admitted: RfcommStamp, primary: Boolean) {
+        if (latestAttempt == 0L) return
+        // An inbound-only reconnect never polls another DIAL. Remember it even
+        // when the published attempt returns to zero during standby.
+        latestAttempt = maxOf(latestAttempt, arrival.attempt, admitted.attempt)
+        if (primary) lastPrimaryAt = maxOf(lastPrimaryAt, arrival.uptime)
+    }
+
+    fun stale(arrival: RfcommStamp): Boolean {
+        val floor = latestAttempt
+        if (floor == 0L) return false
+        // A standby accept can wake a new attempt, but cannot displace a
+        // primary inbound that was accepted later and already took ownership.
+        if (arrival.uptime < lastPrimaryAt) return true
+        return arrival.attempt > 0L && (arrival.attempt < floor || arrival.attempt < currentAttempt())
     }
 }
 

@@ -1,5 +1,6 @@
 package io.github.hypercar.bluetooth
 
+import io.github.hypercar.headunit.HeadUnitProfiles
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -67,6 +68,44 @@ internal class ProfileDropGate {
  * 两次 iAP2 都没被打开；成功那次（11:07:16）没有 HFP 先行。
  */
 object CarProfilePolicy {
+    // #586: /info can persist a credential before RECORD. A callback from this
+    // ACL must not become eligible just because first pairing has progressed.
+    internal class HondaAudio {
+        // Mutations are serialized with the final profile disconnect by dropGate.
+        @Volatile private var firstPairPeer: String? = null
+        private var disconnectedPeer: String? = null
+        // Admission invalidates pending profile drops, but not a disconnect
+        // already being decoded by the same receiver and profile.
+        @Volatile var lifetime = Any()
+            private set
+
+        fun protect(address: String, fromRecord: Boolean = false): Boolean {
+            // RECORD runs over Wi-Fi and may arrive after the original ACL has gone away.
+            if (protects(address) || fromRecord && address.equals(disconnectedPeer, true)) return false
+            firstPairPeer = address
+            disconnectedPeer = null
+            return true
+        }
+        fun protects(address: String) = address.equals(firstPairPeer, ignoreCase = true)
+        fun disconnected(address: String, observedLifetime: Any): Boolean {
+            if (observedLifetime !== lifetime) return false
+            if (protects(address)) firstPairPeer = null
+            disconnectedPeer = address
+            return true
+        }
+        fun clear() {
+            firstPairPeer = null
+            disconnectedPeer = null
+            lifetime = Any()
+        }
+
+        fun allows(profileId: String?, address: String, paired: (String) -> Boolean): Boolean =
+            profileId != HeadUnitProfiles.HONDA_HFT1_ID || (!protects(address) && paired(address))
+    }
+
+    internal fun confirmedForDrop(profileId: String?, credentials: Boolean, paired: () -> Boolean): Boolean =
+        credentials && (profileId != HeadUnitProfiles.HONDA_HFT1_ID || paired())
+
     /** 手动会话也需要档案策略；关闭自动模式只结束空闲时的干预。 */
     fun shouldGuard(dropProfilesBeforeIap2: Boolean, autoConnect: Boolean, hasCurrentSession: Boolean): Boolean =
         dropProfilesBeforeIap2 && (autoConnect || hasCurrentSession)

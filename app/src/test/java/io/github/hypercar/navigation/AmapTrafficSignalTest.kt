@@ -31,6 +31,22 @@ class AmapTrafficSignalTest {
     private fun hud(now: Long) = link.hudSnapshot(now, empty)
     private fun label(now: Long) = hud(now)?.hudSignal?.text
 
+    @Test fun projectedLateSignalOrWithdrawalCannotClearTheCurrentJunction() {
+        start()
+        for (plus in listOf(true, false)) {
+            fun post(type: Int, data: JSONObject, at: Long) =
+                link.accept(token, type, data, at, carPlus = plus, xiaomiHud = !plus)
+            val at = if (plus) 200L else 300L
+            assertTrue(post(12, lights(light()), at))
+            val current = requireNotNull(label(at))
+            assertFalse(post(13, JSONObject().put("pathID", 100), at + 1))
+            assertFalse(post(12, lights(light()).put("curSegIdx", 1), at + 2))
+            assertEquals(current, label(at + 3))
+            assertTrue(post(13, JSONObject().put("pathID", 101).put("curSegIdx", 0), at + 4))
+            assertNull(label(at + 5))
+        }
+    }
+
     @Test fun currentPhaseUsesArrivalClockAndNeverExtendsGuidanceOrChangesTheMap() {
         start()
         val map = link.clusterRoute(100)

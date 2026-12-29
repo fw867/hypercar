@@ -451,6 +451,10 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
     if !early_phone {
         announce_call(session, trace, announced, outcome, || valid(&ownership.borrow())).await?;
     }
+    let eld = eld_decoder.map(|codec| EldUplink::from_decoder(codec, format.rate));
+    let mut input = MicrophoneInput::new(&microphone, receiver_ip, input_key, format.channels, decoder, eld);
+    input.timing.rate = format.rate;
+    let mut startup = StartupMic::new(format.rate);
     let initial_pcm = tokio::select! {
         biased;
         _ = &mut stop => return Ok(()),
@@ -479,9 +483,23 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                     return Err("phone call audio did not start".into());
                 }
             }
+        },
+        // Some receivers send immediately after SETUP. Drain through the same
+        // authentication and decoder state while the phone verifies its route.
+        // Nothing is forwarded to the phone until the READY byte above.
+        error = startup.collect(&mut input) => {
+            *outcome = OfferResult::SameRate;
+            return Err(error);
         }
     };
     *outcome = OfferResult::SameRate;
+    let phone_ready = Instant::now();
+    startup.finish(phone_ready);
+    if startup.discarded > 0 {
+        trace.log(format_args!("phase=telephony_mic_catchup stream={id} skippedMs={} retainedMs={}",
+            startup.duration_ms(startup.discarded), startup.duration_ms(startup.samples)));
+    }
+    if input.port.is_none() { input.deadline = Some(Instant::now() + Duration::from_secs(5)); }
     crate::emit_log(&format!("CALL-AUDIO: telephony SETUP ready token={token} offer={offer} stream={id} type={TYPE} phoneRate={phone_rate} rate={} channels={} codec={:?} declaredLatencyMs={:?} controlPort={receiver_control_port:?} muteCompat={compat}",
         format.rate, format.channels, format.codec, declared_latency(format, &session.info)));
     let uplink_ownership = ownership.clone();
@@ -570,9 +588,6 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             }
         }
     };
-    let eld = eld_decoder.map(|codec| EldUplink::from_decoder(codec, format.rate));
-    let mut input = MicrophoneInput::new(&microphone, receiver_ip, input_key, format.channels, decoder, eld);
-    input.timing.rate = format.rate;
     let mut write_stats = MicWrites::default();
     let up = async {
         let mut resampler = MonoResampler::default();
@@ -609,8 +624,8 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                     frame.extend_from_slice(&deadline_ms.to_be_bytes());
                     frame
                 }
-                packet = input.next_pcm() => {
-                    let Some((port, pcm)) = packet? else {
+                packet = startup.next(&mut input, phone_ready) => {
+                    let Some(((port, pcm), live)) = packet? else {
                         resampler = MonoResampler::default();
                         continue;
                     };
@@ -625,7 +640,9 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
                     frame.extend_from_slice(&(bytes as u16).to_be_bytes());
                     frame.extend(converted.drain(..).flat_map(i16::to_le_bytes));
                     // Deliver the authenticated microphone frame before the expiring lease.
-                    if let Some(until) = compat.as_ref().and_then(|state| state.lock().microphone(receipt_clock())) {
+                    // Earlier PCM is not proof of a live microphone for the mute lease.
+                    if let Some(until) = compat.as_ref().filter(|_| live)
+                        .and_then(|state| state.lock().microphone(receipt_clock())) {
                         frame.extend_from_slice(&OUTPUT_RECEIPT_FRAME.to_be_bytes());
                         // Tag only compatibility leases. Older shells see an expired
                         // signed deadline and safely keep the handset audible.
@@ -814,6 +831,134 @@ fn call_reception_report(mut datagram: &[u8]) -> Option<(u32, u32)> {
 type EldQueue<C> = fn(&mut C, &[u8], u64) -> Result<bool, String>;
 type EldPoll<C> = fn(&mut C) -> Result<Option<(u64, Vec<u8>)>, String>;
 type SourcePcm = (u16, Vec<u8>);
+type TimedPcm = (Instant, SourcePcm);
+const STARTUP_MIC_WINDOW: Duration = Duration::from_millis(200);
+// One 16 kHz AAC-ELD frame of extra media, independent of how RTP splits it.
+// This allowance is local to call startup, never to the decoder or mute lease.
+const STARTUP_MIC_EDGE: Duration = Duration::from_millis(30);
+// READY validates the pre-roll before logging and dispatching the writer.
+// Allow one short scheduling delay, with no additional buffering or waiting.
+const STARTUP_MIC_DISPATCH: Duration = Duration::from_millis(5);
+
+// Per-offer mono PCM, only for the phone startup handshake. A short pre-roll
+// keeps the first syllable. A long one would leave AudioTrack and the handset
+// mute receipts queued behind the route setup delay for the entire call.
+struct StartupMic {
+    rate: usize,
+    queue: VecDeque<TimedPcm>,
+    samples: usize,
+    discarded: usize,
+    dispatch_until: Option<Instant>,
+    live_after: Option<Instant>,
+}
+
+impl StartupMic {
+    fn new(rate: u32) -> Self {
+        Self { rate: rate as usize, queue: VecDeque::new(), samples: 0, discarded: 0,
+            dispatch_until: None, live_after: None }
+    }
+
+    fn duration_ms(&self, samples: usize) -> u64 {
+        (samples as u64).saturating_mul(1000) / self.rate as u64
+    }
+
+    async fn collect<C>(&mut self, input: &mut MicrophoneInput<'_, C>) -> String {
+        loop {
+            match input.next_pcm().await {
+                Ok(Some((received, packet))) => {
+                    input.playing(packet.0);
+                    self.push(received, packet);
+                }
+                Ok(None) => return "microphone timed out during phone startup".into(),
+                Err(error) => return error,
+            }
+        }
+    }
+
+    fn push(&mut self, now: Instant, packet: SourcePcm) {
+        self.samples += packet.1.len() / 2;
+        self.queue.push_back((now, packet));
+        // At the same media duration, 10 ms PCM packets and 30 ms AAC-ELD
+        // packets must get the same protection. Only shorten an all-zero prefix.
+        let limit = self.rate * STARTUP_MIC_WINDOW.as_millis() as usize / 1000;
+        let edge = self.rate * STARTUP_MIC_EDGE.as_millis() as usize / 1000;
+        while self.queue.len() > 1 && (self.samples > limit || self.queue.len() > 64) {
+            let (_, (_, first)) = self.queue.front().unwrap();
+            if self.queue.len() <= 64 && self.samples <= limit + edge &&
+                first.iter().any(|&byte| byte != 0) {
+                break;
+            }
+            self.discard_front();
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some((at, _)) = self.queue.front() {
+            let age = now.duration_since(*at);
+            if age <= STARTUP_MIC_WINDOW { break; }
+            // READY and the first write can straddle the deadline. Only a
+            // continuous chain of arrivals through that write earns grace.
+            if age <= STARTUP_MIC_WINDOW + STARTUP_MIC_EDGE && self.continuous_until(now) { break; }
+            self.discard_front();
+        }
+    }
+
+    fn continuous_until(&self, mut newer: Instant) -> bool {
+        for (at, _) in self.queue.iter().rev() {
+            if newer.duration_since(*at) > STARTUP_MIC_EDGE * 2 { return false; }
+            newer = *at;
+        }
+        true
+    }
+
+    fn finish(&mut self, ready: Instant) {
+        self.expire(ready);
+        // Short RTP packets can arrive together. Give the validated queue one
+        // shared dispatch deadline, never consumed or renewed by individual pops.
+        self.dispatch_until = self.queue.front()
+            .filter(|(at, _)| ready.duration_since(*at) > STARTUP_MIC_WINDOW)
+            .map(|_| ready + STARTUP_MIC_DISPATCH);
+        // Catch up further only through an unambiguously silent prefix.
+        // Never apply a level threshold to speech or remove gaps within it.
+        if self.discarded == 0 { return; }
+        while self.samples > self.rate * 60 / 1000 && self.queue.len() > 1 &&
+            self.queue.front().is_some_and(|(_, (_, bytes))| bytes.iter().all(|&b| b == 0)) {
+            self.discard_front();
+        }
+    }
+
+    fn discard_front(&mut self) {
+        let (_, (_, bytes)) = self.queue.pop_front().unwrap();
+        self.samples -= bytes.len() / 2;
+        self.discarded += bytes.len() / 2;
+    }
+
+    fn pop(&mut self) -> Option<SourcePcm> {
+        if self.queue.is_empty() { return None; }
+        let now = Instant::now();
+        if self.dispatch_until.is_none_or(|until| now > until) { self.expire(now); }
+        self.queue.pop_front().map(|(_, packet)| {
+            self.samples -= packet.1.len() / 2;
+            packet
+        })
+    }
+
+    async fn next<C>(&mut self, input: &mut MicrophoneInput<'_, C>, ready: Instant)
+        -> Result<Option<(SourcePcm, bool)>, String> {
+        if let Some(packet) = self.pop() { return Ok(Some((packet, false))); }
+        // READY wins a simultaneous select with RTP. Preserve those datagrams
+        // but do not treat dequeue time (or late ELD output) as live duplex.
+        if self.live_after.is_none() {
+            let mut state = libc::pollfd { fd: input.socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // The borrowed socket stays open. Zero timeout, no datagram consumed.
+            if unsafe { libc::poll(&mut state, 1, 0) } == 0 {
+                self.live_after = Some(Instant::now().max(ready));
+            }
+        }
+        Ok(input.next_pcm().await?.map(|(received, pcm)|
+            (pcm, self.live_after.is_some_and(|after| received > after))))
+    }
+}
 
 const ELD_POLL_INTERVAL: Duration = Duration::from_millis(2);
 // Bound the codec backlog by both media age and packet count, including bursts.
@@ -871,15 +1016,23 @@ impl<C> EldUplink<C> {
     }
 
     pub(crate) fn offer(&mut self, au: Vec<u8>, port: u16, now: Instant) -> Result<Option<SourcePcm>, String> {
+        Ok(self.offer_timed(au, port, now)?.map(|(_, pcm)| pcm))
+    }
+
+    fn offer_timed(&mut self, au: Vec<u8>, port: u16, now: Instant) -> Result<Option<TimedPcm>, String> {
         if !call_aac_eld::valid_au_size(au.len()) || self.waiting.is_some() || self.queued.len() >= ELD_MAX_PENDING {
             return Ok(None);
         }
         self.waiting = Some((au, now));
         self.pending_port = Some(port);
-        self.progress(now)
+        self.progress_timed(now)
     }
 
     pub(crate) fn progress(&mut self, now: Instant) -> Result<Option<SourcePcm>, String> {
+        Ok(self.progress_timed(now)?.map(|(_, pcm)| pcm))
+    }
+
+    fn progress_timed(&mut self, now: Instant) -> Result<Option<TimedPcm>, String> {
         self.prune(now);
         let Some(port) = self.pending_port else { return Ok(None); };
         self.next_poll = now + ELD_POLL_INTERVAL;
@@ -898,11 +1051,14 @@ impl<C> EldUplink<C> {
                 return Err("AAC-ELD decoder output changed the packet clock".into());
             }
             // A decoder may drop a damaged AU. Retire the skipped timestamps with it.
-            while self.queued.front().is_some_and(|&(queued, _)| queued <= pts) {
+            while self.queued.front().is_some_and(|&(queued, _)| queued < pts) {
                 self.queued.pop_front();
             }
+            let Some((_, received)) = self.queued.pop_front_if(|(queued, _)| *queued == pts) else {
+                return Err("AAC-ELD decoder output has no matching input".into());
+            };
             self.release_idle_port();
-            return Ok(Some((port, pcm)));
+            return Ok(Some((received, (port, pcm))));
         }
         Ok(None)
     }
@@ -985,7 +1141,7 @@ impl<'a, C> MicrophoneInput<'a, C> {
         self.deadline = Some(Instant::now() + Duration::from_secs(3));
     }
 
-    async fn next_pcm(&mut self) -> Result<Option<SourcePcm>, String> {
+    async fn next_pcm(&mut self) -> Result<Option<TimedPcm>, String> {
         loop {
             let poll_at = self.eld.as_ref().and_then(EldUplink::poll_at);
             let packet = tokio::select! {
@@ -1003,7 +1159,7 @@ impl<'a, C> MicrophoneInput<'a, C> {
                 }
                 _ = wait_for(poll_at) => {
                     if let Some(eld) = &mut self.eld {
-                        if let Some(pcm) = eld.progress(Instant::now())? { return Ok(Some(pcm)); }
+                        if let Some(pcm) = eld.progress_timed(Instant::now())? { return Ok(Some(pcm)); }
                     }
                     continue;
                 }
@@ -1034,7 +1190,7 @@ impl<'a, C> MicrophoneInput<'a, C> {
             let timestamp = u32::from_be_bytes(self.wire[4..8].try_into().unwrap());
             self.timing.receive(seq, timestamp, now);
             if let Some(eld) = &mut self.eld {
-                if let Some(pcm) = eld.offer(payload, source.port(), now)? { return Ok(Some(pcm)); }
+                if let Some(pcm) = eld.offer_timed(payload, source.port(), now)? { return Ok(Some(pcm)); }
                 continue;
             }
             let pcm = if let Some(opus) = &mut self.opus {
@@ -1042,7 +1198,7 @@ impl<'a, C> MicrophoneInput<'a, C> {
             } else {
                 mono_pcm(&payload, self.channels)
             };
-            if let Some(pcm) = pcm { return Ok(Some((source.port(), pcm))); }
+            if let Some(pcm) = pcm { return Ok(Some((now, (source.port(), pcm)))); }
         }
     }
 }
@@ -1507,6 +1663,213 @@ mod tests {
         sender.send_to(&rtp, socket.local_addr().unwrap()).await.unwrap();
     }
 
+    #[test]
+    fn startup_mic_diagnostic_converts_large_sample_counts_before_multiplication() {
+        let startup = StartupMic::new(48_000);
+        assert_eq!(startup.duration_ms(4_800_000), 100_000);
+        assert_eq!(startup.duration_ms(960), 20);
+    }
+
+    #[test]
+    fn call_route_preserves_short_preroll_and_limits_long_mic_backlog_by_sample_rate() {
+        let now = Instant::now();
+        for rate in [16_000, 24_000, 44_100, 48_000] {
+            let mut startup = StartupMic::new(rate);
+            let packet = |n| (6000, vec![n; rate as usize / 50 * 2]);
+            for n in 1..=10 { startup.push(now, packet(n)); }
+            startup.expire(now + Duration::from_millis(200));
+            assert_eq!(startup.discarded, 0);
+            assert_eq!(startup.queue.front().unwrap().1, packet(1));
+            startup.push(now, packet(11));
+            assert_eq!(startup.discarded, 0);
+            assert_eq!(startup.queue.front().unwrap().1, packet(1));
+            for n in 12..=30 { startup.push(now, packet(n)); }
+            startup.finish(now);
+            assert_eq!(startup.discarded, rate as usize * 380 / 1000);
+            assert_eq!(startup.samples, rate as usize * 220 / 1000);
+            assert_eq!(startup.queue.into_iter().map(|(_, frame)| frame).collect::<Vec<_>>(),
+                (20..=30).map(packet).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_route_ready_and_first_write_straddle_the_preroll_boundary() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut input = eld_microphone(&socket);
+        let mut startup = StartupMic::new(24_000);
+        for n in 1..=11 {
+            if n > 1 { tokio::time::advance(Duration::from_millis(20)).await; }
+            startup.push(Instant::now(), (6000, vec![n; 960]));
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let ready = Instant::now();
+        startup.finish(ready);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        for n in 1..=11 {
+            assert_eq!(startup.next(&mut input, ready).await.unwrap(), Some(((6000, vec![n; 960]), false)));
+        }
+        assert_eq!((startup.discarded, startup.samples), (0, 0));
+    }
+
+    #[test]
+    fn call_route_grace_preserves_partial_frames_but_never_replays_a_stalled_burst() {
+        let now = Instant::now();
+        for (rate, frames) in [(44_100, 352usize), (48_000, 352), (16_000, 480)] {
+            let mut startup = StartupMic::new(rate);
+            let count = rate as usize / 5 / frames + 1;
+            for n in 0..count {
+                startup.push(now + Duration::from_secs_f64((n * frames) as f64 / rate as f64),
+                    (6000, vec![1; frames * 2]));
+            }
+            startup.finish(now + Duration::from_millis(201));
+            assert_eq!(startup.samples, count * frames);
+            startup.expire(now + Duration::from_millis(231));
+            assert!(startup.discarded >= frames);
+        }
+        let mut burst = StartupMic::new(24_000);
+        for _ in 0..11 { burst.push(now, (6000, vec![1; 960])); }
+        burst.finish(now + Duration::from_millis(201));
+        assert!(burst.queue.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_route_at_230ms_keeps_the_first_quiet_packet_only_across_short_dispatch() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut input = eld_microphone(&socket);
+        for (ready_ms, dispatch_ms, first) in [(230, 1, 1), (230, 5, 1), (230, 6, 2), (231, 0, 2)] {
+            let mut startup = StartupMic::new(24_000);
+            let start = Instant::now();
+            for n in 0..23 {
+                let mut pcm = vec![0; 480];
+                pcm[0] = n as u8 + 1;
+                startup.push(start + Duration::from_millis(n * 10), (6000, pcm));
+            }
+            assert_eq!(startup.samples, 23 * 240);
+            tokio::time::advance(Duration::from_millis(ready_ms)).await;
+            let ready = Instant::now();
+            startup.finish(ready);
+            tokio::time::advance(Duration::from_millis(dispatch_ms)).await;
+            let ((_, pcm), live) = startup.next(&mut input, ready).await.unwrap().unwrap();
+            assert_eq!(pcm[0], first);
+            assert!(!live);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_route_coalesced_packets_share_one_fixed_dispatch_deadline_without_mute_credit() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut input = eld_microphone(&socket);
+        let mut startup = StartupMic::new(24_000);
+        let start = Instant::now();
+        for n in 0..23 {
+            // Three 10 ms packets arrived in the first 2 ms, then normal cadence.
+            let arrival_ms = if n < 3 { n } else { n * 10 };
+            startup.push(start + Duration::from_millis(arrival_ms), (6000, vec![n as u8 + 1; 480]));
+        }
+        tokio::time::advance(Duration::from_millis(230)).await;
+        let ready = Instant::now();
+        startup.finish(ready);
+        tokio::time::advance(Duration::from_millis(5)).await;
+        for n in [1, 2] {
+            assert_eq!(startup.next(&mut input, ready).await.unwrap(), Some(((6000, vec![n; 480]), false)));
+        }
+        // Do not extend grace through a second write. The third packet is
+        // over 230 ms old after the deadline, while the fourth is still fresh.
+        tokio::time::advance(Duration::from_micros(1)).await;
+        assert_eq!(startup.next(&mut input, ready).await.unwrap(), Some(((6000, vec![4; 480]), false)));
+        assert_eq!(startup.discarded, 240);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_route_rtp_queued_at_ready_is_delivered_without_mute_credit() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut input = eld_microphone(&socket);
+        let mut startup = StartupMic::new(24_000);
+        send_mic_packet(&sender, &socket, 1, 1, &[42]).await;
+        send_mic_packet(&sender, &socket, 2, 2, &[17]).await;
+        socket.readable().await.unwrap();
+        let ready = Instant::now();
+        startup.finish(ready);
+        tokio::time::advance(STARTUP_MIC_DISPATCH).await;
+        for sample in [42, 17] {
+            let ((_, pcm), live) = startup.next(&mut input, ready).await.unwrap().unwrap();
+            assert_eq!(pcm, vec![sample; 960]);
+            assert!(!live);
+        }
+        let (packet, ()) = tokio::join!(biased;
+            startup.next(&mut input, ready),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                send_mic_packet(&sender, &socket, 3, 3, &[42]).await;
+            }
+        );
+        assert!(packet.unwrap().unwrap().1);
+    }
+
+    #[test]
+    fn call_route_silent_start_does_not_cut_the_first_quiet_syllable() {
+        let now = Instant::now();
+        let mut startup = StartupMic::new(24_000);
+        for n in 0..31 {
+            let mut pcm = vec![0; 960];
+            if n >= 25 && n != 27 { pcm[0] = 1; }
+            startup.push(now + Duration::from_millis(n * 20), (6000, pcm));
+        }
+        startup.finish(now + Duration::from_millis(620));
+        assert_eq!(startup.samples, 6 * 480);
+        assert_eq!(startup.queue.iter().map(|(_, (_, bytes))| bytes[0]).collect::<Vec<_>>(), [1, 1, 0, 1, 1, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_route_delayed_eld_before_ready_is_speech_but_not_mute_evidence() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut input = eld_microphone(&socket);
+        let mut startup = StartupMic::new(24_000);
+        let first = Instant::now();
+        startup.push(first, (6000, vec![1; 960]));
+        assert_eq!(input.eld.as_mut().unwrap().offer_timed(vec![17], 6000, first).unwrap(), None);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        let ready = Instant::now();
+        startup.finish(ready);
+        assert_eq!(startup.next(&mut input, ready).await.unwrap(), Some(((6000, vec![1; 960]), false)));
+        assert_eq!(startup.next(&mut input, ready).await.unwrap(), Some(((6000, vec![17; 960]), false)));
+        assert_eq!(input.eld.as_mut().unwrap().offer_timed(vec![18], 6000, Instant::now()).unwrap(), None);
+        assert_eq!(startup.next(&mut input, ready).await.unwrap(), Some(((6000, vec![18; 960]), true)));
+    }
+
+    #[test]
+    fn call_route_does_not_replay_stalled_packets_or_inherit_the_previous_offers_backlog() {
+        let now = Instant::now();
+        let mut startup = StartupMic::new(24_000);
+        startup.push(now, (6000, vec![1; 960]));
+        startup.push(now + Duration::from_millis(180), (6000, vec![2; 960]));
+        startup.expire(now + Duration::from_millis(201));
+        assert_eq!((startup.discarded, startup.samples), (480, 480));
+        assert_eq!(startup.queue.front().unwrap().1, (6000, vec![2; 960]));
+        drop(startup);
+        let mut next = StartupMic::new(24_000);
+        assert_eq!(next.pop(), None);
+        for _ in 0..100 { next.push(now, (6001, vec![3; 2])); }
+        assert_eq!((next.queue.len(), next.samples), (64, 64));
+    }
+
+    #[tokio::test]
+    async fn call_route_preroll_uses_the_live_authenticated_decoder_and_propagates_failures() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut input = eld_microphone(&socket);
+        let mut startup = StartupMic::new(24_000);
+        send_mic_packet(&sender, &socket, 1, 1, &[42]).await;
+        send_mic_packet(&sender, &socket, 1, 1, &[42]).await;
+        send_mic_packet(&sender, &socket, 2, 2, &[77]).await;
+        let failure = tokio::time::timeout(Duration::from_secs(2), startup.collect(&mut input)).await.unwrap();
+        assert_eq!(failure, "decoder runtime failure");
+        assert_eq!(input.stats.duplicates, 1);
+        assert_eq!(startup.samples, 480);
+        assert_eq!(startup.queue.front().unwrap().1, (sender.local_addr().unwrap().port(), vec![42; 960]));
+    }
+
     #[tokio::test]
     async fn telephony_drops_authenticated_empty_eld_without_losing_microphone() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1515,7 +1878,7 @@ mod tests {
         send_mic_packet(&sender, &socket, 1, 1, &[]).await;
         send_mic_packet(&sender, &socket, 2, 2, &[42]).await;
         let result = tokio::time::timeout(Duration::from_millis(100), input.next_pcm()).await.unwrap().unwrap();
-        assert_eq!(result, Some((sender.local_addr().unwrap().port(), vec![42; 960])));
+        assert_eq!(result.map(|(_, pcm)| pcm), Some((sender.local_addr().unwrap().port(), vec![42; 960])));
     }
 
     #[tokio::test]
@@ -1525,7 +1888,7 @@ mod tests {
         let mut input = eld_microphone(&socket);
         send_mic_packet(&sender, &socket, 1, 1, &[17]).await;
         let result = tokio::time::timeout(Duration::from_millis(100), input.next_pcm()).await;
-        assert_eq!(result.unwrap().unwrap(), Some((sender.local_addr().unwrap().port(), vec![17; 960])));
+        assert_eq!(result.unwrap().unwrap().map(|(_, pcm)| pcm), Some((sender.local_addr().unwrap().port(), vec![17; 960])));
     }
 
     #[tokio::test]
@@ -1550,7 +1913,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         send_mic_packet(&second, &socket, 1, 2, &[42]).await;
         let result = tokio::time::timeout(Duration::from_millis(100), input.next_pcm()).await.unwrap().unwrap();
-        assert_eq!(result, Some((second.local_addr().unwrap().port(), vec![42; 960])));
+        assert_eq!(result.map(|(_, pcm)| pcm), Some((second.local_addr().unwrap().port(), vec![42; 960])));
     }
 
     #[test]

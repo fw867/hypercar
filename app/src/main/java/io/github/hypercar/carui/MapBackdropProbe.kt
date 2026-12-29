@@ -27,7 +27,7 @@ internal class MapBackdropProbe(
     private val evidence = AmapBackdrop()
     private val motion = AmapVehicleMotion()
     private var job: Job? = null
-    private var next = 0L
+    private val cadence = MapBackdropCadence()
     private var diagnosticAt = 0L
     private var reported: String? = null
     private var lastPage: CarTouchPage.Stamp? = null
@@ -55,11 +55,13 @@ internal class MapBackdropProbe(
     }
 
     fun poll(now: Long, page: CarTouchPage.Stamp, rebuilds: Long, output: MapPreview.ProjectionOutput, composite: Surface?,
-             frame: Long?, current: () -> Boolean) {
-        if (job?.isCompleted == false || now < next) return
+             frame: Long?, screenOff: Boolean, current: () -> Boolean) {
+        if (job?.isCompleted == false) return
         val map = output.backdrop ?: return
+        val recording = HyperCarRepo.logRecording
+        val lockedCard = if (recording && screenOff && !page.map) page.screenCycle else null
+        val due = cadence.due(now, lockedCard) ?: return
         val source = map.input
-        next = now + 3_000
         if (page != lastPage || lastOutput !== output.sampleToken || lastStream != rebuilds) {
             lastStream = rebuilds
             lastPage = page
@@ -68,7 +70,7 @@ internal class MapBackdropProbe(
             reported = null
             evidence.reset()
         }
-        val diagnostic = HyperCarRepo.logRecording && now >= diagnosticAt
+        val diagnostic = recording && (now >= diagnosticAt || due == MapBackdropCadence.Sample.LOCKED_CARD)
         if (!map.repairable && !diagnostic) return
         if (diagnostic) diagnosticAt = now + 30_000
         job = scope.launch {
@@ -92,18 +94,13 @@ internal class MapBackdropProbe(
                 if (!valid()) return@launch evidence.reset()
                 val second = AmapBackdrop.classify(rendered)
                 val confirmed = AmapBackdrop.agree(shade, second)
-                fun describe(image: IntArray?) = when {
-                    image == null -> "unknown"
-                    AmapBackdrop.flatShade(image) != null -> "flat"
-                    else -> "other"
-                }
-                val status = "source=${describe(pixels)} candidate=${confirmed != null}"
+                val status = "source=${AmapBackdrop.describe(pixels)} candidate=${confirmed != null}"
                 val detail = "provider=${map.provider.id} mode=${output.mode} displayId=${output.display.id} state=ON"
                 if (diagnostic || reported != status) {
                     reported = status
                     val network = if (diagnostic || shade != null) defaultNetwork() else ""
                     if (!valid()) return@launch evidence.reset()
-                    log("event=map_backdrop $detail $status composite=${describe(rendered)} " +
+                    log("event=map_backdrop $detail $status composite=${AmapBackdrop.describe(rendered)} screenOff=$screenOff " +
                         "frameAgeMs=${frame?.let { now - it }} $network")
                 }
                 if (!fresh || route == null) return@launch evidence.reset()

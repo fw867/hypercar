@@ -35,6 +35,107 @@ class CarWithMapBindingTest {
         assertEquals(12, CarWithMapObservation.parse(wire() + "away").source?.id)
     }
 
+    @Test fun hudDemandExpiresAndRepeatedReadsCannotKeepAnOldWindowProofAlive() {
+        val demand = CarWithHudMapDemand()
+        assertFalse(demand.active(0))
+        demand.request(100)
+        assertTrue(demand.active(5099))
+        assertFalse(demand.active(5100))
+        demand.request(5200)
+        assertFalse(demand.verified(100, 5200))
+        demand.request(7699)
+        assertTrue(demand.active(7700))
+        assertTrue(demand.verified(5200, 7699))
+        assertFalse(demand.verified(5200, 7700))
+        assertFalse(demand.verified(7701, 7700))
+        demand.clear()
+        assertFalse(demand.active(7701))
+    }
+
+    @Test fun stalledConfirmationCannotRenewThePreviousHudRouteEvenWhileVideoContinues() {
+        val demand = CarWithHudMapDemand()
+        val state = CarWithMapBindingState<Any>()
+        val owner = "com.oplus.ocar"
+        val source = requireNotNull(CarWithMapObservation.parse(
+            wire(name = "Car+ navigation", owner = owner) + "aa12" + "focused", owner).source)
+        val service = Any()
+        val video = state.update(source, service)
+        val first = requireNotNull(demand.confirm(null, 1, 100, 110))
+        assertSame(first, demand.confirm(first, 2, 1100, 2599))
+        // The callback comes back exactly as the previous proof expires.
+        val next = requireNotNull(demand.confirm(first, 3, 2100, 3600))
+        assertNotEquals(first.generation, next.generation)
+        assertFalse(demand.verified(first.sampledAt, 3600))
+        assertTrue(demand.verified(next.sampledAt, 3600))
+        assertSame(video, state.update(source, service))
+        val encoder = requireNotNull(state.forEncoder(video))
+        assertEquals(video.generation, encoder.generation)
+        assertSame(next, demand.confirm(next, 4, 3800, 3900))
+        assertFalse(state.isCurrent(video))
+        assertTrue(state.isCurrent(encoder))
+    }
+
+    @Test fun expiredOrOutOfOrderObservationCannotReviveTheSameWindowOrExtendItsLease() {
+        val demand = CarWithHudMapDemand()
+        val fresh = requireNotNull(demand.confirm(null, 3, 5000, 5100))
+        assertNull(demand.confirm(fresh, 2, 4900, 5200))
+        assertNull(demand.confirm(fresh, 4, 5300, 7800))
+        assertEquals(5000L, fresh.sampledAt)
+        val afterGap = requireNotNull(demand.confirm(fresh, 5, 7900, 8000))
+        assertNotEquals(fresh.generation, afterGap.generation)
+        // An authorization change or missing window discards the preceding proof.
+        val reattached = requireNotNull(demand.confirm(null, 6, 8100, 8200))
+        assertNotEquals(afterGap.generation, reattached.generation)
+    }
+
+    @Test fun linkHudRequiresTheCurrentProvidersVerifiedAmapWindow() {
+        val owner = "com.oplus.ocar"
+        val direct = wire(name = "Car+ navigation", owner = owner)
+        fun plus(fields: Array<String>) = CarWithMapObservation.parse(fields, owner).source
+        val full = requireNotNull(plus(direct + "carplus:320:aa12" + "focused"))
+        assertTrue(full.boundCarPlusAmap)
+        assertTrue(full.boundLinkAmap)
+        assertFalse(full.boundXiaomiAmap)
+        assertFalse(full.displayOnly().boundLinkAmap)
+        assertNull(plus(direct + "focused"))
+        assertNull(plus(direct + "aa12" + "bad-focus"))
+        assertNull(plus(direct + "amap:aa12:c.10234.320.42.ab" + "focused"))
+        assertNull(plus(direct.copyOf().apply { this[0] = "0" } + "aa12" + "focused"))
+        val anonymous = direct.copyOf().apply { this[3] = "1000"; this[4] = "" }
+        assertNull(plus(anonymous + "aa12" + "focused"))
+        assertNull(plus(anonymous + "aa12" + "aa12" + "focused"))
+        assertTrue(requireNotNull(plus(anonymous + "aa12" + "bb13" + "away")).boundCarPlusAmap)
+        val xiaomi = wire(unique = "virtual:com.miui.carlink,10234,com.xiaomi.ucar.minimap,1") +
+            "amap:aa12:c.10271.320.42.ab" + "away"
+        assertNull(plus(xiaomi))
+        val mini = requireNotNull(CarWithMapObservation.parse(xiaomi).source)
+        assertTrue(mini.boundXiaomiAmap)
+        assertFalse(mini.boundCarPlusAmap)
+        assertTrue(mini.boundLinkAmap)
+        val system = "com.baidu.carlife.vivo"
+        val systemMap = CarWithMapObservation.parse(wire(owner = system) + "aa12" + "focused", system)
+        assertFalse(requireNotNull(systemMap.source).boundLinkAmap)
+    }
+
+    @Test fun carPlusHudKeepsTheWindowGenerationUntilUcarOrHostIsReplaced() {
+        val owner = "com.oplus.ocar"
+        val host = wire(name = "Car+ navigation", owner = "").apply { this[3] = "1000" }
+        val state = CarWithMapBindingState<Any>()
+        val service = Any()
+        fun observe(window: String, anchor: String) = state.update(requireNotNull(
+            CarWithMapObservation.parse(host + window + anchor + "focused", owner).source), service)
+        val first = observe("aa12", "bb13")
+        assertSame(first, observe("aa12", "bb13"))
+        val switched = observe("aa12", "cc14")
+        assertNotEquals(first.generation, switched.generation)
+        assertFalse(state.isCurrent(first))
+        val replaced = observe("dd15", "cc14")
+        assertNotEquals(switched.generation, replaced.generation)
+        assertFalse(state.isCurrent(switched))
+        state.clear()
+        assertNotEquals(replaced.generation, observe("dd15", "cc14").generation)
+    }
+
     @Test fun rejectsMainPhysicalUnknownOrMalformedDisplays() {
         assertNull(CarWithMapIdentity.parse(wire(id = "0")))
         assertNull(CarWithMapIdentity.parse(wire(type = "1")))

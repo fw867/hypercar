@@ -23,7 +23,8 @@ data class Iap2NowPlaying(
     // Only the display fields change on lyric boundaries. Track, artwork and seek keep their identity.
     val displayTitle: String? = null,
     val displayArtist: String? = null,
-    internal val carPlusOwner: Long? = null,
+    internal val fallbackOwner: Long? = null,
+    internal val displayPlayerOwner: Long? = null,
     internal val lyricOwner: Long? = null,
     internal val lyricRevision: Long = 0,
 ) {

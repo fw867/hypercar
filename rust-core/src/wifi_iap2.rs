@@ -12,6 +12,9 @@ use crate::{bplist::{self, Value}, rtsp::RtspChannel, shutdown::EngineShutdown};
 struct Handoff {
     ccnc_wheel: Option<CcncWheel>,
     id: u64, ready: bool, health: Option<std::time::Instant>, ready_token: u64, phase: String,
+    // The RTSP socket outlives a DETECT restart. Bluetooth retirement on NBT
+    // also needs a successful poll initiated on this logical iAP2 link.
+    nbt_feedback: Option<std::time::Instant>,
     rejected: bool,
     tunnel_recovering: bool,
     tunnel_reset_cutoff: Option<u64>,
@@ -133,6 +136,16 @@ impl PeerSyn {
 }
 
 impl LinkIngress {
+    // The command and event sockets may split a restart between two POSTs.
+    // Delay only NBT Bluetooth retirement, never ordinary iAP2 output. Inspect
+    // the pending frame prefix, not possible marker bytes inside its payload.
+    fn possible_restart(&self) -> bool {
+        self.partial.iter().any(|bytes| {
+            !bytes.is_empty() && (DETECT.starts_with(bytes) ||
+                bytes.starts_with(&[0xff, 0x5a]) && bytes.get(4).is_none_or(|&ctl| matches!(ctl, 0x10 | 0x80)))
+        })
+    }
+
     fn retire_partial(&mut self, event: bool) {
         let lane = usize::from(event);
         self.candidate_headers[lane].clear();
@@ -266,6 +279,8 @@ impl Handoff {
     fn take_rtsp_end(&mut self, id: u64) -> bool {
         if self.rtsp_owner != Some(id) { return false; }
         self.rtsp_owner = None;
+        self.health = None;
+        self.nbt_feedback = None;
         true
     }
 
@@ -404,6 +419,29 @@ impl PairingLink {
         ).await
     }
 
+    fn nbt_retirement_ready(self, state: &Handoff) -> bool {
+        state.readiness(self.id).is_some_and(|view| view.generation == self.generation &&
+            healthy_transport(view, state.nbt_feedback) && !state.link_ingress.possible_restart())
+    }
+
+    pub(crate) fn observe_feedback(self, healthy: bool) {
+        let mut state = HANDOFF.lock();
+        if state.id != self.id || state.rtsp_owner != Some(self.id) { return; }
+        // Keep the existing RTSP liveness window for ordinary disconnects.
+        // A rejected/timed-out poll must immediately withdraw a queued NBT handoff.
+        let received = healthy.then(std::time::Instant::now);
+        if healthy { state.health = received; }
+        if state.ready_token == self.generation {
+            state.nbt_feedback = received;
+        }
+    }
+
+    pub(crate) async fn wait_for_retirement(self, stop: Arc<Notify>) -> Option<u64> {
+        let current = || transport_readiness(self.id).is_some_and(|view| view.generation == self.generation);
+        wait_ready_barrier(current, || self.nbt_retirement_ready(&HANDOFF.lock()), stop, Duration::from_secs(15))
+            .await.then_some(self.generation)
+    }
+
     // Called under the RTSP session lock, after Android proof verification.
     pub(crate) fn commit<T>(self, silent: bool, write: impl FnOnce() -> T) -> Option<T> {
         let state = HANDOFF.lock();
@@ -416,6 +454,26 @@ impl PairingLink {
 pub(crate) fn while_rtsp_live<T>(id: u64, run: impl FnOnce() -> T) -> Option<T> {
     let state = HANDOFF.lock();
     (state.id == id && state.rtsp_owner == Some(id)).then(run)
+}
+
+// An overflow or a stopped writer revokes all link traffic immediately. Only
+// the confirmed type 130 allocation can still be retired on its original RTSP
+// session. Hold the owner check through the first write, just as for SETUP.
+pub(crate) fn while_nbt_cleanup_owned<T>(id: u64, write: impl FnOnce() -> T) -> Option<T> {
+    let state = HANDOFF.lock();
+    (id != 0 && state.rtsp_owner == Some(id)).then(write)
+}
+
+// nbt-aacp can start command transport instead. Serialize the last check
+// before SETUP with ingress registration, including while queued for RTSP.
+pub(crate) fn while_nbt_setup_allowed<T>(id: u64, write: impl FnOnce() -> T) -> Option<T> {
+    let state = HANDOFF.lock();
+    state.readiness(id)?;
+    let silent = match state.tunnel_reset_cutoff {
+        Some(cutoff) => !state.ready && state.next_ingress == cutoff,
+        None => state.silent_peer(id),
+    };
+    (silent && !state.tunnel_recovering).then(write)
 }
 pub fn set_phase(id: u64, phase: &str) {
     if !matches!(phase,"WAIT_PEER"|"WAIT_PEER_LONG"|"LINK"|"IDENTIFICATION"|"CERTIFICATE"|"CHALLENGE"|"READY_PENDING"|"READY_BARRIER_QUEUED"|"FAILED"|"STOPPED") { return; }
@@ -490,6 +548,7 @@ pub fn mark_ready_generation(id: u64, generation: Option<u64>, ready: bool) -> b
         }
         if !ready {
             state.ready = false;
+            state.nbt_feedback = None;
             if state.rejected && state.ingress.get(&state.link_ingress.peer_syn_ticket).is_none_or(|pending| pending.reply) {
                 // Only a pending inbound SYN can be adopted by the replacement.
                 // A SYN in a reply is tied to the rejected generation.
@@ -530,7 +589,10 @@ fn ready_written(id: u64, token: u64) -> bool {
     crate::emit_log(&format!("WIFI-IAP#{id}: READY transport barrier reached (peer authentication acceptance is separate)"));
     true
 }
-pub fn feedback(id: u64, healthy: bool) { let mut s = HANDOFF.lock(); if s.id == id { s.health = if healthy { Some(std::time::Instant::now()) } else { None }; } }
+#[cfg(test)]
+pub fn feedback(id: u64, healthy: bool) {
+    if let Some(link) = PairingLink::capture(id) { link.observe_feedback(healthy); }
+}
 pub fn can_keep_session() -> bool {
     can_keep(None)
 }
@@ -644,6 +706,15 @@ struct StandaloneSource {
 }
 
 impl Ingress {
+    // Same lock order as enqueue. If the queue overflowed, even a reset that
+    // could not get an ingress ticket must block the old handoff immediately.
+    pub(crate) fn while_nbt_retirement_ready<T>(&self, link: PairingLink, write: impl FnOnce() -> T) -> Option<T> {
+        let ingress = self.state.lock();
+        if ingress.owner != Some(link.id) || ingress.stopped || ingress.overflow { return None; }
+        let state = HANDOFF.lock();
+        link.nbt_retirement_ready(&state).then(write)
+    }
+
     pub(crate) fn queue(&self, event: bool, bytes: &[u8]) {
         self.enqueue(event, bytes, None);
     }
@@ -1301,21 +1372,40 @@ pub struct WifiIap2 {
     ingress_task: tokio::task::JoinHandle<()>,
 }
 
+async fn wait_nbt_retry(id: u64) -> bool {
+    let mut changes = WRITE_CHANGED.subscribe();
+    let deadline = tokio::time::sleep(Duration::from_millis(250));
+    tokio::pin!(deadline);
+    while silent_peer(id) {
+        tokio::select! {
+            biased;
+            _ = &mut deadline => return silent_peer(id),
+            change = changes.changed() => if change.is_err() { break; },
+        }
+    }
+    false
+}
+
 async fn open_type_130(
     id: u64, target: crate::iap2_tunnel::Target, channel: &Arc<RtspChannel>, shutdown: &Arc<EngineShutdown>,
 ) -> Option<Result<crate::iap2_tunnel::Tunnel, crate::iap2_tunnel::OpenError>> {
+    let nbt = target.receiver == crate::iap2_tunnel::Receiver::Nbt;
     let replaced = async {
         let mut changes = WRITE_CHANGED.subscribe();
-        while while_rtsp_live(id, || ()).is_some() {
+        let owned = || if nbt { while_nbt_cleanup_owned(id, || ()) } else { while_rtsp_live(id, || ()) };
+        while owned().is_some() {
             if changes.changed().await.is_err() { break; }
         }
     };
     tokio::select! {
         biased;
-        _ = shutdown.wait() => None,
+        // Keep an in-flight NBT SETUP and its scoped rollback inside the
+        // existing drain budget. Shutdown or overflow forbids further dialing,
+        // but an exact reply still owns its allocation until RTSP replacement.
+        _ = shutdown.wait(), if !nbt => None,
         _ = channel.wait_for_session_end() => None,
         _ = replaced => None,
-        result = target.open(channel.clone(), shutdown.clone()) => Some(result),
+        result = target.open_for(channel.clone(), shutdown.clone(), id) => Some(result),
     }
 }
 
@@ -1348,8 +1438,28 @@ impl WifiIap2 {
                 clear_handoff(id);
                 crate::emit_iap2_stop(id);
             };
+            // Startup and a later transport failure share one re-open budget.
+            let mut tunnel_reopened = false;
             let mut active_tunnel = if let Some(target) = &tunnel {
-                let result = open_type_130(id, target.clone(), &channel, &shutdown).await;
+                let mut result = open_type_130(id, target.clone(), &channel, &shutdown).await;
+                if let Some(Err(error)) = &result {
+                    if error.retry_nbt && silent_peer(id) {
+                        crate::emit_log(&format!("WIFI-IAP#{id}: {}. NBT retry once if peer stays silent", error.message));
+                        let retry = tokio::select! {
+                            biased;
+                            _ = shutdown.wait() => { finish_writer(); return; }
+                            _ = channel.wait_for_session_end() => { finish_writer(); return; }
+                            retry = wait_nbt_retry(id) => retry,
+                        };
+                        if retry {
+                            tunnel_reopened = true;
+                            result = open_type_130(id, target.clone(), &channel, &shutdown).await;
+                        } else if while_rtsp_live(id, || ()).is_none() {
+                            finish_writer();
+                            return;
+                        }
+                    }
+                }
                 match result {
                     Some(Ok(tunnel)) => Some(tunnel),
                     Some(Err(error)) if error.allows_fallback => {
@@ -1369,25 +1479,34 @@ impl WifiIap2 {
             } else { None };
             let mut sent = 0u64;
             let mut last_written = String::from("none");
-            let mut tunnel_reopened = false;
             let mut tunnel_failure = None;
             let mut skipped_comm = 0u64;
             loop {
                 if shutdown.requested() { break; }
                 if let Some(error) = tunnel_failure.take() {
                     crate::emit_log(&format!("WIFI-IAP#{id}: type 130 transport failed: {error}"));
-                    if !writer_ingress.set_tunnel_recovering(id, true) || tunnel_reopened { break; }
+                    if !writer_ingress.set_tunnel_recovering(id, true) { break; }
+                    if tunnel_reopened && !tunnel.as_ref().is_some_and(|t| t.receiver == crate::iap2_tunnel::Receiver::Nbt) {
+                        break;
+                    }
                     let (Some(old), Some(target)) = (active_tunnel.take(), tunnel.as_ref()) else { break; };
-                    let retired = tokio::select! {
-                        biased;
-                        _ = shutdown.wait() => break,
-                        _ = channel.wait_for_session_end() => break,
-                        result = old.retire() => result,
+                    let retired = if target.receiver == crate::iap2_tunnel::Receiver::Nbt {
+                        // Keep a started retirement inside the graceful drain even
+                        // when shutdown races a data socket failure.
+                        old.retire().await
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.wait() => break,
+                            _ = channel.wait_for_session_end() => break,
+                            result = old.retire() => result,
+                        }
                     };
                     if let Err(error) = retired {
                         crate::emit_log(&format!("WIFI-IAP#{id}: type 130 recovery stopped: {error}"));
                         break;
                     }
+                    if tunnel_reopened || shutdown.requested() || !channel.session_is_live() { break; }
                     // Admit a fresh DETECT/SYN even if it arrives with the next SETUP
                     // reply. This writer cannot transmit until the transport is decided.
                     if !writer_ingress.set_tunnel_recovering(id, false) { break; }
@@ -1396,10 +1515,10 @@ impl WifiIap2 {
                             active_tunnel = Some(reopened);
                             tunnel_reopened = true;
                         }
-                        Some(Err(error)) if !target.diplay && error.allows_fallback => {
+                        Some(Err(error)) if target.receiver != crate::iap2_tunnel::Receiver::DiPlay && error.allows_fallback => {
                             // The old socket was retired with its own ID. The replacement
                             // was rejected or separately released. Resume only fresh RTSP traffic.
-                            crate::emit_log(&format!("WIFI-IAP#{id}: Corsair type 130 reopen declined: {}; using RTSP commands", error.message));
+                            crate::emit_log(&format!("WIFI-IAP#{id}: {:?} type 130 reopen declined: {}; using RTSP commands", target.receiver, error.message));
                         }
                         Some(Err(error)) => {
                             crate::emit_log(&format!("WIFI-IAP#{id}: type 130 reopen failed: {}", error.message));
@@ -1539,6 +1658,16 @@ impl WifiIap2 {
             }
             crate::emit_log(&format!("WIFI-IAP#{id}: writer ended written_frames={sent} output_pending={} last_written=[{last_written}]; queue acceptance is not socket write or peer acceptance",rx.len()));
             finish_writer();
+            // Normal shutdown and ingress overflow can leave a healthy NBT
+            // socket here. The graceful drain must include its scoped TEARDOWN,
+            // not just schedule it in Allocation::drop after the RTSP owner exits.
+            if tunnel.as_ref().is_some_and(|target| target.receiver == crate::iap2_tunnel::Receiver::Nbt) {
+                if let Some(active) = active_tunnel {
+                    if let Err(error) = active.retire().await {
+                        crate::emit_log(&format!("WIFI-IAP#{id}: NBT type 130 cleanup unconfirmed: {error}"));
+                    }
+                }
+            }
         });
         crate::emit_iap2_start(id, device, device_name, profile_id);
         let receive = ingress.clone();
@@ -1593,6 +1722,10 @@ pub(crate) mod tests {
     pub(crate) fn set_handoff_session(id: u64) {
         *HANDOFF.lock() = if id == 0 { Handoff::default() } else { Handoff::new_session(id) };
     }
+    pub(crate) fn bind_handoff_session(ingress: &Ingress, id: u64) {
+        set_handoff_session(id);
+        ingress.bind(id);
+    }
     pub(crate) fn reach_handoff_barrier(id: u64) {
         assert!(ready_written(id, 0));
     }
@@ -1624,6 +1757,58 @@ pub(crate) mod tests {
         assert_eq!(link.commit(true, || panic!("late peer")), None::<()>);
         set_handoff_session(118);
         assert_eq!(link.commit(true, || panic!("old owner")), None::<()>);
+        set_handoff_session(0);
+    }
+
+    #[test]
+    fn nbt_queued_setup_yields_to_current_ingress_and_replaced_rtsp_owner() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 713;
+        *HANDOFF.lock() = Handoff::new_session(id);
+        assert_eq!(while_nbt_setup_allowed(id, || 1), Some(1));
+        HANDOFF.lock().register_ingress(true, &DETECT);
+        assert_eq!(while_nbt_setup_allowed(id, || 1), None);
+        {
+            let mut state = HANDOFF.lock();
+            state.tunnel_reset_cutoff = Some(state.next_ingress);
+            state.tunnel_recovering = true;
+        }
+        assert_eq!(while_nbt_setup_allowed(id, || 1), None);
+        HANDOFF.lock().tunnel_recovering = false;
+        assert_eq!(while_nbt_setup_allowed(id, || 1), Some(1));
+        HANDOFF.lock().register_ingress(false, &DETECT);
+        assert_eq!(while_nbt_setup_allowed(id, || 1), None);
+        *HANDOFF.lock() = Handoff::new_session(id + 1);
+        assert_eq!(while_nbt_setup_allowed(id, || 1), None);
+        assert_eq!(while_rtsp_live(id, || 1), None);
+        assert_eq!(while_nbt_setup_allowed(id + 1, || 1), Some(1));
+        *HANDOFF.lock() = Handoff::default();
+    }
+
+    #[tokio::test]
+    async fn nbt_retry_yields_to_commands_or_replacement_without_extending_the_delay() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        tokio::time::pause();
+        for change in ["command", "replacement", "other"] {
+            let id = 716;
+            let ingress = Ingress::default();
+            bind_handoff_session(&ingress, id);
+            let retry = wait_nbt_retry(id);
+            tokio::pin!(retry);
+            let start = tokio::time::Instant::now();
+            assert!(tokio::time::timeout(Duration::from_millis(150), &mut retry).await.is_err());
+            match change {
+                "command" => ingress.queue(true, &DETECT),
+                "replacement" => { set_handoff_session(id + 1); wake_writer(); }
+                _ => wake_writer(),
+            }
+            assert_eq!(retry.await, change == "other");
+            if change == "other" {
+                assert!((250..=252).contains(&start.elapsed().as_millis()));
+            } else {
+                assert!(start.elapsed() < Duration::from_millis(200));
+            }
+        }
         set_handoff_session(0);
     }
 
@@ -2166,6 +2351,91 @@ pub(crate) mod tests {
         assert!(!barrier_reached(id, 0));
         assert!(!can_keep_session());
         assert!(!can_keep_generation(id));
+        clear_handoff(id);
+    }
+
+    #[test]
+    fn nbt_handoff_requires_a_successful_poll_started_on_the_current_link() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 15982;
+        let ingress = Ingress::default();
+        bind_handoff_session(&ingress, id);
+        let old = PairingLink::capture(id).unwrap();
+        reach_handoff_barrier(id);
+        old.observe_feedback(true);
+        assert_eq!(ingress.while_nbt_retirement_ready(old, || 1), Some(1));
+        restart_ready_link(id);
+        let current = PairingLink::capture(id).unwrap();
+        assert_eq!(ingress.while_nbt_retirement_ready(current, || 1), None);
+        old.observe_feedback(true);
+        assert_eq!(ingress.while_nbt_retirement_ready(current, || 1), None);
+        current.observe_feedback(true);
+        assert_eq!(ingress.while_nbt_retirement_ready(current, || 1), Some(1));
+        current.observe_feedback(false);
+        assert!(can_keep_generation(id));
+        assert_eq!(ingress.while_nbt_retirement_ready(current, || 1), None);
+        current.observe_feedback(true);
+        assert_eq!(ingress.while_nbt_retirement_ready(current, || 1), Some(1));
+        clear_handoff(id);
+    }
+
+    #[test]
+    fn nbt_pin_handoff_yields_to_split_restarts_on_either_socket() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 15980;
+        for event in [false, true] {
+            for (restart, split) in [(DETECT.to_vec(), 2), (link_packet(0x10, 7, 0, &[]), 6), (peer_syn(7, 24), 16)] {
+                let ingress = Ingress::default();
+                bind_handoff_session(&ingress, id);
+                let syn = HANDOFF.lock().register_ingress(!event, &peer_syn(6, 24));
+                finish_ingress(id, syn);
+                let proof = PairingLink::capture(id).unwrap();
+                reach_handoff_barrier(id);
+                feedback(id, true);
+                assert_eq!(proof.commit(false, || ()), Some(()));
+                assert_eq!(ingress.while_nbt_retirement_ready(proof, || 1), Some(1));
+
+                let prefix = HANDOFF.lock().register_ingress(event, &restart[..split]);
+                finish_ingress(id, prefix);
+                // A partial frame does not interrupt normal traffic or the ready barrier.
+                assert!(can_keep_generation(id));
+                assert!(!proof.nbt_retirement_ready(&HANDOFF.lock()));
+                assert_eq!(ingress.while_nbt_retirement_ready(proof, || 1), None);
+                let suffix = HANDOFF.lock().register_ingress(event, &restart[split..]);
+                assert_eq!(ingress.while_nbt_retirement_ready(proof, || 1), None);
+                assert!(mark_ready_generation(id, Some(0), false));
+                finish_ingress(id, suffix);
+                assert!(ready_written(id, 1));
+                feedback(id, true);
+                assert_eq!(ingress.while_nbt_retirement_ready(proof, || 1), None);
+                let current = PairingLink::capture(id).unwrap();
+                assert_eq!(ingress.while_nbt_retirement_ready(current, || 1), Some(1));
+            }
+        }
+        clear_handoff(id);
+    }
+
+    #[test]
+    fn nbt_handoff_ignores_embedded_markers_but_rejects_ingress_overflow() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let id = 15981;
+        let ingress = Ingress::default();
+        bind_handoff_session(&ingress, id);
+        let proof = PairingLink::capture(id).unwrap();
+        assert_eq!(proof.commit(true, || ()), Some(()));
+        let syn = HANDOFF.lock().register_ingress(true, &peer_syn(6, 24));
+        finish_ingress(id, syn);
+        reach_handoff_barrier(id);
+        feedback(id, true);
+        let data = link_packet(0x40, 7, 10, &DETECT);
+        ingress.queue(false, &data[..11]);
+        assert_eq!(ingress.while_nbt_retirement_ready(proof, || 1), Some(1));
+        ingress.queue(false, &data[11..]);
+        for _ in 2..64 { ingress.queue(false, &data); }
+        assert_eq!(ingress.while_nbt_retirement_ready(proof, || 1), Some(1));
+        ingress.queue(true, &DETECT);
+        assert!(ingress.state.lock().overflow);
+        assert_eq!(ingress.while_nbt_retirement_ready(proof, || 1), None);
         clear_handoff(id);
     }
 

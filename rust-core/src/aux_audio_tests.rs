@@ -43,6 +43,9 @@ impl Fixture {
     async fn with_input(codec: AudioCodec, configure: impl FnOnce(&mut AirplayParams, &mut Value), input: Input)->Self {
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stream=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();let(peer,_)=listener.accept().await.unwrap();
+        // Match the real control socket. Kernel delayed ACKs run on wall time
+        // even when Tokio advances the audio clock between consecutive writes.
+        stream.set_nodelay(true).unwrap();
         let(r,w)=stream.into_split();let(control,_)=RtspChannel::spawn(r,w,None);
         let modes=Arc::new(Mutex::new(if input.retain_navigation { Modes::box_initial() } else { Modes::initial() }));
         let resource=Arc::new(SpeechResource::new(control.clone(),modes,Arc::new(AtomicBool::new(true))));
@@ -4772,6 +4775,10 @@ async fn winplay_retained_opus_keeps_contiguous_rtp_between_prompts() {
 #[tokio::test]
 async fn retained_navigation_waits_for_new_duck_on_wire_after_an_old_restore_was_written() {
     let mut f = Fixture::with_input(AudioCodec::Pcm, generic_receiver, Input::for_session(false, false)).await;
+    f.peer.set_nodelay(true).unwrap();
+    // Both prompts contain just one packet. A delayed scheduler tick could
+    // otherwise retire it before we can observe the ordering of gain and RTP.
+    let _clock = stepped_audio_clock();
     let kind = Kind::Navigation;
     start_retained_navigation(&mut f, 48_000).await;
     f.input.stop(kind);

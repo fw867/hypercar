@@ -6,6 +6,41 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AmapBackdropTest {
+    @Test fun lockedCardDoesNotWaitForThePreviousHomeSampleCooldown() {
+        val probe = MapBackdropCadence()
+        assertEquals(MapBackdropCadence.Sample.PERIODIC, probe.due(0, null))
+        assertNull(probe.due(100, 1))
+        assertNull(probe.due(499, 1))
+        assertEquals(MapBackdropCadence.Sample.LOCKED_CARD, probe.due(500, 1))
+        assertNull(probe.due(600, null)) // Fullscreen and back on the same screen cycle.
+        assertNull(probe.due(700, 1))
+        assertNull(probe.due(1_700, 1))
+        assertEquals(MapBackdropCadence.Sample.PERIODIC, probe.due(3_500, 1))
+    }
+
+    @Test fun unlockRetiresThePendingSampleAndRelockGetsAFreshWindow() {
+        val probe = MapBackdropCadence()
+        probe.due(0, null)
+        assertNull(probe.due(100, 1))
+        assertNull(probe.due(300, null))
+        assertNull(probe.due(500, null))
+        assertNull(probe.due(600, 3))
+        assertNull(probe.due(700, 4))
+        assertNull(probe.due(1_000, 4))
+        assertEquals(MapBackdropCadence.Sample.LOCKED_CARD, probe.due(1_100, 4))
+    }
+
+    @Test fun cardBlackIsDiagnosticOnlyAndPreservesNightAndMissingSamples() {
+        val pixels = IntArray(AmapBackdrop.WIDTH * AmapBackdrop.HEIGHT) { 0xff000000.toInt() }
+        assertEquals("unknown", AmapBackdrop.describe(null))
+        assertEquals("unknown", AmapBackdrop.describe(intArrayOf(pixels.first())))
+        assertEquals("black", AmapBackdrop.describe(pixels))
+        assertNull(AmapBackdrop.classify(pixels))
+        pixels[500] = 0xff181b20.toInt()
+        assertEquals("other", AmapBackdrop.describe(pixels))
+        assertEquals("flat", AmapBackdrop.describe(blank))
+    }
+
     @Test fun diagnosticsCanSeeFlatPatchesButOnlyLandscapePhoneUcarCanRecover() {
         val plain = IntArray(128 * 72) { 0xffeeeeee.toInt() }
         assertEquals(238, AmapBackdrop.flatShade(plain))

@@ -14,6 +14,48 @@ import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 
 class Iap2MediaBluetoothTest {
+    @Test fun negotiationDistinguishesEarlyDisconnectLocalStopAndActualTimeout() {
+        fun failure(alive: Boolean, stopped: Boolean = false): java.io.IOException {
+            val transport = Channel()
+            val channel = object : Iap2LinkChannel by transport {
+                override fun awaitReadyGeneration(timeoutMillis: Long): Long? {
+                    transport.open = alive
+                    return null
+                }
+                override val localStopRequested get() = stopped
+                override val closeReason get() = "Broken pipe"
+            }
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.HONDA_HFT1,
+                nanoTime = { transport.time }, verifyAccessory = ::fixtureProof)
+            return assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+        }
+        assertTrue(failure(false).message.orEmpty().contains("Broken pipe"))
+        assertTrue(failure(false, stopped = true) is java.io.InterruptedIOException)
+        assertEquals("iAP2 链路协商超时", failure(true).message)
+    }
+
+    @Test fun linkRestartAtDeadlineReportsTheActualTransportOutcome() {
+        fun failure(alive: Boolean, stopped: Boolean = false): java.io.IOException {
+            val transport = Channel()
+            val channel = object : Iap2LinkChannel by transport {
+                override val localStopRequested get() = stopped && transport.linkGeneration > 0L
+                override val closeReason get() = "EOF"
+                override fun recvControl(timeoutMillis: Long): ByteArray? {
+                    transport.time += 10_000_000_000L
+                    transport.linkGeneration++
+                    transport.open = alive
+                    return null
+                }
+            }
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.HONDA_HFT1,
+                nanoTime = { transport.time }, verifyAccessory = ::fixtureProof)
+            return assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+        }
+        assertTrue(failure(false).message.orEmpty().contains("EOF"))
+        assertTrue(failure(false, stopped = true) is java.io.InterruptedIOException)
+        assertEquals("iAP2 链路重协商超时", failure(true).message)
+    }
+
     @Test fun bluetoothSeekIsRevokedAsSoonAsTheLinkGenerationChangesBeforeTheWorkerResets() {
         val channel = Channel(subscribeEarly = true)
         val requests = mutableListOf<() -> Boolean>()

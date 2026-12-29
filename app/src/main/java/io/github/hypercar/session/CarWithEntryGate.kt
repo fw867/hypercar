@@ -99,15 +99,29 @@ internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
     @Synchronized fun mapOwner(attempt: Long, enabled: Boolean): String? =
         if (enabled && current(attempt)) mapOwner else null
 
-    @Synchronized fun cachedMapAccess(attempt: Long, enabled: Boolean, revision: Long, broker: Any?): MapAccess? =
-        access?.takeIf { enabled && current(attempt) && it.permissionRevision == revision && it.broker === broker }
+    // A HUD-only observer can check a pinned CarWith/Car+ window, but cannot
+    // grant mapOwner, capture a frame or advertise a type-111 stream.
+    @Synchronized fun hudMapOwner(attempt: Long): String? = provider?.packageName?.takeIf {
+        current(attempt) && !systemCarLife && (mapOwner == null || mapOwner == it)
+    }
+
+    private fun accessOwner(attempt: Long, hudOnly: Boolean) =
+        if (hudOnly) hudMapOwner(attempt) else mapOwner(attempt, enabled = true)
+
+    @Synchronized fun cachedMapAccess(attempt: Long, enabled: Boolean, revision: Long, broker: Any?,
+                                      hudOnly: Boolean = false): MapAccess? =
+        access?.takeIf { enabled && it.permissionRevision == revision && it.broker === broker &&
+            it.owner == accessOwner(attempt, hudOnly) }
 
     // Reserve ordering before Binder IPC. Neither a late grant nor a late denial may
     // replace a newer result. Never hold the session lock while querying Shizuku.
-    fun mapAccess(attempt: Long, enabled: Boolean, revision: Long = 0, query: () -> Any?): MapAccess? {
+    fun mapAccess(attempt: Long, enabled: Boolean, revision: Long = 0, hudOnly: Boolean = false,
+                  query: () -> Any?): MapAccess? {
         val check = synchronized(this) {
             if (!current(attempt)) return null
-            if (!enabled || mapOwner == null) {
+            if (!enabled || accessOwner(attempt, hudOnly) == null) {
+                // An inapplicable HUD-only request must not retire a video grant.
+                if (hudOnly) return null
                 completedCheck = ++nextCheck
                 retiredThrough = completedCheck
                 access = null
@@ -123,16 +137,16 @@ internal class CarWithEntryGate(private val stopDialer: (Long) -> Unit) {
             if (check <= completedCheck) {
                 // Concurrent checks of an unchanged grant are harmless, even if the
                 // slower one was checking an offer or the first byte of a frame.
-                return cachedMapAccess(attempt, true, revision, broker)
+                return cachedMapAccess(attempt, true, revision, broker, hudOnly)
             }
             completedCheck = check
-            val pkg = mapOwner ?: return null
+            val pkg = accessOwner(attempt, hudOnly) ?: return null
             if (broker == null) {
                 retiredThrough = check
                 access = null
                 return null
             }
-            cachedMapAccess(attempt, true, revision, broker)?.let { return it }
+            cachedMapAccess(attempt, true, revision, broker, hudOnly)?.let { return it }
             if (access != null) retiredThrough = check
             return MapAccess(pkg, broker, revision).also { access = it }
         }

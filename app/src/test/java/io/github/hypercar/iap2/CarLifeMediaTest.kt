@@ -13,6 +13,411 @@ class CarLifeMediaTest {
         mediaDetails = MediaPlaybackDetails(sessionRevision = 5, trackRevision = 15))
     private val entry = """{"source":"123","title":"Song","artist":"Artist","album":"Album","duration":123000,"songId":"777","count":9}"""
     private val packet = "[$entry]"
+    private val paused = track.copy(packageName = "com.tencent.qqmusic", title = "Old", paused = true,
+        playbackStatus = 2)
+    private val observed = track.copy(packageName = "com.luna.music", displayOnlyOwner = 4,
+        playing = true, playbackStatus = 1, mediaDetails = MediaPlaybackDetails(sessionRevision = -1))
+
+    @Test fun carWithObserverCannotOutliveItsMediaEdgeSelectionOrProjection() {
+        var time = 0L
+        val source = CarLifeMedia { time }
+        assertNull(source.playing(4))
+        source.mediaStatus(4, 1)
+        val edge = requireNotNull(source.playing(4))
+        assertNull(source.playing(5))
+        assertEquals(paused, source.displayPlayer(4, paused))
+        source.setDisplayPlayer(edge, paused, observed.copy(displayOnlyOwner = 5))
+        assertEquals(paused, source.displayPlayer(4, paused))
+        source.setDisplayPlayer(edge, paused, observed)
+        assertEquals(observed, source.displayPlayer(4, paused))
+        assertEquals(paused, source.displayPlayer(5, paused))
+        val other = paused.copy(mediaDetails = paused.mediaDetails.copy(trackRevision = 16))
+        assertEquals(other, source.displayPlayer(4, other))
+        source.playerChanged(other)
+        assertEquals(paused, source.displayPlayer(4, paused))
+        source.setDisplayPlayer(edge, paused, observed)
+        time = 10_000
+        assertFalse(source.displayPlayer(4, paused).available)
+        source.mediaStatus(4, 2)
+        source.mediaStatus(4, 1)
+        source.setDisplayPlayer(edge, paused, observed)
+        assertFalse(source.displayPlayer(4, paused).available)
+        val resumed = requireNotNull(source.playing(4))
+        source.setDisplayPlayer(resumed, paused, observed)
+        source.setDisplayPlayer(edge, paused, null)
+        assertEquals(observed, source.displayPlayer(4, paused))
+        source.setDisplayPlayer(resumed, paused, null)
+        assertFalse(source.displayPlayer(4, paused).available)
+        source.retire(4)
+        source.mediaStatus(5, 1)
+        source.setDisplayPlayer(resumed, paused, observed)
+        assertEquals(paused, source.displayPlayer(5, paused))
+    }
+
+    @Test fun carWithSingleSongRequiresMediaAndExpiresWithoutRevivingAnOldCover() {
+        var time = 0L
+        val source = CarLifeMedia { time }
+        val art = byteArrayOf(-1, -40, -1, 7)
+        source.receive(4, packet, paused, art, carWith = true)
+        assertNull(source.fallback(4, paused))
+        assertNull(source.fallbackSnapshot(4))
+        source.mediaStatus(4, 3)
+        source.mediaStatus(4, 1)
+        source.playerChanged(paused)
+        val song = requireNotNull(source.fallback(4, paused))
+        assertEquals(1, song.status)
+        assertEquals("Song", song.title)
+        assertArrayEquals(art, song.artwork)
+        assertFalse(song.canSeek)
+        assertNull(source.fallback(5, paused))
+        source.mediaStatus(4, 2)
+        assertEquals(2, source.fallback(4, paused)?.status)
+        source.mediaStatus(4, 1)
+        assertNull(source.fallback(4, paused))
+        assertFalse(source.displayPlayer(4, paused).available)
+        val next = packet.replace("Song", "Next")
+        source.receive(4, next, paused, carWith = true)
+        assertNotEquals(song.track(), source.fallback(4, paused)?.track())
+        assertEquals("Next", source.fallback(4, paused)?.title)
+        assertNull(source.fallback(4, paused)?.artwork)
+        time = 123_000
+        assertNull(source.fallback(4, paused))
+        source.receive(4, packet, paused, carWith = true)
+        source.setDisplayPlayer(requireNotNull(source.playing(4)), paused, observed)
+        assertNull(source.fallback(4, paused))
+        source.mediaStatus(4, 0)
+        assertNull(source.fallback(4, paused))
+    }
+
+    @Test fun carWithOnlyTheLatestUnconfirmedCmdCanMeetTheMediaDeadline() {
+        for (selected in listOf(NowPlaying(), paused)) {
+            var now = 0L
+            val source = CarLifeMedia { now }
+            val art = byteArrayOf(-1, -40, -1, 1)
+            source.receive(4, packet, selected, art, carWith = true)
+            now = 5_001
+            source.receive(4, packet, selected, carWith = true)
+            assertNull(source.fallback(4, selected))
+            now += 5_000
+            source.mediaStatus(4, 1)
+            val current = requireNotNull(source.fallback(4, selected))
+            assertEquals("Song", current.title)
+            assertNull(current.artwork)
+            source.mediaStatus(4, 0)
+            source.receive(4, packet, selected, carWith = true)
+            now += 4_999
+            source.receive(4, packet, selected, art, carWith = true)
+            now += 2
+            source.mediaStatus(4, 1)
+            assertSame(art, source.fallback(4, selected)?.artwork)
+        }
+    }
+
+    @Test fun carWithSameSongCmdAfterPauseMayLeadResumeButCannotInheritArtwork() {
+        for (selected in listOf(NowPlaying(), paused)) {
+            var now = 0L
+            val source = CarLifeMedia { now }
+            val art = byteArrayOf(-1, -40, -1, 4)
+            source.mediaStatus(4, 1)
+            source.receive(4, packet, selected, art, carWith = true)
+            val before = requireNotNull(source.fallback(4, selected))
+            source.mediaStatus(4, 2)
+            assertEquals(2, source.fallback(4, selected)?.status)
+            now = 6_000
+            source.receive(4, packet, selected, carWith = true)
+            assertNull(source.fallback(4, selected))
+            now += 5_000
+            source.mediaStatus(4, 1)
+            val resumed = requireNotNull(source.fallback(4, selected))
+            assertEquals(1, resumed.status)
+            assertEquals(before.title, resumed.title)
+            assertNotEquals(before.track(), resumed.track())
+            assertNull(resumed.artwork)
+            source.mediaStatus(4, 2)
+            source.receive(4, packet, selected, art, carWith = true)
+            now += 5_001
+            source.mediaStatus(4, 1)
+            assertNull(source.fallback(4, selected))
+        }
+    }
+
+    @Test fun carWithRepeatRequiresNewMetadataAndFencesThePreviousArtworkTransfer() {
+        for (selected in listOf(NowPlaying(), paused)) {
+            var now = 0L
+            val source = CarLifeMedia { now }
+            val art = byteArrayOf(-1, -40, -1, 4)
+            source.mediaStatus(4, 1)
+            source.receive(4, packet, selected, art, carWith = true)
+            val first = requireNotNull(source.fallback(4, selected))
+            now = 122_999
+            source.receive(4, packet, selected, carWith = true)
+            assertSame(art, source.fallback(4, selected)?.artwork)
+            assertEquals(first.track(), source.fallback(4, selected)?.track())
+            now++
+            assertNull(source.fallback(4, selected))
+            source.receive(4, packet, selected, carWith = true)
+            val repeat = requireNotNull(source.fallback(4, selected))
+            assertEquals(1, repeat.status)
+            assertNotEquals(first.track(), repeat.track())
+            assertNull(repeat.artwork)
+            now += 123_000
+            assertNull(source.fallback(4, selected))
+            source.mediaStatus(4, 0)
+            source.receive(4, packet, selected, carWith = true)
+            assertNull(source.fallback(4, selected))
+        }
+    }
+
+    @Test fun carWithWithoutSessionCannotReplayOldMusicOrArtworkAcrossMediaEdges() {
+        var now = 10L
+        val source = CarLifeMedia { now }
+        val none = NowPlaying()
+        val art = byteArrayOf(-1, -40, -1, 4)
+        fun song() = source.fallback(4, none)
+        source.receive(4, packet, none, art, carWith = true)
+        assertNull(song())
+        assertNull(source.fallbackSnapshot(4))
+        source.mediaStatus(4, 3)
+        source.mediaStatus(4, 1)
+        val first = requireNotNull(song())
+        assertArrayEquals(art, first.artwork)
+        assertNull(source.fallback(5, none))
+        source.mediaStatus(4, 2)
+        assertEquals(2, song()?.status)
+        source.mediaStatus(4, 1)
+        assertNull(song())
+        source.receive(4, packet, none, carWith = true)
+        assertNotEquals(first.track(), song()?.track())
+        assertNull(song()?.artwork)
+        source.mediaStatus(4, 3)
+        source.mediaStatus(4, 1)
+        assertNull(song())
+        source.mediaStatus(4, 2)
+        source.receive(4, packet.replace("Song", "Next"), none, carWith = true)
+        assertNull(song())
+        source.mediaStatus(4, 1)
+        assertEquals("Next", song()?.title)
+        assertNull(song()?.artwork)
+        now += 123_000
+        assertNull(song())
+        source.receive(4, packet, none, art, carWith = true)
+        source.playerChanged(observed)
+        assertNull(song())
+    }
+
+    @Test fun carWithIdenticalJpegKeepsTransferButReplacementRetiresQueuedChunks() {
+        for (selected in listOf(NowPlaying(), paused)) {
+            val source = CarLifeMedia()
+            source.mediaStatus(4, 1)
+            fun report(art: ByteArray?): Iap2NowPlaying {
+                source.receive(4, packet, selected, art, carWith = true)
+                return requireNotNull(source.fallback(4, selected))
+            }
+            val jpeg = byteArrayOf(-1, -40, -1, 1)
+            val original = report(jpeg)
+            val duplicate = report(jpeg.copyOf())
+            assertSame(original.artwork, duplicate.artwork)
+            assertEquals(original.track(), duplicate.track())
+            val changed = report(jpeg.copyOf().also { it[3] = 2 })
+            assertNotEquals(original.track(), changed.track())
+            assertSame(changed.artwork, report(null).artwork)
+            source.receive(4, packet.replace("777", "778"), selected, carWith = true)
+            val next = requireNotNull(source.fallback(4, selected))
+            assertNotEquals(changed.track(), next.track())
+            assertNull(next.artwork)
+        }
+    }
+
+    @Test fun repackagedDisplayCoverCannotCrossRecordingsOrSuppressAnotherSession() {
+        val cover = CarWithDisplayCover()
+        val first = Iap2NowPlayingTrack("com.luna.music", 33, "A", "Artist", "Old")
+        val next = first.copy(item = 34, title = "B", album = "New")
+        assertTrue(cover.accept(4, first, 11))
+        assertTrue(cover.accept(4, first.copy(trackRevision = 2), 11))
+        assertFalse(cover.accept(4, next, 11))
+        assertFalse(cover.accept(4, next, 11))
+        assertTrue(cover.accept(4, next, 12))
+        assertTrue(cover.accept(4, next.copy(trackRevision = 7), 12))
+        assertFalse(cover.accept(4, next, 11))
+        val third = next.copy(title = "C", item = 35)
+        assertTrue(cover.accept(4, third, 12))
+        assertTrue(cover.accept(4, third, 13))
+        assertFalse(cover.accept(4, third, 11))
+        assertFalse(cover.accept(4, third, 12))
+        assertTrue(cover.accept(4, third, 13))
+        assertTrue(cover.accept(5, first, 12))
+    }
+
+    @Test fun sameAlbumReturnWithoutItemIdsRestoresOnlyTheOriginalArtwork() {
+        val cover = CarWithDisplayCover()
+        val a = Iap2NowPlayingTrack("com.luna.music", null, "A", "Artist", "Album")
+        assertTrue(cover.accept(4, a, 1))
+        assertTrue(cover.accept(4, a.copy(title = "B"), 2))
+        assertTrue(cover.accept(4, a.copy(title = "C"), 3))
+        assertFalse(cover.accept(4, a, 3))
+        assertTrue(cover.accept(4, a, 1))
+        assertFalse(cover.accept(4, a, 2))
+        assertTrue(cover.accept(4, a.copy(trackRevision = 4), 1))
+    }
+
+    @Test fun queueLessSkipAfterReturnRejectsRepackagedArtWhenTheAlbumHasDifferentCovers() {
+        val cover = CarWithDisplayCover()
+        val a = Iap2NowPlayingTrack("com.luna.music", null, "A", "Artist", "Album")
+        val b = a.copy(title = "B")
+        val c = a.copy(title = "C")
+        fun publish(song: Iap2NowPlayingTrack, image: Long) =
+            cover.accept(4, song, image, withoutQueue = true)
+        assertTrue(publish(a, 1))
+        assertTrue(publish(b, 2))
+        assertTrue(publish(a, 1))
+        assertFalse(publish(c, 1))
+        assertFalse(publish(c, 2))
+        assertTrue(publish(c, 3))
+        assertTrue(publish(b, 2))
+
+        // A genuinely shared album cover remains usable on a new session.
+        assertTrue(cover.accept(5, a, 1, withoutQueue = true))
+        assertTrue(cover.accept(5, b, 1, withoutQueue = true))
+        assertTrue(cover.accept(5, a, 1, withoutQueue = true))
+        assertTrue(cover.accept(5, c, 1, withoutQueue = true))
+    }
+
+    @Test fun staleCarWithJpegCannotAttachToANewTitleOrReplaceItsFreshCover() {
+        for (selected in listOf(NowPlaying(), paused)) {
+            val source = CarLifeMedia()
+            source.mediaStatus(4, 1)
+            val previous = byteArrayOf(-1, -40, -1, 1)
+            val fresh = byteArrayOf(-1, -40, -1, 2)
+            val next = packet.replace("Song", "Next").replace("777", "778").replace("Album", "New")
+            source.receive(4, packet, selected, previous, carWith = true)
+            fun report(bytes: ByteArray): Iap2NowPlaying {
+                source.receive(4, next, selected, bytes, carWith = true)
+                return requireNotNull(source.fallback(4, selected))
+            }
+            val missing = report(previous.copyOf())
+            assertEquals("Next", missing.title)
+            assertNull(missing.artwork)
+            val current = report(fresh)
+            assertSame(fresh, current.artwork)
+            val late = report(previous.copyOf())
+            assertSame(fresh, late.artwork)
+            assertEquals(current.track(), late.track())
+            source.receive(4, packet, selected, previous, carWith = true)
+            assertSame(previous, source.fallback(4, selected)?.artwork)
+        }
+    }
+
+    @Test fun sameAlbumReturnRestoresOriginalArtEvenAfterTwoOtherTracks() {
+        for (selected in listOf(NowPlaying(), paused)) {
+            val source = CarLifeMedia()
+            source.mediaStatus(4, 1)
+            fun report(id: Int, art: Int?): Iap2NowPlaying {
+                val jpeg = art?.let { byteArrayOf(-1, -40, -1, it.toByte()) }
+                source.receive(4, packet.replace("777", id.toString()), selected, jpeg, carWith = true)
+                return requireNotNull(source.fallback(4, selected))
+            }
+            val original = report(777, 1)
+            assertNotNull(report(778, 2).artwork)
+            assertNotNull(report(779, 3).artwork)
+            assertNull(report(777, 3).artwork)
+            val restored = report(777, 1)
+            assertNotEquals(original.track(), restored.track())
+            assertArrayEquals(original.artwork, restored.artwork)
+            assertSame(restored.artwork, report(777, 2).artwork)
+        }
+    }
+
+    @Test fun aQueuedCmdSongIsValidForOnlyTheFirstQueueChange() {
+        val source = CarLifeMedia()
+        source.mediaStatus(4, 1)
+        val edge = requireNotNull(source.playing(4))
+        source.setDisplayPlayer(edge, paused, observed)
+        val next = packet.replace("\"123\"", "\"com.luna.music\"").replace("Song", "Next")
+        source.receive(4, next, paused, byteArrayOf(-1, -40, -1, 1), carWith = true)
+        source.setDisplayPlayer(edge, paused, null, queueChanged = true)
+        assertEquals("Next", source.fallback(4, paused)?.title)
+        source.setDisplayPlayer(edge, paused, null, queueChanged = true)
+        assertNull(source.fallback(4, paused))
+        source.setDisplayPlayer(edge, paused, observed)
+        assertEquals(observed, source.displayPlayer(4, paused))
+    }
+
+    @Test fun onlySamePlayerCanQueueANewSongAheadOfTheAndroidCallback() {
+        var now = 10L
+        val source = CarLifeMedia { now }
+        source.mediaStatus(4, 1)
+        val edge = requireNotNull(source.playing(4))
+        val next = packet.replace("\"123\"", "\"com.luna.music\"").replace("Song", "Next")
+        for (scenario in listOf("other", "fresh", "expired", "lost", "paused")) {
+            source.setDisplayPlayer(edge, paused, observed)
+            val update = if (scenario == "other") next.replace("com.luna.music", "com.tencent.qqmusic") else next
+            source.receive(4, update, paused, carWith = true)
+            assertEquals(observed, source.displayPlayer(4, paused))
+            assertNull(source.fallback(4, paused))
+            if (scenario == "expired") now += 5_001
+            if (scenario == "paused") source.mediaStatus(4, 2)
+            source.setDisplayPlayer(edge, paused, null, queueChanged = scenario != "lost")
+            if (scenario == "fresh") assertEquals("Next", source.fallback(4, paused)?.title)
+            else assertNull(source.fallback(4, paused))
+        }
+    }
+
+    @Test fun carWithCannotTurnAnUnrelatedPausedPlayerIntoCurrentMusic() {
+        var time = 0L
+        val source = CarLifeMedia { time }
+        source.receive(4, packet, paused, carWith = true)
+        time = 5_001
+        source.mediaStatus(4, 1)
+        assertNull(source.fallback(4, paused))
+        source.receive(4, packet, paused)
+        assertNull(source.fallback(4, paused))
+        val buffering = paused.copy(paused = false)
+        source.receive(4, packet, buffering, carWith = true)
+        assertNull(source.fallback(4, buffering))
+        for (invalid in listOf("[$entry,$entry]", "invalid", packet.replace("777", ""),
+            packet.replace("\"123\"", "\"unknown\""), packet.replace("Artist", " "))) {
+            source.receive(4, packet, paused, carWith = true)
+            assertNotNull(source.fallback(4, paused))
+            source.receive(4, invalid, paused, carWith = true)
+            assertNull(source.fallback(4, paused))
+        }
+        source.receive(4, packet, paused, carWith = true)
+        source.playerChanged(paused.copy(paused = false, playing = true, playbackStatus = 1))
+        assertNull(source.fallback(4, paused))
+        source.receive(4, packet, paused, carWith = true)
+        source.receive(4, "", paused, carWith = true)
+        assertNull(source.playing(4))
+        assertNull(source.fallback(4, paused))
+    }
+
+    @Test fun carWithExactPausedSessionKeepsItsStatusAndQueueDuringUnrelatedMedia() {
+        val selected = paused.copy(title = "Song")
+        val exact = packet.replace("\"123\"", "\"com.tencent.qqmusic\"")
+        media.mediaStatus(4, 1)
+        media.receive(4, exact, selected, carWith = true)
+        assertNull(media.fallback(4, selected))
+        assertEquals(selected, media.displayPlayer(4, selected))
+        val snapshot = media.enrich(4, selected, Iap2NowPlaying(status = 2))
+        assertEquals(2, snapshot.status)
+        assertEquals(777L, snapshot.carLifeItemId)
+        assertEquals(9, snapshot.details.queueCount)
+    }
+
+    @Test fun replacementInitNeedsFreshCarWithSongAndOldRetirementCannotClearIt() {
+        media.mediaStatus(4, 1)
+        media.receive(4, packet, paused, carWith = true)
+        media.mediaStatus(4, 2)
+        media.mediaStatus(4, 3)
+        media.mediaStatus(4, 1)
+        assertNull(media.fallback(4, paused))
+        assertFalse(media.displayPlayer(4, paused).available)
+        media.mediaStatus(5, 1)
+        media.receive(5, packet.replace("Song", "New"), paused, carWith = true)
+        media.retire(4)
+        assertEquals("New", media.fallback(5, paused)?.title)
+        media.retire(5)
+        assertNull(media.fallback(5, paused))
+    }
 
     @Test fun carPlusOnlyFallbackExpiresAndRejectsAmbiguousOrStaleSongs() {
         var now = 0L

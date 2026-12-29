@@ -32,6 +32,9 @@ internal data class CarWithMapIdentity(
             ?.takeIf { it in 72..960 }
     }
     val xiaomiAmap get() = id > 0 && type == 5 && ownerPackage == CarWithSourceProvider.Xiaomi.packageName && windowToken == null
+    // The bare display is also used during discovery. Only the visible phone
+    // AMap activity has both the window token and a verified layer identity.
+    val boundXiaomiAmap get() = xiaomiAmap && layerPackage == null && amapWindowToken != null && surfaceKey != null
     val boundXiaomiWindow get() = ownerPackage == CarWithSourceProvider.Xiaomi.packageName &&
         (contentWindow || amapWindowToken != null)
     val mapProvider get() = when {
@@ -58,6 +61,11 @@ internal data class CarWithMapIdentity(
     val carPlusOwner get() = isCarPlusOwner(ownerPackage, ownerUid)
     val boundCarPlusMap get() = id > 0 && type == 5 && windowToken != null && carPlusOwner &&
         (ownerPackage.isNotEmpty() || carPlusHostToken != null)
+    // Car+ supplies the visible UCar activity token (and a separate Car+ host
+    // token on anonymous displays), never Xiaomi's tagged surface identity.
+    val boundCarPlusAmap get() = boundCarPlusMap && layerPackage == null &&
+        amapWindowToken == null && surfaceKey == null
+    val boundLinkAmap get() = boundCarPlusAmap || boundXiaomiAmap
     val fastAmapCapture get() = xiaomiAmap || boundCarPlusMap
     val requiresWindowProof get() = systemMapWindow || boundXiaomiWindow || boundCarPlusMap
     fun displayOnly() = copy(windowToken = null, carPlusHostToken = null, surfaceKey = null, amapWindowToken = null, layerPackage = null)
@@ -172,7 +180,7 @@ internal data class CarWithMapObservation(
                     if (it.contentWindow) it.ownerPackage == owner && hasFocus && fields?.last() in focusValues &&
                         (system || it.xiaomiParent || fields?.last() == "away")
                     else if (it.amapWindowToken != null) it.ownerPackage == owner && hasFocus
-                    else if (trackedCarPlus) hasFocus && it.carPlusOwner && it.windowToken != null
+                    else if (trackedCarPlus) hasFocus && fields?.last() in focusValues && it.boundCarPlusAmap
                     else it.ownerPackage == owner && (!system || hasFocus && it.windowToken != null)
                 }
             val parent = source?.takeIf { it.xiaomiParent || owner != CarWithSourceProvider.Xiaomi.packageName }?.uniqueId
@@ -184,6 +192,29 @@ internal data class CarWithMapObservation(
             return CarWithMapObservation(source, focused, parent)
         }
         private val focusValues = setOf("focused", "away", "unknown")
+    }
+}
+
+/** A HUD reader only renews demand. Only the observer can renew a window proof. */
+internal class CarWithHudMapDemand {
+    companion object { const val PROOF_TIMEOUT_MS = 2_500L }
+    @Volatile private var requestedUntil = 0L
+
+    fun request(now: Long) { requestedUntil = now + 5_000L }
+    fun clear() { requestedUntil = 0L }
+    fun active(now: Long) = now < requestedUntil
+    fun verified(sampledAt: Long, now: Long) = now - sampledAt in 0L until PROOF_TIMEOUT_MS
+
+    class Proof(val generation: Long, @Volatile var sampledAt: Long)
+
+    // The observer serializes publication. A query can start before the previous
+    // proof expires but finish after it. That gap requires new guidance, even
+    // when DisplayManager reports the same display, window and layer identifiers.
+    fun confirm(previous: Proof?, request: Long, sampledAt: Long, finishedAt: Long): Proof? {
+        if (!verified(sampledAt, finishedAt) || previous != null && sampledAt < previous.sampledAt) return null
+        if (previous == null || !verified(previous.sampledAt, finishedAt)) return Proof(request, sampledAt)
+        previous.sampledAt = sampledAt
+        return previous
     }
 }
 

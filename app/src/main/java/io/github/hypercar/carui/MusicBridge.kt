@@ -26,6 +26,8 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import androidx.core.app.NotificationManagerCompat
 import io.github.hypercar.core.RustCoreBridge
+import io.github.hypercar.iap2.CarLifeMedia
+import io.github.hypercar.iap2.Iap2NowPlayingSource
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.EngineCallbackGate
 import io.github.hypercar.shizuku.ExecResult
@@ -132,6 +134,11 @@ private fun MediaController.isLocalMusic(context: Context?, preferred: String?):
         info.audioAttributes.contentType == AudioAttributes.CONTENT_TYPE_MUSIC ||
         runCatching { context?.packageManager?.getApplicationInfo(packageName, 0)?.category }.getOrNull() == ApplicationInfo.CATEGORY_AUDIO
 }
+
+private fun playerLabel(context: Context?, pkg: String): String = runCatching {
+    val pm = context?.packageManager ?: return@runCatching pkg
+    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString().ifBlank { pkg }
+}.getOrDefault(pkg)
 
 internal fun <T : Any, K> shortVideoPauseTargets(
     active: List<T>?, selected: T?, tokenOf: (T) -> K, isActiveMusic: (T) -> Boolean,
@@ -242,6 +249,10 @@ data class NowPlaying(
     internal val playbackRun: Long = 0,
     internal val lyricRevision: Long = 0,
     internal val artworkGeneration: Int = albumArt?.generationId ?: 0,
+    // iAP2 status 2 also covers buffering/connecting. Only a real pause can be stale.
+    internal val paused: Boolean = false,
+    internal val displayOnlyOwner: Long? = null,
+    internal val displayWithoutQueue: Boolean = false,
 )
 
 /** Position and rate at a timestamp from the consumer's monotonic clock. */
@@ -316,6 +327,240 @@ internal fun observeMediaSessions(carListening: Boolean, browserActive: Boolean)
 
 internal fun useMusicSessionFallback(source: String?, access: Boolean, attached: Boolean) =
     source == "car_ui" && access && !attached
+
+internal fun <T> carWithDisplayPlayer(
+    players: List<T>, playing: (T) -> Boolean, music: (T) -> Boolean,
+): T? = players.singleOrNull(playing)?.takeIf(music)
+
+// LatestMusicQuery delivers only its current ticket on the main thread. Only
+// a usable reply earns the normal five-second interval within the ten-second TTL.
+internal class CarWithDisplayPoll {
+    private var startedAt: Long? = null
+    private var completed = false
+
+    fun begin(now: Long, force: Boolean = false, awaitingReturn: Boolean = false): Boolean {
+        val age = startedAt?.let { now - it }
+        // An exception or stalled Binder call may deliver no callback at all.
+        if (!force && age != null && (age <= 2_000 || completed && !awaitingReturn && age < 5_000)) return false
+        startedAt = now
+        completed = false
+        return true
+    }
+
+    fun accept(now: Long, current: Boolean): Boolean {
+        val start = startedAt ?: return false
+        completed = current && now - start in 0..2_000L
+        if (!completed) retry()
+        return completed
+    }
+
+    fun retry() { startedAt = null }
+}
+
+/** Android delivers active queue IDs, metadata and artwork independently.
+ * Keep recording identities and bitmap generations, never the bitmaps. */
+internal class CarWithDisplayTracks(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }) {
+    data class Song(val id: String?, val text: MusicTrackText, val album: String, val durationMs: Long) {
+        fun differsFrom(other: Song) = text != other.text || id != null && other.id != null && id != other.id
+
+        // A player can fill in the album and duration after it has published the
+        // title. Keep that title visible during the new Binder read only when
+        // the recording is identified and no known field is being replaced.
+        fun completes(other: Song) = id != null && id == other.id && matchesAnnouncement(other)
+
+        // A skip to a different title can be confirmed without a media ID.
+        // Do not relax sameRecording() when proving a return to the old title.
+        fun matchesAnnouncement(other: Song) = text == other.text && (other.id == null || id == other.id) &&
+            (other.album.isBlank() || album == other.album) &&
+            (other.durationMs == 0L || durationMs == other.durationMs)
+
+        fun sameRecording(other: Song) = this == other || completes(other)
+    }
+    data class Accepted(val revision: Long, val allowArtwork: Boolean, val withoutQueue: Boolean)
+
+    private var revision = 0L
+    private var queue: Long? = null
+    private var queueCallbackAt: Long? = null
+    private var song: Song? = null
+    private var songQueue: Long? = null
+    private var returnedAt: Long? = null
+    private var waitingForSong = false
+    private var pendingSong: Song? = null
+    private var pendingSince = 0L
+    private var repeatedSong = false
+    private var originalReadAt: Long? = null
+    private var earlyMetadataAt: Long? = null
+    private data class Cover(val song: Song, val generation: Int)
+    private val covers = ArrayDeque<Cover>(3)
+    private val rejectedCovers = ArrayDeque<Cover>(2)
+    private val cover get() = covers.lastOrNull()?.generation ?: 0
+    private var previousCover = 0
+    private var playing = true
+
+    private fun inReturnWindow(now: Long) = returnedAt?.let { now - it in 0..2_000L } == true
+    val confirmedReturn: Boolean get() = playing && !waitingForSong && inReturnWindow(nowMs())
+
+    val awaitingReturnRead: Boolean get() =
+        playing && queue == null && pendingSong != null && (confirmedReturn || repeatedSong || originalReadAt != null)
+
+    fun changedQueue(queueId: Long?) = queueId != null && queue != null && queueId != queue
+
+    // Ignore progress callbacks. A pause followed immediately by PLAYING must
+    // still invalidate a read started before either callback.
+    fun playback(active: Boolean, queueId: Long?): Boolean {
+        if (changedQueue(queueId)) queueCallbackAt = nowMs()
+        return updatePlayback(active, queueId)
+    }
+
+    private fun updatePlayback(active: Boolean, queueId: Long?, observedAt: Long? = null): Boolean {
+        val moved = changedQueue(queueId)
+        if (queueId != null) queue = queueId
+        if (moved) {
+            val now = observedAt ?: nowMs()
+            returnedAt = if (queueId == songQueue) now else null
+            waitingForSong = song != null && earlyMetadataAt?.let { now - it in 0..2_000L } != true
+            if (!waitingForSong && song != null) songQueue = queueId
+        }
+        if (!active || moved) {
+            earlyMetadataAt = null
+            originalReadAt = null
+            repeatedSong = false
+            if (!active && queue == null) returnedAt = null
+        }
+        if (!moved && playing == active) return false
+        playing = active
+        revision++
+        return true
+    }
+
+    fun metadataChanged(next: Song?): Boolean {
+        // A duplicate of the previous callback cannot cancel an announced skip.
+        val prior = song
+        if (next != null && prior != null) {
+            if (next.sameRecording(prior)) {
+                repeatedSong = pendingSong != null
+                return false
+            }
+            if (next.differsFrom(prior)) {
+                // Several skips can arrive before a Binder query catches up. A
+                // duplicate B after A → B → A must not revoke the return hint.
+                val pending = pendingSong
+                if (pending == null || pending.differsFrom(next)) {
+                    pendingSince = nowMs()
+                    pendingSong = next
+                    repeatedSong = false
+                    originalReadAt = null
+                } else if (next.id != null) {
+                    // A partial repeat may omit the ID, but cannot revoke a known one.
+                    pendingSong = next
+                }
+                // Keep a verified return visible until the fresh read confirms
+                // a real skip. The observer still requests that read immediately.
+                if (queue == null && confirmedReturn) return false
+            }
+        }
+        revision++
+        return true
+    }
+
+    // A skipped recording can be observed only once, in a discarded Binder read.
+    // Its bitmap can still be attached to the title that follows.
+    private fun rememberRejectedCover(next: Song, generation: Int) {
+        if (generation == 0 || covers.any { it.generation == generation } ||
+            rejectedCovers.any { it.generation == generation }) return
+        if (rejectedCovers.size == 2) rejectedCovers.removeFirst()
+        rejectedCovers.addLast(Cover(next, generation))
+    }
+
+    fun accept(queueId: Long?, next: Song, generation: Int): Accepted? {
+        if (!playing) return null
+        val now = nowMs()
+        val moved = changedQueue(queueId)
+        val prior = song
+        val changed = prior != null && next.differsFrom(prior)
+        val expected = pendingSong
+        // PlaybackState and metadata are separate Binder reads. A previous
+        // queue ID must not roll back a newer callback and consume its song.
+        if (moved && queueCallbackAt?.let { now - it in 0..2_000L } == true) {
+            if (changed && (expected == null || next.differsFrom(expected))) rememberRejectedCover(next, generation)
+            return null
+        }
+        // A → B → A can complete before a single read of B.
+        val original = prior != null && next.sameRecording(prior)
+        val withoutQueue = queueId == null && queue == null
+        if (!withoutQueue && !waitingForSong && !inReturnWindow(now)) returnedAt = null
+        val returned = if (withoutQueue) inReturnWindow(now)
+            else queueId != null && queueId == songQueue && (moved || returnedAt != null)
+        if (returned && moved) updatePlayback(true, queueId, now)
+        val pendingFresh = now - pendingSince in 0..2_000L
+        val confirmedSkip = withoutQueue && changed && expected != null && next.matchesAnnouncement(expected)
+        val conflictsWithReturn = inReturnWindow(now) && !(returned && original) && !confirmedSkip
+        // A duplicate callback for A cannot veto a new C announced after
+        // the return was confirmed, even if the read finishes past the deadline.
+        val repeatConflict = withoutQueue && repeatedSong && pendingFresh && !original &&
+            !(confirmedSkip && inReturnWindow(pendingSince))
+        if (conflictsWithReturn || repeatConflict) {
+            if (changed) rememberRejectedCover(next, generation)
+            return null
+        }
+        // A → B → A → C can report either A's or B's generation alongside C.
+        // Keep only identities, so returning to B can still reuse its own art.
+        val foreignCover = generation != 0 &&
+            covers.any { it.generation == generation && next.differsFrom(it.song) }
+        fun blockedCover() = foreignCover || generation == previousCover ||
+            rejectedCovers.any { it.generation == generation }
+        // A rejected bitmap must not clear an already restored image.
+        if (returned && original && !waitingForSong && inReturnWindow(now) &&
+            generation != 0 && blockedCover()) return null
+        // A partial or missing callback cannot confirm a return on its own.
+        // With no queue ID, require two matching reads separated by the guard
+        // interval if we never got a complete callback for the original song.
+        if (withoutQueue && expected != null && original && originalReadAt == null) originalReadAt = now
+        // After a confirmed return, the next callback may lead the Binder
+        // snapshot. Reading A again must not consume the pending skip to C.
+        if (withoutQueue && returned && expected != null && original) return null
+        val repeatedRead = withoutQueue && originalReadAt?.let { now - it > 2_000L } == true
+        val replay = original && (returned || (repeatedSong || repeatedRead) && !waitingForSong && !moved &&
+            queueId == songQueue && now - pendingSince > 2_000L)
+        // Seeing a song other than the old one isn't enough when the latest
+        // callback already named the next song.
+        if (!replay && pendingFresh && expected != null &&
+            (next.differsFrom(expected) || expected.id != null && next.id == null)) {
+            if (changed && next.differsFrom(expected)) rememberRejectedCover(next, generation)
+            return null
+        }
+        if (moved && !returned) updatePlayback(true, queueId, now)
+        if ((waitingForSong || expected != null) && !changed && !replay) return null
+        // The new recording can precede its queue callback. Duplicate metadata
+        // and progress must neither discard nor extend that short allowance.
+        if (changed) {
+            earlyMetadataAt = if (!waitingForSong && !moved && queue != null && queueId == queue) now else null
+            // B may have published no art. The last generation then still
+            // belongs to A and is valid again when the player returns to A.
+            previousCover = if (covers.lastOrNull()?.song?.let(next::sameRecording) == true) 0 else cover
+            rejectedCovers.removeAll { next.matchesAnnouncement(it.song) }
+        }
+        if (queueId != null) queue = queueId
+        if (queueId != null || !original) songQueue = queueId
+        waitingForSong = false
+        pendingSong = null
+        repeatedSong = false
+        originalReadAt = null
+        // The first confirmed A can still be followed by a read pairing A's
+        // queue with B's title. Keep the original deadline, never extend it.
+        if (withoutQueue && (replay && !returned || confirmedSkip)) returnedAt = now
+        else if (!replay) returnedAt = null
+        if (!original) revision++
+        song = next
+        val allow = generation != 0 && !blockedCover()
+        if (allow && (cover != generation || covers.lastOrNull()?.song != next)) {
+            covers.removeAll { it.generation == generation || next.sameRecording(it.song) }
+            if (covers.size == 3) covers.removeFirst()
+            covers.addLast(Cover(next, generation))
+        }
+        return Accepted(revision, allow, withoutQueue)
+    }
+}
 
 internal fun musicSessionPreference(handoff: Boolean, current: String?, chosen: String?,
     default: String, saved: String?): String? =
@@ -842,6 +1087,7 @@ object MusicBridge {
         if (!stillCurrent()) return@onMusicThread
         val newSession = projectionMediaDiagnostics?.let { it.engine == owner && it.attempt == attempt && it.source == source } != true
         if (newSession) {
+            stopDisplayObserver()
             stopFallback()
             lastDockClick = null
         }
@@ -1116,6 +1362,7 @@ object MusicBridge {
     fun onCarDisconnected(owner: Long = playbackEngine) = onMusicThread {
         io.github.hypercar.iap2.Iap2NowPlayingSource.carLife.retire(owner)
         if (owner != playbackEngine) return@onMusicThread
+        stopDisplayObserver()
         lastDockClick = null
         toggleEdges.reset()
         pendingResume = null
@@ -1297,6 +1544,7 @@ object MusicBridge {
     }
 
     private fun clearController() {
+        stopDisplayObserver()
         closeNeteaseBrowser()
         qishui.clear()
         lyrics.clear()
@@ -1314,10 +1562,173 @@ object MusicBridge {
         ratingType = Rating.RATING_NONE
     }
 
+    // Xiaomi can route music through 9240 while the preferred player stays paused.
+    // This observer only supplies iAP2 metadata. Never bind it as the controller
+    // for keys, auto-play, audio ownership, the self-drawn card or browser.
+    private data class DisplaySnapshot(val player: MediaController, val queueId: Long?,
+        val song: CarWithDisplayTracks.Song, val music: NowPlaying)
+
+    private fun displaySong(pkg: String, md: MediaMetadata): CarWithDisplayTracks.Song? {
+        val text = musicTrackText(md::getString)
+        if (text.title.isBlank()) return null
+        return CarWithDisplayTracks.Song(
+            playbackMediaId(pkg, md.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))?.takeIf { it.isNotBlank() },
+            text, md.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty(),
+            md.getLong(MediaMetadata.METADATA_KEY_DURATION).coerceAtLeast(0))
+    }
+
+    private val displayQueries by lazy { musicQuery<DisplaySnapshot?>("instrument-session-query") }
+    private var displayTracks: Pair<MediaSession.Token, CarWithDisplayTracks>? = null
+    private var displayController: MediaController? = null
+    private var displayCallback: MediaController.Callback? = null
+    private var displayEdge: CarLifeMedia.Playing? = null
+    private val displayPoll = CarWithDisplayPoll()
+    private var displayRevision = 0L
+    private var lastDisplayReason = ""
+
+    private fun displaySignal(): CarLifeMedia.Playing? {
+        val projection = projectionMediaDiagnostics ?: return null
+        if (projection.source != "carwith" || browserScope != null || !_state.value.paused ||
+            permissionDenied || projection.engine != HyperCarRepo.projectionOwner.value ||
+            !HyperCarRepo.xiaomiInstrumentMapSelected) return null
+        return Iap2NowPlayingSource.carLife.playing(projection.engine)
+    }
+
+    private fun stopDisplayObserver(forgetTrack: Boolean = true) {
+        if (forgetTrack) displayTracks = null else displayTracks?.second?.playback(false, null)
+        val edge = displayEdge ?: return
+        displayEdge = null
+        displayQueries.invalidate()
+        Iap2NowPlayingSource.carLife.setDisplayPlayer(edge, _state.value, null)
+        displayCallback?.let { old -> runCatching { displayController?.unregisterCallback(old) } }
+        displayController = null
+        displayCallback = null
+    }
+
+    private fun refreshDisplayObserver(force: Boolean = false) {
+        val edge = displaySignal()
+        if (displayEdge !== edge) stopDisplayObserver(forgetTrack = false)
+        if (edge == null) return
+        val context = sessionContext ?: return
+        val selected = controller?.sessionToken ?: return
+        if (!displayPoll.begin(SystemClock.elapsedRealtime(), force || displayEdge !== edge,
+                displayTracks?.second?.awaitingReturnRead == true)) return
+        displayEdge = edge
+        val track = Iap2NowPlayingSource.artworkKey(_state.value)
+        val selection = packageSwitchRevision.get()
+        val epoch = snapshotEpoch.capture()
+        displayQueries.submit({
+            val candidates = context.getSystemService(MediaSessionManager::class.java)
+                ?.getActiveSessions(ComponentName(context, MusicNotificationListener::class.java)).orEmpty()
+            val active = carWithDisplayPlayer(candidates, {
+                it.playbackState?.state == PlaybackState.STATE_PLAYING
+            }, {
+                it.sessionToken != selected && it.isLocalMusic(context, null) &&
+                    it.playbackInfo?.audioAttributes?.usage == AudioAttributes.USAGE_MEDIA
+            }) ?: return@submit null
+            val ps = active.playbackState?.takeIf { it.state == PlaybackState.STATE_PLAYING } ?: return@submit null
+            val md = active.metadata ?: return@submit null
+            val song = displaySong(active.packageName, md) ?: return@submit null
+            val cover = listOf(MediaMetadata.METADATA_KEY_ALBUM_ART, MediaMetadata.METADATA_KEY_ART,
+                MediaMetadata.METADATA_KEY_DISPLAY_ICON).firstNotNullOfOrNull { key ->
+                md.getBitmap(key)?.takeUnless { it.isRecycled }
+            }
+            val item = song.id?.let {
+                java.util.UUID.nameUUIDFromBytes("${active.packageName}\u0000$it".encodeToByteArray()).mostSignificantBits
+            }
+            DisplaySnapshot(active, ps.knownActiveQueueId(), song, NowPlaying(available = true, packageName = active.packageName,
+                appLabel = playerLabel(context, active.packageName), title = song.text.title, artist = song.text.artist, albumArt = cover,
+                album = song.album,
+                playing = true, playbackStatus = 1, positionAnchor = playingAnchor(ps),
+                positionMs = ps.position.coerceAtLeast(0),
+                durationMs = song.durationMs,
+                mediaDetails = MediaPlaybackDetails(itemId = item, speed = ps.playbackSpeed),
+                displayOnlyOwner = edge.owner))
+        }, { result ->
+            val current = edge === displaySignal() && context === sessionContext &&
+                snapshotEpoch.acceptsPlayback(epoch) && snapshotEpoch.acceptsMetadata(epoch) &&
+                selected == controller?.sessionToken && selection == packageSwitchRevision.get() &&
+                track == Iap2NowPlayingSource.artworkKey(_state.value)
+            if (!displayPoll.accept(SystemClock.elapsedRealtime(), current)) return@submit
+            if (result != null && result.player.sessionToken != displayController?.sessionToken) {
+                stopDisplayObserver(forgetTrack = false)
+                displayEdge = edge
+                displayRevision++
+                val player = result.player
+                val tracks = displayTracks?.takeIf { it.first == player.sessionToken }?.second
+                    ?: CarWithDisplayTracks().also { displayTracks = player.sessionToken to it }
+                tracks.playback(true, result.queueId)
+                tracks.accept(result.queueId, result.song, result.music.artworkGeneration)
+                val observer = object : MediaController.Callback() {
+                    private fun changed(clear: Boolean, queueChanged: Boolean = false) {
+                        if (clear) Iap2NowPlayingSource.carLife.setDisplayPlayer(edge, _state.value, null, queueChanged)
+                        refreshDisplayObserver(force = true)
+                    }
+                    override fun onMetadataChanged(metadata: MediaMetadata?) {
+                        if (displayCallback !== this) return
+                        val song = metadata?.let { runCatching { displaySong(player.packageName, it) }.getOrNull() }
+                        changed(tracks.metadataChanged(song))
+                    }
+                    override fun onSessionDestroyed() {
+                        if (displayCallback !== this) return
+                        stopDisplayObserver()
+                        refreshDisplayObserver(force = true)
+                    }
+                    override fun onPlaybackStateChanged(state: PlaybackState?) {
+                        if (displayCallback !== this) return
+                        val playing = state?.state == PlaybackState.STATE_PLAYING
+                        val queue = state?.knownActiveQueueId()
+                        val moved = playing && tracks.changedQueue(queue)
+                        if (tracks.playback(playing, queue)) changed(clear = true, queueChanged = moved)
+                    }
+                }
+                displayController = player
+                displayCallback = observer
+                if (runCatching { player.registerCallback(observer, main) }.isFailure) {
+                    stopDisplayObserver()
+                    return@submit
+                }
+                // A player can pause or switch tracks between discovery and subscription.
+                // Only a second read fenced by this registration may reach the receiver.
+                refreshDisplayObserver(force = true)
+                return@submit
+            }
+            // Keep a paused observer subscribed for a prompt resume within this MEDIA edge.
+            // No prior title or artwork can be returned while the session is ambiguous.
+            val music = result?.let { sample ->
+                val item = sample.music
+                val tracks = displayTracks?.second ?: return@let null
+                val accepted = tracks.accept(sample.queueId, sample.song, item.artworkGeneration)
+                if (accepted == null) {
+                    // A late, mismatched sample must not blank a verified return.
+                    // Actual queue changes and pauses already clear it in the callback.
+                    if (tracks.confirmedReturn) {
+                        // Retry a lagging snapshot on the next existing ticker
+                        // turn. Do not supersede a Binder query still in flight.
+                        displayPoll.retry()
+                        return@submit
+                    }
+                    return@let null
+                }
+                item.copy(albumArt = item.albumArt.takeIf { accepted.allowArtwork },
+                    artworkGeneration = if (accepted.allowArtwork) item.artworkGeneration else 0,
+                    displayWithoutQueue = accepted.withoutQueue,
+                    mediaDetails = item.mediaDetails.copy(sessionRevision = -displayRevision, trackRevision = accepted.revision))
+            }
+            Iap2NowPlayingSource.carLife.setDisplayPlayer(edge, _state.value, music)
+            val reason = "owner=${edge.owner} selected=paused candidate=${if (music == null) "none-or-ambiguous" else "unique-local"}"
+            if (lastDisplayReason != reason) {
+                lastDisplayReason = reason
+                HyperCarRepo.log("IAP2-NOWPLAYING: CarWith $reason")
+            }
+        })
+    }
+
     private val ticker = object : Runnable {
         override fun run() {
             if (sessionContext == null) return
             if (controller != null) publish()
+            refreshDisplayObserver()
             if ((CarUiCaster.running || service == null) && SystemClock.elapsedRealtime() - lastRefreshAt >= 5_000) choose()
             resumeAfterReconnect()
             main.postDelayed(this, 1_000)
@@ -1460,7 +1871,10 @@ object MusicBridge {
         if (sessionsListener == null && msm != null) {
             val listener = object : MediaSessionManager.OnActiveSessionsChangedListener {
                 override fun onActiveSessionsChanged(list: List<MediaController>?) {
-                    if (sessionsListener === this) choose(list)
+                    if (sessionsListener === this) {
+                        choose(list)
+                        refreshDisplayObserver(force = true)
+                    }
                 }
             }
             sessionsListener = listener
@@ -1714,10 +2128,7 @@ object MusicBridge {
         val ps = playback
         val pkg = c.packageName
         val ctx = sessionContext
-        val label = runCatching {
-            val ai = ctx!!.packageManager.getApplicationInfo(pkg, 0)
-            ctx.packageManager.getApplicationLabel(ai).toString()
-        }.getOrDefault(pkg)
+        val label = playerLabel(ctx, pkg)
         val track = musicTrackText { md?.getString(it) }
         val rating = md?.getRating(MediaMetadata.METADATA_KEY_USER_RATING)?.takeIf { it.isRated }
         val actions = ps?.actions ?: 0L
@@ -1760,6 +2171,7 @@ object MusicBridge {
             albumArt = art,
             artworkPending = art == null && MusicArtwork.isResolving,
             playing = ps?.state == PlaybackState.STATE_PLAYING,
+            paused = ps?.state == PlaybackState.STATE_PAUSED,
             positionMs = positionAnchor?.positionAt(nowMs, durationMs)
                 ?: (ps?.position ?: 0L).coerceIn(0L, if (durationMs > 0) durationMs else Long.MAX_VALUE),
             durationMs = durationMs,
@@ -2092,6 +2504,12 @@ object MusicBridge {
         job.start()
     }
 
+    // A CarWith display-only track (or a cleared display between tracks) must
+    // never authorize a seek on the user's unrelated paused controller.
+    private fun controlsTrack(track: io.github.hypercar.iap2.Iap2NowPlayingTrack) =
+        !HyperCarRepo.xiaomiInstrumentMapSelected || !_state.value.paused ||
+            track == Iap2NowPlayingSource.artworkKey(_state.value)
+
     internal fun onCarMediaKey(context: Context, usage: Int, source: String = "airplay",
                                receipt: CarMediaKeys.Receipt = keyReceipt(usage, context), current: () -> Boolean = { true }) {
         val receivedTrack = io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack()
@@ -2116,6 +2534,7 @@ object MusicBridge {
                 return@onMusicThread
             }
             if (usage == 0xb3 || usage == 0xb4) {
+                if (!controlsTrack(receivedTrack)) return@onMusicThread
                 if (!carConnected || SystemClock.elapsedRealtime() - receivedAt !in 0 until 1_000 ||
                     receivedTrack != io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack() ||
                     receivedCallEpoch != CarCallPopup.epoch()) return@onMusicThread
@@ -2124,7 +2543,6 @@ object MusicBridge {
                     phoneState == android.telephony.TelephonyManager.CALL_STATE_OFFHOOK) return@onMusicThread
                 val player = controller
                 val generation = sessionGeneration
-                val track = io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack()
                 appleCardSeeks.advance()
                 val downTime = SystemClock.uptimeMillis()
                 val code = CarMediaKeys.keyCode(usage)
@@ -2152,7 +2570,7 @@ object MusicBridge {
                 )
                 mediaHold.start(usage, source, {
                     carConnected && current() && controller === player && sessionGeneration == generation &&
-                        io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack() == track &&
+                        io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack() == receivedTrack &&
                         receivedCallEpoch == CarCallPopup.epoch() && CarCallPopup.current(context) == null
                 }, down = { repeat ->
                     if (seekFallback) {
@@ -2341,6 +2759,7 @@ object MusicBridge {
 
     internal fun seekFromCar(positionMs: Long, track: io.github.hypercar.iap2.Iap2NowPlayingTrack, current: () -> Boolean) =
         onMusicThread(wait = false) {
+            if (!controlsTrack(track)) return@onMusicThread
             if (!carConnected || !current() || io.github.hypercar.iap2.Iap2NowPlayingSource.liveTrack() != track ||
                 playback?.actions?.let { it and PlaybackState.ACTION_SEEK_TO != 0L } != true) return@onMusicThread
             val target = controller ?: return@onMusicThread

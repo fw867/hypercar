@@ -392,14 +392,14 @@ class Iap2SenderSession internal constructor(
             if (freshLink) resetBusinessLink()
             enterPhase("LINK_NEGOTIATION")
             linkGeneration = channel.awaitReadyGeneration(remainingMillis(deadline))
-                ?: throw IOException("iAP2 链路协商超时")
+                ?: negotiationExpired("链路协商")
             deviceUuidLink.connect()
             endpointGeneration = channel.endpointGeneration(linkGeneration)
             try {
                 return runBusiness(deadline, freshLink || linkGeneration > 0)
             } catch (_: LinkRestart) {
                 freshLink = true
-                if (remainingMillis(deadline) == 0L) throw IOException("iAP2 链路重协商超时")
+                if (remainingMillis(deadline) == 0L) negotiationExpired("链路重协商")
             }
         }
     }
@@ -1975,6 +1975,8 @@ class Iap2SenderSession internal constructor(
         while (true) {
             val remaining = (deadlineNanos - nanoTime()) / 1_000_000L
             if (remaining <= 0) {
+                ensureNotCancelled("等待控制消息")
+                ensureActive("等待控制消息")
                 log("TIMEOUT phase=$phaseName ids=$expected elapsed=${(nanoTime() - waitStarted) / 1_000_000L}ms alive=${channel.isAlive}")
                 return null
             }
@@ -2349,6 +2351,13 @@ class Iap2SenderSession internal constructor(
     private fun remainingMillis(deadlineNanos: Long): Long {
         val remaining = (deadlineNanos - nanoTime()) / 1_000_000L
         return remaining.coerceIn(0, 60_000L)
+    }
+
+    private fun negotiationExpired(stage: String): Nothing {
+        // A restart may already have advanced linkGeneration, so only check the transport here.
+        ensureNotCancelled(stage)
+        if (!channel.isAlive) throw IOException("iAP2 ${stage}期间已断开（${channel.closeReason ?: "未知原因"}）")
+        throw IOException("iAP2 ${stage}超时")
     }
 
     private fun ensureNotCancelled(stage: String) {

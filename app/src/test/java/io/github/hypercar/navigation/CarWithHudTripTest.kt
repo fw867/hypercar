@@ -1,10 +1,237 @@
 package io.github.hypercar.navigation
 
+import io.github.hypercar.carui.MapProvider
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithHudTripTest {
+    @Test fun xiaomiHudWithoutGatewayUsesOnlyFreshGuidanceFromTheVerifiedAmapWindow() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        val logs = mutableListOf<String>()
+        fun hud(now: Long) = car.projectedHudSnapshot(now, amap.systemHudTrip(now), 1) { logs.add(it) }
+        val packet = linkTurn(3, meters = 170)
+        assertTrue(amap.accept(binding, 4, packet, 900, xiaomiHud = true))
+        assertNull(hud(900))
+        car.observeMap(MapProvider.AMAP.packageName, 1000, 1)
+        assertTrue(amap.accept(binding, 4, packet, 1100, receivedAt = 990, xiaomiHud = true))
+        assertNull(hud(1100))
+        assertTrue(amap.accept(binding, 4, packet, 1200, xiaomiHud = true))
+        val first = requireNotNull(hud(1200))
+        assertEquals(170L, first.distanceMeters)
+        assertEquals(3200L, first.remainingDistanceMeters)
+        assertEquals(2500L, first.estimatedArrivalEpochSeconds)
+        assertNotNull(first.maneuver)
+        assertNotNull(first.routeGeneration)
+        assertNull(car.ownedRouteGeneration(1200))
+        assertNull(car.snapshot(1200, amap.clusterRoute(1200)))
+        assertFalse(car.observeMap(MapProvider.AMAP.packageName, 1250, 1))
+        assertEquals(first, hud(1300))
+        assertEquals(1, logs.size)
+        assertNull(hud(6201))
+        assertTrue(car.update(token, CarWithCueMapper.map(2, 0, 0, ""), 6300))
+        assertTrue(amap.accept(binding, 4, packet, 6400, xiaomiHud = true))
+        assertNotNull(hud(6400))
+        assertTrue(car.update(token, CarWithCueMapper.map(2, 7, 55, "新路"), 6450))
+        assertEquals(55L, hud(6500)?.distanceMeters)
+        assertEquals(55L, car.gatewaySnapshot(6500)?.distanceMeters)
+        assertTrue(amap.accept(binding, 4, packet, 6510, xiaomiHud = true))
+        assertEquals(55L, hud(6510)?.distanceMeters)
+        assertTrue(car.update(token, null, 6520))
+        assertEquals(55L, hud(6520)?.distanceMeters)
+        assertTrue(amap.accept(binding, 4, packet, 6530, xiaomiHud = true))
+        assertNotEquals(first.routeGeneration, requireNotNull(hud(6530)).routeGeneration)
+        assertTrue(car.update(token, CarWithCueMapper.map(3, null, null, ""), 6600))
+        assertTrue(amap.accept(binding, 4, packet, 6700, xiaomiHud = true))
+        assertNull(hud(6700))
+    }
+
+    @Test fun xiaomiLinkHudRetiresOldPathsWindowsAndSessionsEvenWithIdenticalTurns() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        car.observeMap(MapProvider.AMAP.packageName, 10, 1)
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        fun hud(now: Long) = car.projectedHudSnapshot(now, amap.systemHudTrip(now), 1)
+        fun send(path: Int, at: Long) {
+            assertTrue(amap.accept(binding, 4, linkTurn(3, path = path), at, xiaomiHud = true))
+        }
+        send(1, 100)
+        val old = requireNotNull(amap.systemHudTrip(100))
+        val before = requireNotNull(hud(100))
+        assertTrue(amap.accept(binding, 1, JSONObject().put("highlightPathID", 2), 110, xiaomiHud = true))
+        assertNull(hud(110))
+        assertFalse(amap.accept(binding, 4, linkTurn(3, path = 1), 120, xiaomiHud = true))
+        assertNull(hud(120))
+        send(2, 130)
+        val after = requireNotNull(hud(130))
+        assertNotEquals(before.routeGeneration, after.routeGeneration)
+        assertNull(car.projectedHudSnapshot(131, old, 1))
+        assertTrue(amap.accept(binding, 200, JSONObject(), 140, xiaomiHud = true))
+        assertNull(hud(140))
+        assertTrue(car.observeMap(MapProvider.BAIDU.packageName, 150))
+        assertNull(car.projectedHudSnapshot(151, old, 1))
+        assertTrue(car.observeMap(MapProvider.AMAP_AUTO.packageName, 160))
+        assertNull(car.projectedHudSnapshot(161, old, 1))
+        assertTrue(car.observeMap(MapProvider.AMAP.packageName, 170, 2))
+        assertNull(car.projectedHudSnapshot(171, old.copy(guidanceAt = 171), 2))
+        car.reset(token)
+        assertNull(car.projectedHudSnapshot(180, old, 2))
+        car.begin()
+        car.observeMap(MapProvider.AMAP.packageName, 190, 3)
+        assertFalse(car.reset(token))
+        assertNull(car.projectedHudSnapshot(191, old, 3))
+        assertNotNull(car.projectedHudSnapshot(201, old.copy(epoch = 4, startedAt = 200, guidanceAt = 201), 3))
+        car.clear()
+        assertNull(car.projectedHudSnapshot(202, old, 3))
+    }
+
+    @Test fun xiaomiLinkHudDoesNotInventMissingOrInconsistentTripFields() {
+        val car = CarWithNavigationState()
+        car.begin()
+        car.observeMap(MapProvider.AMAP.packageName, 1, 1)
+        val turn = NavigationCue("左转", 1, 170, remainingDistanceMeters = 3000, estimatedArrivalEpochSeconds = 2000)
+        for (bad in listOf(turn.copy(maneuver = null), turn.copy(distanceMeters = null), turn.copy(state = 0),
+            turn.copy(estimatedArrivalEpochSeconds = null), turn.copy(remainingDistanceMeters = null),
+            turn.copy(remainingDistanceMeters = 169))) {
+            assertNull(car.projectedHudSnapshot(21, CarPlusLinkTrip(bad, 1, 10, 20, null, null), 1))
+        }
+    }
+
+    @Test fun xiaomiHudWindowReplacementRequiresNewGuidanceAndResetRetiresTheLiveLinkEpoch() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        val pkg = MapProvider.AMAP.packageName
+        val turn = source.copy(remainingDistanceMeters = 3000, estimatedArrivalEpochSeconds = 2500)
+        val link = CarPlusLinkTrip(turn, 7, 10, 20, null, null)
+        car.observeMap(pkg, 12, 1)
+        assertNull(car.projectedHudSnapshot(20, link, null))
+        val first = requireNotNull(car.projectedHudSnapshot(20, link, 1))
+        assertFalse(car.observeMap(pkg, 25, 2))
+        assertNull(car.projectedHudSnapshot(26, link, 2))
+        assertNull(car.projectedHudSnapshot(27, link.copy(guidanceAt = 27), 1))
+        val fresh = link.copy(guidanceAt = 28)
+        assertEquals(ProjectedHudSource(1, 7), first.projectedHudSource)
+        assertEquals(first.copy(projectedHudSource = ProjectedHudSource(2, 7)),
+            car.projectedHudSnapshot(28, fresh, 2))
+        assertNull(car.projectedHudSnapshot(29, link.copy(guidanceAt = 27), 2))
+        car.reset(token)
+        car.observeMap(pkg, 30, 3)
+        assertNull(car.projectedHudSnapshot(31, link.copy(guidanceAt = 31), 3))
+        val next = link.copy(epoch = 8, startedAt = 32, guidanceAt = 32)
+        assertNotNull(car.projectedHudSnapshot(32, next, 3))
+        car.begin()
+        car.observeMap(pkg, 33, 4)
+        assertNull(car.projectedHudSnapshot(34, next.copy(guidanceAt = 34), 4))
+        assertNull(car.ownedRouteGeneration(34))
+        val gateway = car.begin()
+        car.observeMap(pkg, 35, 5)
+        car.update(gateway, source, 36)
+        val matched = link.copy(epoch = 9, startedAt = 37, guidanceAt = 37)
+        assertEquals(3000L, car.projectedHudSnapshot(37, matched, 5)?.remainingDistanceMeters)
+        car.reset(gateway)
+        car.observeMap(pkg, 38, 6)
+        assertNull(car.projectedHudSnapshot(39, matched.copy(guidanceAt = 39), 6))
+    }
+
+    @Test fun xiaomiNewWindowDoesNotReuseThePreviousTrafficSignalOnAFreshTurn() {
+        val car = CarWithNavigationState()
+        val token = car.begin(10)
+        car.observeMap(MapProvider.AMAP.packageName, 20, 1)
+        car.update(token, source, 30)
+        val turn = source.copy(remainingDistanceMeters = 3000, estimatedArrivalEpochSeconds = 2500,
+            hudSignal = HudSignal("5", 45, 1))
+        val first = CarPlusLinkTrip(turn, 1, 40, 40, null, null)
+        assertNotNull(car.projectedHudSnapshot(46, first, 1)?.hudSignal)
+        car.observeMap(MapProvider.AMAP.packageName, 50, 2)
+        val current = first.copy(guidanceAt = 60)
+        val refreshed = requireNotNull(car.projectedHudSnapshot(61, current, 2))
+        assertEquals(3000L, refreshed.remainingDistanceMeters)
+        assertNull(refreshed.hudSignal)
+        val light = HudSignal("4", 62, 1)
+        assertEquals(light, car.projectedHudSnapshot(63, current.copy(cue = turn.copy(hudSignal = light)), 2)?.hudSignal)
+    }
+
+    @Test fun xiaomiGatewayNeedsNewEvidenceAfterLinkRebindWithAnIdenticalJunction() {
+        val car = CarWithNavigationState()
+        val token = car.begin(10)
+        car.observeMap(MapProvider.AMAP.packageName, 20, 1)
+        car.update(token, source, 30)
+        val turn = source.copy(remainingDistanceMeters = 3000, estimatedArrivalEpochSeconds = 2500)
+        val first = CarPlusLinkTrip(turn, 1, 40, 40, null, null)
+        assertEquals(3000L, car.projectedHudSnapshot(40, first, 1)?.remainingDistanceMeters)
+        val replacement = first.copy(epoch = 2, startedAt = 50, guidanceAt = 50,
+            cue = turn.copy(remainingDistanceMeters = 8000))
+        assertNull(car.projectedHudSnapshot(51, replacement, 1)?.remainingDistanceMeters)
+        assertTrue(car.update(token, source, 52))
+        assertEquals(8000L, car.projectedHudSnapshot(53, replacement, 1)?.remainingDistanceMeters)
+        assertNull(car.projectedHudSnapshot(54, first, 1)?.remainingDistanceMeters)
+        assertEquals(8000L, car.projectedHudSnapshot(55, replacement, 1)?.remainingDistanceMeters)
+    }
+
+    @Test fun xiaomiHudRerouteCannotEnrichFromRetiredPathOrRestoreSupersededGateway() {
+        val car = CarWithNavigationState()
+        val token = car.begin()
+        car.observeMap(MapProvider.AMAP.packageName, 10, 1)
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        fun hud(at: Long) = car.projectedHudSnapshot(at, amap.systemHudTrip(at), 1)
+        fun turn(path: Int, at: Long, receipt: Long = at) = amap.accept(binding, 4,
+            linkTurn(3, meters = 23, path = path).put("routeRemainDist", 3000 + path),
+            at, receivedAt = receipt, xiaomiHud = true)
+        car.update(token, source, 20)
+        assertTrue(turn(1, 21))
+        assertEquals(3001L, hud(21)?.remainingDistanceMeters)
+        amap.accept(binding, 2, JSONObject().put("highlightRoute", 2), 22, xiaomiHud = true)
+        assertNull(hud(22)?.remainingDistanceMeters)
+        assertEquals(23L, hud(22)?.distanceMeters)
+        assertFalse(turn(1, 23))
+        assertTrue(turn(2, 24))
+        car.update(token, source, 25)
+        assertEquals(3002L, hud(25)?.remainingDistanceMeters)
+        car.update(token, null, 26)
+        assertTrue(turn(2, 27))
+        val active = requireNotNull(hud(27))
+        assertFalse(turn(1, 28))
+        assertFalse(turn(2, 29, 23))
+        assertFalse(amap.accept(binding, 200, JSONObject(), 30, receivedAt = 22, xiaomiHud = true))
+        assertEquals(active, hud(30))
+        amap.accept(binding, 1, JSONObject().put("highlightPathID", 3), 31, xiaomiHud = true)
+        assertNull(hud(31))
+        assertTrue(turn(3, 32))
+        assertNotEquals(active.routeGeneration, requireNotNull(hud(32)).routeGeneration)
+        assertTrue(amap.accept(binding, 200, JSONObject(), 33, xiaomiHud = true))
+        assertNull(hud(33))
+        assertEquals(23L, car.gatewaySnapshot(33)?.distanceMeters)
+    }
+
+    @Test fun xiaomiSamePathReplanWaitsForNewTurnAndRejectsLatePlanOrEnd() {
+        val amap = AmapLinkNavigationState { 2_000_000 }
+        val binding = amap.begin()
+        fun plan(length: Int, at: Long, received: Long = at) = amap.accept(binding, 2,
+            JSONObject("""{"highlightRoute":1,"info":{"1":{"segmentInfo":[{"iconType":3,"length":$length}]}}}"""),
+            at, receivedAt = received, xiaomiHud = true)
+        fun turn(at: Long, received: Long = at) = amap.accept(binding, 4, linkTurn(3), at,
+            receivedAt = received, xiaomiHud = true)
+        assertTrue(plan(800, 10))
+        assertTrue(turn(20))
+        val before = requireNotNull(amap.systemHudTrip(20))
+        assertTrue(plan(800, 25))
+        assertEquals(before, amap.systemHudTrip(25))
+        assertTrue(plan(900, 30))
+        assertNull(amap.systemHudTrip(30))
+        assertFalse(turn(31, 29))
+        assertTrue(turn(32))
+        val after = requireNotNull(amap.systemHudTrip(32))
+        assertTrue(after.epoch > before.epoch)
+        assertFalse(plan(800, 33, 28))
+        assertFalse(amap.accept(binding, 100, null, 34, receivedAt = 29, xiaomiHud = true))
+        assertEquals(after, amap.systemHudTrip(34))
+    }
+
     @Test fun systemHudStepSkewIsBoundedAndNeverPromotesRoundedToExact() {
         val turn = source.copy(distanceMeters = 6400)
         fun sample(distance: Long) = link.copy(distanceMeters = distance, remainingDistanceMeters = 21000 + distance,

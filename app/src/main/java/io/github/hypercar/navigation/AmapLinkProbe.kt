@@ -85,7 +85,11 @@ internal object AmapLinkProbe {
             main.postDelayed(retry, state.retryDelayMillis)
         }
         private inner class Attempt(private val token: Long) {
-            private val payload = LinkPayload()
+            private val payload = LinkPayload(
+                carPlus = { HyperCarRepo.carPlusLinkTripAllowed },
+                projected = { HyperCarRepo.carPlusLinkTripAllowed || HyperCarRepo.xiaomiInstrumentMapSelected },
+            )
+            private var callbackOrder = 0L
             private val navigationToken = if (diagnosticOnly) 0L else AmapLinkNavigation.begin()
             @Volatile private var retired = false
             @Volatile private var authenticated = false
@@ -104,17 +108,36 @@ internal object AmapLinkProbe {
                 override fun onBindingDied(name: ComponentName) { remote = null; retry(this@Attempt, "binding died") }
                 override fun onNullBinding(name: ComponentName) { retry(this@Attempt, "null binding") }
             }
+            private fun acceptPayload(text: String, receivedAt: Long, order: Long) {
+                val message = payload.accept(text, receivedAt, order) ?: return
+                var decoded = false
+                try {
+                    decoded = receive(message, navigationToken, receivedAt, payload)
+                } finally {
+                    if (!decoded) payload.discardFrom(message.order, receivedAt)
+                }
+                if (message.completedOrder == message.order || !alive() || !registered) return
+                payload.drainReady { stamp, type, data ->
+                    AmapLinkNavigation.accept(navigationToken, type, data,
+                        android.os.SystemClock.elapsedRealtime(), stamp.receivedAt, stamp, payload)
+                }
+            }
             private val callback = object : Binder() {
-                override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                // Assign the sequence and enqueue in one step across Binder threads.
+                // Pipe reads and all decoding still run on the single reader worker.
+                @Synchronized override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
                     if (code == INTERFACE_TRANSACTION) { reply?.writeString(CALLBACK); return true }
                     if (code !in 1..2 || Binder.getCallingUid() != sourceUid) return false
                     data.enforceInterface(CALLBACK)
+                    // Stamp before queueing or reading an FD. Several callbacks
+                    // can share one elapsedRealtime millisecond.
+                    val order = ++callbackOrder
                     val receivedAt = android.os.SystemClock.elapsedRealtime()
                     if (code == 1) {
                         val text = data.readString()
                         // A synchronous initial callback can arrive before registerListener returns.
                         if (alive() && authenticated && text != null && text.length <= 131072)
-                            queue { if (alive() && registered) payload.accept(text, android.os.SystemClock.elapsedRealtime())?.let { receive(it, navigationToken, receivedAt) } }
+                            queue { if (alive() && registered) acceptPayload(text, receivedAt, order) }
                     } else {
                         // Actual SDK AIDL is (String metadata, ParcelFileDescriptor fd).
                         val metadata = data.readString()
@@ -134,7 +157,7 @@ internal object AmapLinkProbe {
                                             if (alive() && registered) {
                                                 fdCount++
                                                 if (fdCount <= 4 || fdCount and (fdCount - 1) == 0) log("FD payload chars=${text.length} count=$fdCount; content not logged")
-                                                payload.accept(text, android.os.SystemClock.elapsedRealtime())?.let { receive(it, navigationToken, receivedAt) }
+                                                acceptPayload(text, receivedAt, order)
                                             }
                                         }
                                     } catch (error: Exception) { if (alive()) log("FD payload error=${error.javaClass.simpleName}") }
@@ -212,8 +235,9 @@ internal object AmapLinkProbe {
             } catch (error: Exception) { reply.recycle(); throw error }
             finally { request.recycle() }
         }
-        private fun receive(raw: String, navigationToken: Long, receivedAt: Long) {
-            val text = LinkEnvelope.decode(raw) ?: run { log("callback envelope invalid bytes=${raw.length}"); return }
+        private fun receive(message: LinkPayload.Message, navigationToken: Long, completedAt: Long, payload: LinkPayload): Boolean {
+            val raw = message.text
+            val text = LinkEnvelope.decode(raw) ?: run { log("callback envelope invalid bytes=${raw.length}"); return false }
             val json = JSONObject(text)
             if (json.optInt("bizType") == 113 && io.github.hypercar.settings.SettingsStore.debugLogEnabled && mapDiagnosticLines < 64) {
                 val items = runCatching { org.json.JSONArray(json.optString("datas")) }.getOrNull()
@@ -232,16 +256,19 @@ internal object AmapLinkProbe {
             }
             if (json.optInt("bizType") == 113 && navigationToken != 0L &&
                 (HyperCarRepo.mapNavigationAllowed || HyperCarRepo.carLifeLinkTripAllowed)) {
-                val items = runCatching { org.json.JSONArray(json.optString("datas")) }.getOrNull()
+                val items = runCatching { org.json.JSONArray(json.optString("datas")) }.getOrNull() ?: return false
                 val now = android.os.SystemClock.elapsedRealtime()
                 var changed = false
-                if (items != null) for (i in 0 until items.length()) {
+                for (i in 0 until items.length()) {
                     val item = items.optJSONObject(i) ?: continue
                     val value = item.opt("data")
                     val data = value as? JSONObject ?: (value as? String)?.let { LinkJson.objectValue(it) }
                     val type = item.optInt("type", -1)
                     // Count down from arrival, including time queued behind a large route payload.
-                    val accepted = AmapLinkNavigation.accept(navigationToken, type, data, now, receivedAt)
+                    val accepted = payload.dispatch(message, type, data) { stamp, kind, value ->
+                        AmapLinkNavigation.accept(navigationToken, kind, value, now, completedAt, stamp, payload)
+                    }
+                    if (payload.rejected(message)) break
                     if (accepted && type == 200) {
                         val action = data?.opt("action")?.toString()
                             ?.takeIf { it.length in 1..32 && it.all { c -> c.isLetterOrDigit() || c == '_' || c == '-' } }
@@ -286,6 +313,7 @@ internal object AmapLinkProbe {
             }
             count++
             if (count <= 10 || count and (count - 1) == 0) log("callback=$count ${shape(json, 0)}")
+            return true
         }
         /** 字段名 + 类型 + 数值，字符串只留长度（不把路名写进日志）。 */
         private fun fieldShape(datas: Any?): String {
