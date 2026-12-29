@@ -104,7 +104,7 @@ object CarAudioCapture {
         var timed = false
         var watchWechat = false
         var inputs = if (uid != null) runCatching {
-            val wechat = if (android.os.Build.VERSION.SDK_INT >= 37 && HyperCarRepo.selfCallsEnabled()) runCatching {
+            val wechat = if (android.os.Build.VERSION.SDK_INT >= 36 && HyperCarRepo.selfCallsEnabled()) runCatching {
                 val wx = context.packageManager.getApplicationInfo(WechatCalls.PACKAGE, 0).uid
                 SpikeShell.startWechatSplitCapture(owner, uid, wx, io.github.hypercar.session.WechatCallOffers)
             }.getOrNull() else null

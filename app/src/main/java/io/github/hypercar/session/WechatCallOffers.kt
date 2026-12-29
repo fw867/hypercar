@@ -53,8 +53,11 @@ internal object WechatCallOffers : IWechatAudioOffer.Stub() {
     val connected = owner.connected
 
     fun arm(token: Long, current: () -> Boolean) = owner.arm(token) {
-        current() && HyperCarRepo.selfCallsEnabled() && RustCoreBridge.nativeCallAudioArmed(token)
+        current() && HyperCarRepo.wechatEnabled() && RustCoreBridge.nativeCallAudioArmed(token)
     }
+
+    // Preserve the 714 Binder contract and use the car microphone.
+    override fun phoneMic(token: Long) = false
 
     override fun currentToken() = if (Binder.getCallingUid() == 2000) owner.active() else 0L
 
@@ -66,6 +69,8 @@ internal object WechatCallOffers : IWechatAudioOffer.Stub() {
             }
         }
     }
+
+    override fun takeMicTest(token: Long, attempt: Long): ByteArray = byteArrayOf()
 
     override fun ended(token: Long, attempt: Long) {
         if (Binder.getCallingUid() == 2000) owner.ended(token, attempt)

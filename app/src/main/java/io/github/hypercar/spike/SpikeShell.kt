@@ -131,6 +131,13 @@ object SpikeShell {
         service?.startSplitAudioCapture(owner, navigationUid)
     fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startTimedAudioCapture(owner, navigationUid)
+    internal fun watchWechat(offer: IWechatAudioOffer): AutoCloseable? {
+        val service = requestOutputJournal() ?: return null
+        val owner = Binder()
+        if (!service.watchWechat(owner, offer)) return null
+        return AutoCloseable { service.stopWatchingWechat(owner) }
+    }
+
     internal fun startWechatSplitCapture(owner: IBinder, navUid: Int, wxUid: Int, offer: IWechatAudioOffer) =
         requestOutputJournal()?.startWechatSplitCapture(owner, navUid, wxUid, offer)
     internal fun findWechatVoiceWindow(caller: String): Boolean =

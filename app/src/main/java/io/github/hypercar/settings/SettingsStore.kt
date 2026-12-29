@@ -527,6 +527,9 @@ object SettingsStore {
         get() = p().getBoolean("system_carlife_instrument_map", false)
         set(value) = p().edit().putBoolean("system_carlife_instrument_map", value).apply()
 
+    var systemWechatAudio: Boolean
+        get() = p().getBoolean("system_wechat_audio", false)
+        set(value) = p().edit().putBoolean("system_wechat_audio", value).apply()
     // Car+ used to arm calls unconditionally. Preserve that choice on upgrade.
     internal fun carPlusCallAudio(profile: String) =
         p().getBoolean(io.github.hypercar.session.CarLifeSourcePolicy.carPlusCallKey(profile), true)

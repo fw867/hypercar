@@ -169,6 +169,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             runCatching { wifiSelection.stopActive() }
         }, "hypercar-shell-wifi-cleanup").apply { isDaemon = true; start() }
         Thread({
+            runCatching { watcher?.second?.close() }
             if (callAudio.isInitialized()) callAudio.value.stopForServiceExit()
             runCatching { stopAudioCapture() }
             runCatching { releaseDisplay() }
@@ -360,11 +361,39 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         } finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    private var watcher: Pair<IBinder, WechatCallAudio>? = null
+
+    @Synchronized override fun watchWechat(owner: IBinder, offer: IWechatAudioOffer): Boolean {
+        val context = appContext ?: return false
+        if (android.os.Binder.getCallingUid() != context.applicationInfo.uid || !acceptsCallAudio() ||
+            Build.VERSION.SDK_INT < 36 || Process.myUid() != 2000) return false
+        val identity = android.os.Binder.clearCallingIdentity()
+        try {
+            val uid = context.packageManager.getApplicationInfo("com.tencent.mm", 0).uid
+            if (uid < 10000) return false
+            val call = WechatCallAudio(context, uid, offer, ::acceptsCallAudio)
+            watcher?.second?.close()
+            watcher = null
+            call.listen()
+            watcher = owner to call
+            return true
+        } finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    @Synchronized override fun stopWatchingWechat(owner: IBinder) {
+        if (android.os.Binder.getCallingUid() != appContext?.applicationInfo?.uid || watcher?.first != owner) return
+        val identity = android.os.Binder.clearCallingIdentity()
+        try { watcher?.second?.close() } finally {
+            watcher = null
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
     @Synchronized override fun startWechatSplitCapture(owner: IBinder, navigationUid: Int, wechatUid: Int,
                                                        offer: IWechatAudioOffer): Array<ParcelFileDescriptor>? {
         val context = appContext ?: return null
         if (android.os.Binder.getCallingUid() != context.applicationInfo.uid || !acceptsCallAudio() ||
-            Build.VERSION.SDK_INT < 37 || Process.myUid() != 2000 || wechatUid < 10000) return null
+            Build.VERSION.SDK_INT < 36 || Process.myUid() != 2000 || wechatUid < 10000) return null
         val identity = android.os.Binder.clearCallingIdentity()
         return try {
             if (context.packageManager.getApplicationInfo("com.tencent.mm", 0).uid != wechatUid) return null

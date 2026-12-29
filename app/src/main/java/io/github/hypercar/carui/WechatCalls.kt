@@ -214,7 +214,7 @@ internal object WechatCalls {
 
     private val windowScope = CoroutineScope(Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
 
-    private fun available(context: Context): Boolean = HyperCarRepo.selfCallsEnabled() &&
+    private fun available(context: Context): Boolean = HyperCarRepo.wechatEnabled() &&
         CarCellularCall.readPhoneState(context) == android.telephony.TelephonyManager.CALL_STATE_IDLE &&
         context.getSystemService(AudioManager::class.java)?.mode in listOf(AudioManager.MODE_NORMAL, AudioManager.MODE_RINGTONE) &&
         ShizukuTools.isReady && SpikeShell.isConnected()

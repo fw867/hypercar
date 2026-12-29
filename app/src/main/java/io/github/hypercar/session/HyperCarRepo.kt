@@ -848,6 +848,8 @@ object HyperCarRepo {
         private set
     @Volatile private var sessionCallAudioEnabled = false
     @Volatile private var sessionSelfCallAudio = false
+    @Volatile private var systemWechat = false
+    internal fun wechatEnabled() = sessionLive.get() && (sessionSelfCallAudio || systemWechat)
     internal fun selfCallsEnabled() = sessionLive.get() && sessionSelfCallAudio
     private val sessionCarLifeMode: Boolean get() = CarLifeSourcePolicy.isGateway(sessionCarSource)
     private val sessionSystemCarLife: Boolean get() = sessionCarSource == "system_carlife"
@@ -986,7 +988,7 @@ object HyperCarRepo {
             }
             scope.launch {
                 projectionOwner.collectLatest { owner ->
-                    if (owner != null && sessionCarSource == "car_ui") {
+                    if (owner != null && (sessionCarSource == "car_ui" || (systemWechat && isBmwId85CallSession()))) {
                         io.github.hypercar.carui.WechatCalls.observe(app)
                     }
                 }
@@ -1807,6 +1809,9 @@ object HyperCarRepo {
         sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, selfCalls, callShellReady)
         sessionCallAudioEnabled = sessionSelfCallAudio ||
             CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, systemCalls, callShellReady, carWithProvider, carPlusCalls, xiaomiCalls)
+        systemWechat = sessionCarSource == "carwith" && carWithProvider == CarWithSourceProvider.Oppo && callShellReady &&
+            sessionCallAudioEnabled &&
+            android.os.Build.VERSION.SDK_INT >= 36 && SettingsStore.systemWechatAudio
         hudSessionEnabled = true
         io.github.hypercar.navigation.NavigationSources.clear()
         sessionIdentity = null
@@ -8264,14 +8269,21 @@ object HyperCarRepo {
                         fun current() = sessionLive.get() && engineCallbacks.isCurrent(callbackOwner) &&
                             connectionAttemptId == attempt && sessionSockets === sockets &&
                             receiver.equals(sessionReceiverMac, ignoreCase = true)
-                        val wechat = if (sessionSelfCallAudio && current()) WechatCallOffers.arm(token, ::current) else null
+                        val wechat = if (wechatEnabled() && current()) WechatCallOffers.arm(token, ::current) else null
+                        val watch = if (wechat != null && systemWechat) runCatching {
+                            SpikeShell.watchWechat(WechatCallOffers)
+                        }.getOrNull() else null
+                        if (systemWechat) log("WECHAT-AUDIO: system watcher=${watch != null}")
                         try {
                             CarWithCallAudio.monitor(context, token, rate, ::current, receiver, muteCompat = true,
                                 onOfferLink = { offer, call, knownHfpReturn -> hfpTrace?.linkOffer(token, offer, call, knownHfpReturn) }) { line ->
                                 hfpTrace?.bridgeLine(line, token)
                                 log(line)
                             }
-                        } finally { wechat?.close() }
+                        } finally {
+                            wechat?.close()
+                            runCatching { watch?.close() }
+                        }
                     }
                 }
                 "activation" -> {

@@ -643,6 +643,24 @@ private fun ProjectionControlSwitches(source: String, connected: Boolean, shizuk
         },
         enabled = state.enabled,
     )
+    if (carPlus && saved && android.os.Build.VERSION.SDK_INT >= 36) {
+        var wx by remember { mutableStateOf(SettingsStore.systemWechatAudio) }
+        SwitchRow(
+            title = "微信通话音频（实验）",
+            subtitle = "支持微信语音和视频来电、主动拨出。需要 Shizuku，重连生效。",
+            checked = wx,
+            enabled = state.enabled,
+            onCheckedChange = { value ->
+                scope.launch {
+                    if (state.canChange(ShizukuTools.verifyReady(), connectedNow || HyperCarRepo.hasCurrentSession,
+                            source == SettingsStore.carSource)) {
+                        SettingsStore.systemWechatAudio = value
+                        wx = value
+                    }
+                }
+            },
+        )
+    }
 }
 
 @Composable

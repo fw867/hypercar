@@ -126,6 +126,8 @@ interface ISpikeShell {
     String restoreProjectionDisplayPower(IBinder owner, int displayId);
     /** Number of players exclusively on remote submix per media/navigation lane, -1 if mixed. */
     int[] divertedPlaybackCounts();
+    boolean watchWechat(IBinder owner, IWechatAudioOffer offer);
+    void stopWatchingWechat(IBinder owner);
     IBinder observeShortVideoKey(String host, int panelId, String panelPackage);
     String routeShortVideoKey(IBinder observation, boolean next, IShortVideoKey key);
     boolean sameShortVideoTarget(IBinder first, IBinder second);
