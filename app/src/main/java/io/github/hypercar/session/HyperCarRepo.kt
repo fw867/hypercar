@@ -269,6 +269,10 @@ object HyperCarRepo {
         sessionLive.get() && RustCoreBridge.nativeNotifyMediaPlayback(playing)
     }
 
+    internal fun notifyTrackSkip(owner: Long) = engineCallbacks.notifyMediaPlayback(owner) {
+        sessionLive.get() && RustCoreBridge.nativeNotifyTrackSkip()
+    }
+
     internal fun notifyMediaBoundary(owner: Long) = engineCallbacks.notifyMediaPlayback(owner) {
         sessionLive.get() && RustCoreBridge.nativeNotifyMediaBoundary()
     }

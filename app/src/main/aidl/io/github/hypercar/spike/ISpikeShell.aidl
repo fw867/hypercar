@@ -77,7 +77,7 @@ interface ISpikeShell {
     int[] captureInstrumentMap(IBinder owner, int displayId, int width, int height,
                                int areaWidth, int areaHeight, boolean fillBackground, int cropLeft, int cropTop, in SharedMemory pixels);
 
-    ParcelFileDescriptor openCallAudio(IBinder owner, long token, long offer, String callId, int rate, ICallAudioRoute route);
+    ParcelFileDescriptor openCallAudio(IBinder owner, long token, long offer, String callId, int rate, ICallAudioRoute route, boolean bmwSpeaker);
     void closeCallAudio(long token, long offer);
     /** Lease, retry key, first diagnostic sequence, then sanitized diagnostics after the given cursor. */
     String[] pollCallAudioIdentity(boolean verify, long publishedThrough);

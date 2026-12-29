@@ -660,6 +660,14 @@ private fun ProjectionControlSwitches(source: String, connected: Boolean, shizuk
                 }
             },
         )
+        var bmwSpeaker by remember { mutableStateOf(SettingsStore.bmwCallSpeaker) }
+        if (carPlus) {
+            SwitchRow(
+                title = "普通电话优先宝马出声（实验）",
+                subtitle = "下次普通电话双向传输稳定后尝试关闭手机听筒和外放。若车机无声，请断开投屏并关闭本项。",
+                checked = bmwSpeaker, enabled = shizukuReady && !connected,
+                onCheckedChange = { SettingsStore.bmwCallSpeaker = it; bmwSpeaker = it })
+        }
     }
 }
 
