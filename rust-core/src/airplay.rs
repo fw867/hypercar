@@ -970,7 +970,19 @@ async fn negotiate_connection(
         emit_log(&format!("CORSAIR: RTSP#{rtsp_id} audio={route:?} mainMedia={} freshInfo={} iAPChannel={iap_channel} type130={} reason={}",
             p.main_media_enabled(), session_info.fresh, decision.is_ok(), decision.err().unwrap_or("matched")));
         decision.is_ok()
-    } else { is_diplay_receiver(&info) && iap_channel };
+    } else if is_diplay_receiver(&info) {
+        iap_channel
+    } else {
+        // nbt-aacp waits for a type 130 connection before starting its Wi-Fi
+        // iAP2 link. The Bluetooth subscription disappears after projection starts.
+        let verified = verified_receiver_key.is_some() && shared_secret.is_some();
+        let enabled = nbt_tunnel(&info, display_uuid.as_deref(), session_info.fresh, verified, iap_channel, desktop);
+        if info.get("model").and_then(Value::as_str) == Some("NBT") {
+            emit_log(&format!("NBT: RTSP#{rtsp_id} type130={enabled} freshInfo={} verified={verified} iAPChannel={iap_channel} desktop={desktop}",
+                session_info.fresh));
+        }
+        enabled
+    };
     let tunnel = shared_secret.filter(|_| use_tunnel)
         .map(|shared| crate::iap2_tunnel::Target {
             diplay: p.corsair_audio.is_none(), host: p.car_ip.clone(), factory: factory.clone(), shared,
@@ -1407,6 +1419,15 @@ pub(crate) fn independent_audio_kinds(p: &AirplayParams, info: &Value) -> &'stat
 pub(crate) fn is_diplay_receiver(info: &Value) -> bool {
     ["name", "model", "manufacturer"].into_iter().any(|key|
         info.get(key).and_then(Value::as_str).is_some_and(|v| v.to_ascii_lowercase().contains("diplay")))
+}
+
+// nbt-aacp cp_airplay.c declares this main display, independently of the phone's
+// selected BMW profile. Do not apply DiPlay's desktop or screen behavior to NBT.
+fn nbt_tunnel(info: &Value, main: Option<&str>, fresh: bool, verified: bool, channel: bool, desktop: bool) -> bool {
+    fresh && verified && channel && !desktop &&
+        info.get("manufacturer").and_then(Value::as_str) == Some("BMW") &&
+        info.get("model").and_then(Value::as_str) == Some("NBT") &&
+        main.is_some_and(|id| crate::receiver_ui::same_uuid(id, "e5f7a68d-7b0f-4305-984b-974f677a150b"))
 }
 
 // #544: shared UUIDs alone also occur on desktop receivers and patched Audi units.
@@ -3748,6 +3769,24 @@ mod id9_tests {
     fn display(id: &str, kind: i64, w: i64) -> Value {
         Value::dict(vec![("uuid",Value::str(id)),("type",Value::int(kind)),("widthPixels",Value::int(w)),("heightPixels",Value::int(960))])
     }
+    #[test]
+    fn nbt_tunnel_requires_a_verified_current_nbt_aacp_display_and_iap_channel() {
+        let main = Some("e5f7a68d-7b0f-4305-984b-974f677a150b");
+        let receiver = |make: &str, model: &str| Value::dict(vec![
+            ("manufacturer", Value::str(make)), ("model", Value::str(model))]);
+        let nbt = receiver("BMW", "NBT");
+        assert!(!is_diplay_receiver(&nbt));
+        assert!(nbt_tunnel(&nbt, main, true, true, true, false));
+        assert!(!nbt_tunnel(&nbt, None, true, true, true, false));
+        assert!(!nbt_tunnel(&nbt, Some(crate::cluster_screen::DIPLAY_MAIN_UUID), true, true, true, false));
+        assert!(!nbt_tunnel(&receiver("BMW", "MGU"), main, true, true, true, false));
+        assert!(!nbt_tunnel(&receiver("Other", "NBT"), main, true, true, true, false));
+        assert!(!nbt_tunnel(&nbt, main, false, true, true, false));
+        assert!(!nbt_tunnel(&nbt, main, true, false, true, false));
+        assert!(!nbt_tunnel(&nbt, main, true, true, false, false));
+        assert!(!nbt_tunnel(&nbt, main, true, true, true, true));
+    }
+
     #[test]
     fn corsair_tunnel_requires_current_authenticated_lincoln_and_both_bound_hids() {
         let main = crate::cluster_screen::DIPLAY_MAIN_UUID;

@@ -546,6 +546,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nbt_tunnel_receives_event_commands_and_writes_to_the_data_port() {
+        use crate::wifi_iap2::{ingress_summary, send, WifiIap2};
+        let _guard = crate::wifi_iap2::tests::OUTPUT_TEST_LOCK.lock();
+        let (channel, mut car) = control_pair().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let event = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (reader, writer) = event.into_split();
+        let (_event, mut inbound) = channel.spawn_event(reader, writer, None, Arc::new(|_, _| {}));
+        let target = Target { diplay: true, host: "127.0.0.1".into(), factory: Arc::new(Loopback), shared: [7; 32] };
+        let link = WifiIap2::start(channel, "synthetic", "synthetic", "bmw_id9",
+            Arc::new(EngineShutdown::new()), Some(target));
+        let setup = read_request(&mut car).await;
+        let offer = bplist::parse(&setup.body).unwrap();
+        let stream = &offer.get("streams").unwrap().as_array().unwrap()[0];
+        assert_eq!(stream.get("type").and_then(Value::as_int), Some(130));
+        assert_eq!(stream.get("clientTypeUUID").and_then(Value::as_str), Some(CLIENT_UUID));
+        let seed = stream.get("seed").unwrap().as_int().unwrap();
+        let mut data = accept_setup(&mut car, &setup, &listener).await;
+
+        // nbt-aacp sends its marker on the event socket and only reads from stream 130.
+        let marker = [0xff, 0x55, 2, 0, 0xee, 0x10];
+        let body = bplist::encode(&Value::dict(vec![("type", Value::str("iAPSendMessage")),
+            ("params", Value::dict(vec![("data", Value::Data(marker.to_vec()))]))]));
+        peer.write_all(format!("POST /command RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+        peer.write_all(&body).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(2), inbound.recv()).await.unwrap().is_some());
+        assert!(ingress_summary(link.id).contains("ingress_event=1/6B"));
+        assert!(send(link.id, 0, marker.to_vec(), 0, 0));
+        let mut wire = [0; 38 + 18];
+        tokio::time::timeout(Duration::from_secs(2), data.read_exact(&mut wire)).await.unwrap().unwrap();
+        let key = crate::airplay::stream_key(&[7; 32], seed as u64);
+        let (packet, _) = ControlCipher::new(key, key).decrypt(&wire).unwrap();
+        assert_eq!(&packet[16..20], b"comm");
+        assert_eq!(&packet[32..], &marker);
+    }
+
+    #[tokio::test]
     async fn type_130_duplex_echoes_only_sync_and_delivers_comm_across_records() {
         use crate::wifi_iap2::{ingress_summary, send, WifiIap2};
         let _guard = crate::wifi_iap2::tests::OUTPUT_TEST_LOCK.lock();
