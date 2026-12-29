@@ -39,21 +39,61 @@ on:
         type: boolean
         default: false
 
-# 发布 Release 需要写权限（创建 tag / Release）
+# 只有发布任务需要创建 tag 和 Release。
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # 单测独立运行，避免复用签名构建和 R8 的进程。单测中断可单独重跑。
+  unit-tests:
+    name: Android 单元测试
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: 单元测试
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon --max-workers=2 \
+            "-Dorg.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8" \
+            -Pkotlin.compiler.execution.strategy=in-process --stacktrace
+
+      - name: 上传测试报告（失败时便于定位）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ github.sha }}
+          path: |
+            app/build/reports/tests/**
+            app/build/test-results/**
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
   build:
     name: 构建正式签名 APK
     # 提交信息里带 [skip ci] 就整条流水线不跑（只改文档/注释时省 CI 时间）
     if: "!contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
     timeout-minutes: 55 # 比 CarDeck 多一步 Rust 交叉编译
+    outputs:
+      publish: ${{ steps.meta.outputs.publish }}
+      version: ${{ steps.version.outputs.name }}
+      code: ${{ steps.version.outputs.code }}
+      tag: ${{ steps.version.outputs.tag }}
+      apk: ${{ steps.package.outputs.name }}
+      sha256: ${{ steps.package.outputs.sha }}
+      size: ${{ steps.package.outputs.size }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -293,35 +333,47 @@ jobs:
             echo "> 解压后的 APK 体积见上表。"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 放在出包之后：单测挂了本次运行标红，但 APK 仍可下载
-      - name: 单元测试
-        run: |
-          set -eu
-          chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest --stacktrace
-
-      # 发布放在单测**之后**：测试红了就不该产出「正式版」Release
-      # 手动 workflow_dispatch + publish=true 同样必须通过测试。
+  # 签名包仍可独立下载。自动发布和手动补发必须同时通过构建与单测。
+  publish:
+    name: 发布正式版
+    needs: [build, unit-tests]
+    if: success() && needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.apk }}
       - name: 发布 GitHub Release
-        if: steps.meta.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.name }}
-          VERSION_CODE: ${{ steps.version.outputs.code }}
-          TAG: ${{ steps.version.outputs.tag }}
-          NAME: ${{ steps.package.outputs.name }}
-          SHA: ${{ steps.package.outputs.sha }}
-          CERT: ${{ steps.package.outputs.cert }}
-          SIZE: ${{ steps.package.outputs.size }}
+          VERSION: ${{ needs.build.outputs.version }}
+          VERSION_CODE: ${{ needs.build.outputs.code }}
+          TAG: ${{ needs.build.outputs.tag }}
+          NAME: ${{ needs.build.outputs.apk }}
+          SHA: ${{ needs.build.outputs.sha256 }}
+          SIZE: ${{ needs.build.outputs.size }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # 只在发布时补齐提交历史和标签，普通构建继续用浅克隆。
-          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
-            git fetch --unshallow --tags origin
-          else
-            git fetch --tags origin
+          printf '%s  %s\n' "$SHA" "$NAME" | sha256sum --check -
+          # 等待单测或重跑期间标签可能已被其它提交占用。
+          existing=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" || true)
+          if [ -n "$existing" ] && [ "$existing" != "$GITHUB_SHA" ]; then
+            echo "::error::该版本已用于其它提交，拒绝覆盖"
+            exit 1
           fi
+          # 签名指纹可能与仓库密钥的值相同，直接从下载的 APK 复核。
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(ls "$SDK"/build-tools/*/apksigner | sort -V | tail -n1)
+          "$APKSIGNER" verify --print-certs "$NAME" > certs.txt
+          CERT=$(awk '/certificate SHA-256 digest:/ {print $NF; exit}' certs.txt)
+          test -n "$CERT"
+
           # 从发布提交的第一父提交查找基准，重跑时跳过已经指向本提交的标签。
           PREVIOUS_TAG=$(git describe --first-parent --tags --abbrev=0 \
             --match 'v[0-9]*.[0-9]*.[0-9]*.[0-9]*' "${GITHUB_SHA}^" 2>/dev/null) || PREVIOUS_TAG=
@@ -364,15 +416,4 @@ jobs:
               --latest
           fi
           gh release view "$TAG" --repo "$REPO" --json url --jq .url >> "$GITHUB_STEP_SUMMARY" || true
-
-      - name: 上传测试报告（失败时便于定位）
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-reports-${{ github.sha }}
-          path: |
-            app/build/reports/tests/**
-            app/build/test-results/**
-          if-no-files-found: ignore
-          retention-days: 7
 
