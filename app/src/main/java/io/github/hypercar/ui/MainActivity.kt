@@ -90,6 +90,7 @@ import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.session.SilentLaunchPolicy
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
@@ -155,9 +156,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private val projectionHomeRequest = mutableIntStateOf(0)
+    private var homeTab = true
+
+    // Decide on delivery, not on recomposition, resume, or a settings change. A locked
+    // phone may not resume this Activity until well after an automation opened it.
+    private fun handleLauncherIntent(intent: Intent, restored: Boolean = false) {
+        when (SilentLaunchPolicy.launcherAction(intent.action, intent.flags, SettingsStore.silentLaunch,
+                restored, homeTab, AppPermissions.wasPrompted(this))) {
+            SilentLaunchPolicy.LauncherAction.ARM -> HyperCarRepo.connectOnLaunch(applicationContext)
+            SilentLaunchPolicy.LauncherAction.NON_HOME -> HyperCarRepo.log("AUTO: silent-launch skipped reason=non_home_tab")
+            SilentLaunchPolicy.LauncherAction.IGNORE -> Unit
+        }
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        handleLauncherIntent(intent)
         if (intent.action == ACTION_SHOW_PROJECTION) projectionHomeRequest.intValue++
     }
 
@@ -242,6 +256,7 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleLauncherIntent(intent, restored = savedInstanceState != null)
         if (intent.action == ACTION_SHOW_PROJECTION && savedInstanceState == null) projectionHomeRequest.intValue++
         // ActivityResultRegistry restores the in-flight result with these same launchers.
         pendingDiscoverability = lastCustomNonConfigurationInstance as? DiscoverabilityRequest
@@ -272,6 +287,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 MainContent(
+                    onHomeTab = { homeTab = it },
                     projectionHomeRequest = projectionHomeRequest.intValue,
                     onStart = { HyperCarRepo.connect(applicationContext, systemPrompt) },
                     systemPrompt = systemPrompt,
@@ -299,7 +315,8 @@ private fun <T> collectSessionSlice(select: (SessionSnapshot) -> T): androidx.co
 }
 
 @Composable
-private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemPrompt: SystemDiscoverabilityPrompt) {
+private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemPrompt: SystemDiscoverabilityPrompt,
+                        onHomeTab: (Boolean) -> Unit) {
     val context = LocalContext.current
     LocalConfiguration.current // The activity handles locale changes without recreation.
     val rawCarLink by collectSessionSlice { it.link }
@@ -336,6 +353,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     }
     val tabs = AppTab.entries
     val current = tabs[tabIndex.coerceIn(tabs.indices)]
+    SideEffect { onHomeTab(current == AppTab.Home) }
 
     // 权限快照：permVersion 变更即重算（申请结果回来后、或从系统设置返回时）
     var permVersion by remember { mutableIntStateOf(0) }

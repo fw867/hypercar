@@ -163,6 +163,14 @@ object SettingsStore {
         get() = p().getBoolean(KEY_AUTO_CONNECT, true)
         set(v) = p().edit().putBoolean(KEY_AUTO_CONNECT, v).apply()
 
+    /** 仅新收到的桌面启动请求读取此开关，不改变当前会话的配对方式。 */
+    internal var silentLaunch: Boolean
+        get() = p().getBoolean("silent_launch", false)
+        set(value) {
+            p().edit().putBoolean("silent_launch", value).apply()
+            SettingsRevision.bump()
+        }
+
     internal fun compatibilityCaffEnabled(mac: String?): Boolean =
         io.github.hypercar.session.PairingEvidence.receiverKey(mac)?.let {
             p().getBoolean(KEY_COMPATIBILITY_CAFF + it, false)

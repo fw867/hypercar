@@ -67,6 +67,10 @@ object StartupRequirements {
             (permission.isNullOrEmpty() || context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
     }.getOrDefault(false)
 
+    internal fun bluetoothEnabled(context: Context): Boolean = runCatching {
+        context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+    }.getOrDefault(false)
+
     fun read(context: Context): StartupReadiness = StartupReadiness(
         source = SettingsStore.carSource.takeIf { SettingsStore.carSourceSelected },
         missingPermissions = AppPermissions.missingRequired(context).map {
@@ -78,9 +82,7 @@ object StartupRequirements {
                 PermGroup.PhoneState -> "授予电话状态权限"
             }
         },
-        bluetoothEnabled = runCatching {
-            context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
-        }.getOrDefault(false),
+        bluetoothEnabled = bluetoothEnabled(context),
         wifiEnabled = runCatching {
             context.applicationContext.getSystemService(WifiManager::class.java)?.isWifiEnabled == true
         }.getOrDefault(false),

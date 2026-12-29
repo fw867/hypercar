@@ -8,6 +8,10 @@
 
 ## 用图形编辑器制作主题
 
+打开[在线主题编辑器](https://hypercar.cc/editor.html?lang=zh-Hans)，即可在浏览器中调整布局、预览并导出主题包。网页版草稿保存在当前浏览器中，清除网站数据前请先导出。
+
+### Windows 版
+
 Windows 双击 `HyperCar-Theme-Studio.exe`，编辑器使用 WebView2 在独立窗口中运行，无需安装 Python。关闭窗口后，编辑器会自动停止本机回环服务并退出。
 
 编辑器将最近一份草稿自动保存在 `%LOCALAPPDATA%\HyperCar\ThemeStudio\draft.json`，下次启动自动恢复。左侧可查看保存状态或立即保存。草稿包括画布尺寸、组件、未使用的材质、中文显示名称和已选择的壁纸副本。新建或导入会替换当前草稿，需要长期保留的作品请先导出。草稿是本地明文文件，请勿直接分享。

@@ -7,6 +7,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CcncFallbackTest {
+    @Test fun onlySilentRebondSkipsPromptAndRetiredLaunchCannotPromptInSuccessor() {
+        assertTrue(CcncLink.allowBondPrompt(null, null, paired = true))
+        assertTrue(CcncLink.allowBondPrompt(null, null, paired = false))
+        assertTrue(CcncLink.allowBondPrompt(5L, 5L, paired = false))
+        assertTrue(CcncLink.allowBondPrompt(null, 5L, paired = false))
+        assertFalse(CcncLink.allowBondPrompt(null, 5L, paired = true))
+        assertFalse(CcncLink.allowBondPrompt(5L, 5L, paired = true))
+        assertFalse(CcncLink.allowBondPrompt(5L, null, paired = true))
+        assertFalse(CcncLink.allowBondPrompt(5L, 6L, paired = false))
+    }
+
     @Test fun failedDialWithoutAnAclDoesNotSwallowTheFirstActualConnection() {
         val link = CcncLink()
         val initial = link.revision

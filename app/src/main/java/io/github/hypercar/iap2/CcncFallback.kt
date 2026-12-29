@@ -50,6 +50,9 @@ internal class CcncLink {
     }
 
     companion object {
+        fun allowBondPrompt(start: Long?, current: Long?, paired: Boolean) =
+            (start == null || start == current) && (current == null || !paired)
+
         fun automaticCar(peer: CarTargetPolicy.Peer) = peer.eligible && (peer.knownCar ||
             peer.cachedIap2 || peer.deviceClass == BluetoothClass.Device.AUDIO_VIDEO_CAR_AUDIO)
 

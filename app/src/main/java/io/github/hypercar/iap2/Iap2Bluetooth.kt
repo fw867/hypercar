@@ -114,6 +114,7 @@ class Iap2Bluetooth internal constructor(
     /** 车机此刻是否在范围内（蓝牙链路已连上，或手机正连着它的 Wi-Fi）；只有启动时敲门才用。 */
     private val carPresent: (String) -> Boolean,
     private val onMfiResult: (Long, Boolean, () -> Boolean) -> Unit = { _, _, _ -> },
+    private val silentAttempt: () -> Long? = { null },
 ) {
     private val profileId = profile.protocolProfileId
     private val ccnc = profile.id == HeadUnitProfiles.HYUNDAI_CCNC_ID
@@ -1326,6 +1327,7 @@ class Iap2Bluetooth internal constructor(
         val ticket = sessions.ticket() ?: return
         if (!ccncTarget(device, peer, selection) || !selection.isCurrent(outboundCarSelection())) return
         val revision = worker.ccncLink.restart(peer)
+        val launch = silentAttempt()
         worker.outboundRetry.offer(Unit)
         val baseline = sessionStartCount
         fun current() = running && acceptWorker === worker && worker.ccncLink.revision == revision &&
@@ -1354,6 +1356,12 @@ class Iap2Bluetooth internal constructor(
                     java.lang.ref.Reference.reachabilityFence(owner)
                 }
             } else if (result?.startsWith("SKIP") != true && current()) {
+                // Bond refresh has its own Activity fallback outside ReconnectDiscoverability.
+                // Never dismiss an explicit manual request or the first pairing of another car.
+                if (!CcncLink.allowBondPrompt(launch, silentAttempt(), SettingsStore.isCarPaired(peer))) {
+                    log("BT-CCNC: skipped discoverability prompt for silent or retired launch")
+                    return@Thread
+                }
                 runCatching {
                     appContext.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
                         .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180)

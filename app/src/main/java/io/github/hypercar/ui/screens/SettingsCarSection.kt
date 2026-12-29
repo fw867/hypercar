@@ -415,6 +415,16 @@ internal fun AutoConnectSection(startup: io.github.hypercar.session.StartupReadi
                 },
             )
             HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            if (SettingsStore.projectionTarget == ProjectionTarget.CarPlay) {
+                SwitchRow(
+                    title = stringResource(R.string.phone_silent_launch),
+                    subtitle = stringResource(R.string.phone_silent_launch_hint),
+                    checked = autoConnect && SettingsStore.silentLaunch,
+                    enabled = autoConnect,
+                    onCheckedChange = HyperCarRepo::setSilentLaunch,
+                )
+                HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            }
             SwitchRow(
                 title = stringResource(R.string.phone_compatibility_caff),
                 subtitle = stringResource(if (supportsCompatibility && target == null) R.string.phone_compatibility_caff_choose_car

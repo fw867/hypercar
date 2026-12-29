@@ -29,6 +29,7 @@ internal class ProjectionTargetEpoch {
         val automaticRequest: Long,
         val carSelection: Long,
         val source: Wake?,
+        val wakeAttempt: Long? = null,
     )
 
     fun capture(): Long = generation.get()
@@ -104,7 +105,9 @@ internal class ProjectionTargetEpoch {
 
     @Synchronized fun captureServiceStart(
         target: ProjectionTarget, automaticRequest: Long, projection: Long = capture(), source: Wake? = null,
-    ): ServiceStart? = ServiceStart(serviceOrigin, projection, automaticRequest, carSelection, source)
+        wakeAttempt: Long? = null,
+    ): ServiceStart? = ServiceStart(serviceOrigin, projection, automaticRequest, carSelection, source,
+        wakeAttempt.takeIf { source != null })
         .takeIf { allowsCarPlay(projection, target) }
 
     @Synchronized fun allowsServiceStart(

@@ -10,6 +10,8 @@ HyperCar brings maps, music, and apps from an Android phone to a [wireless CarPl
 
 HyperCar home screen · Map replaced for privacy · [More screenshots](#interface-examples) · [Theme authoring guide (Chinese)](themes/README.md)
 
+[Open the online theme editor](https://hypercar.cc/editor.html?lang=en) · [Download the theme editor for Windows](https://github.com/fw867/hypercar/raw/refs/heads/main/tools/HyperCar-Theme-Studio.exe)
+
 [Choose a source](#phone-requirements-and-projection-sources) · [Head unit profiles](#head-unit-profiles) · [Display and sound](#display-and-sound) · [Cluster maps and HUD](#cluster-maps-and-hud) · [Calls and voice](#calls-and-voice)
 
 ## Before you start
@@ -90,6 +92,16 @@ On Xiaomi, download the CarLife+ plug-in under **Settings → More connectivity 
 On later trips, enable **Auto-connect when entering the car** or tap **Start connection** **before unlocking the vehicle**. Auto-connect requires the **Display over other apps** permission. On Android 13 and later, you can also grant **Enhanced discovery** for the target head unit.
 
 When the head unit hotspot has no internet access, HyperCar uses that network and other apps use the default network. If Android hides the Wi-Fi name, check **Precise location (optional)** under **Settings → Permissions and background** and turn on location services to help identify the hotspot.
+
+### Hands-free connection for paired cars
+
+Use your phone’s automation feature to open HyperCar and connect when you get in the car. This option is available for CarPlay only and is off by default.
+
+1. Complete one successful connection first. In **Settings → My head unit**, enable **Auto-connect when entering the car**, allow **Display over other apps**, then enable **Auto-connect on app launch** just below it. The change takes effect **the next time you open the app**.
+2. Create a phone automation that opens **HyperCar** when Bluetooth connects to your head unit. If the phone blocks the automation while locked, check whether it allows apps to open windows from the background.
+3. Return to HyperCar’s **Home** tab before leaving the app. The next time the automation opens HyperCar or you tap its launcher icon, HyperCar will try to connect to the paired car without a Bluetooth discoverability prompt. First-time pairing and manual connections still support the prompt.
+
+**Didn’t connect?** Returning from recent apps or reopening HyperCar while another tab is selected won’t trigger a connection. Manual disconnection pauses auto-connect for 10 minutes, and existing retry delays still apply. To connect immediately, tap **Start connection** on Home.
 
 ## Browser projection
 

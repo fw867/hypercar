@@ -6,6 +6,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionStopPolicyTest {
+    @Test fun acceptedTapSurvivesTransportCleanupButCannotPauseSuccessorOrExtendCooldown() {
+        val epoch = ProjectionTargetEpoch()
+        val target = io.github.hypercar.settings.ProjectionTarget.CarPlay
+        val ticket = checkNotNull(epoch.captureServiceStart(target, 1L))
+        val pause = ConnectionStopPolicy.AcceptedPause(7L, ticket)
+        assertTrue(pause.mayFinishAfterLoss(7L, active = false, automatic = true, paused = false))
+        assertFalse(pause.mayFinishAfterLoss(7L, active = true, automatic = true, paused = false))
+        assertFalse(pause.mayFinishAfterLoss(8L, active = false, automatic = true, paused = false))
+        assertFalse(pause.mayFinishAfterLoss(7L, active = false, automatic = false, paused = false))
+        assertFalse(pause.mayFinishAfterLoss(7L, active = false, automatic = true, paused = true))
+        assertFalse(epoch.allowsServiceStart(pause.ticket, target, 2L))
+        epoch.advanceCarSelection()
+        assertFalse(epoch.allowsServiceStart(pause.ticket, target, 1L))
+    }
+
     @Test fun delayedUserStopCannotPauseOrDestroyANewerAttempt() {
         assertEquals(IGNORE_STALE, ConnectionStopPolicy.decide(true, 7, 8, true,
             LinkState.Negotiating("等待邀请"), true))

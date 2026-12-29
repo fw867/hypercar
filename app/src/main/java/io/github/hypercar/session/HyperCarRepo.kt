@@ -855,7 +855,7 @@ object HyperCarRepo {
     // ---- 掉线自动重连（方案 A-3）----
     // 车机侧链路断开（ACL 掉、AirPlay 会话结束、车机重启）后自动重新建链，
     // 不需要用户去点「连接」。用户主动断开时置 userDisconnectRequested，不再重连。
-    private var reconnectJob: Job? = null
+    @Volatile private var reconnectJob: Job? = null
     private var sessionUiJob: Job? = null
     @Volatile private var sessionCarSource = "car_ui"
     @Volatile internal var instrumentMusicMode = io.github.hypercar.settings.InstrumentMusicMode.Standard
@@ -875,13 +875,14 @@ object HyperCarRepo {
     private var automaticResumeJob: Job? = null
     private val automaticModeRequest = AtomicLong()
     private val projectionTargetEpoch = ProjectionTargetEpoch()
+    private val pendingPause = AtomicReference<ConnectionStopPolicy.AcceptedPause?>()
 
     val automaticPauseRemaining: Long get() = appContext()?.let {
         io.github.hypercar.autowake.AutomaticConnectionResume.remaining(it)
     } ?: 0L
     private val standbyEnabled: Boolean get() = SettingsStore.autoConnect && !SettingsStore.standbyPaused
     val automaticConnectionAllowed: Boolean get() = SettingsStore.projectionTarget == ProjectionTarget.CarPlay &&
-        automaticPauseRemaining == 0L && standbyEnabled
+        pendingPause.get()?.attempt != connectionAttemptId && automaticPauseRemaining == 0L && standbyEnabled
 
     private fun scheduleAutomaticResume(context: Context) {
         automaticResumeJob?.cancel()
@@ -1391,9 +1392,71 @@ object HyperCarRepo {
         sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id
     internal val instrumentPixelDiagnostics: Boolean get() = logRecording && bmwId85InstrumentSession
 
-    internal fun connect(context: Context, systemPrompt: SystemDiscoverabilityPrompt? = null) =
+    private val silentLaunch = SilentLaunchPolicy()
+    @Volatile private var lastSilentAttempt: Long? = null
+
+    internal fun setSilentLaunch(enabled: Boolean) {
+        SettingsStore.silentLaunch = enabled
+        if (!enabled) silentLaunch.cancel()
+    }
+
+    private fun launchAllowed() = SettingsStore.silentLaunch && SilentLaunchPolicy.canStart(
+        automaticAllowed = automaticConnectionAllowed,
+        link = _snapshots.value.link,
+        busy = hasCurrentSession || browserOwner.get() != null || yadeaOwner.get() != 0L ||
+            YadeaProjectionService.sessionState.value.active,
+        retrying = reconnectJob?.isActive == true || !reconnectBudget.mayWake(null),
+    )
+
+    internal fun connectOnLaunch(context: Context) {
+        init(context)
+        val ticket = captureCarPlayServiceStart(null) ?: return
+        val attempt = connectionAttemptId
+        if (!launchAllowed() || !SettingsStore.carSourceSelected || SettingsStore.pairedCars.isEmpty()) return
+        val request = SilentLaunchPolicy.Request(attempt, SettingsStore.headUnitProfileId,
+            SettingsStore.carSource, SystemClock.elapsedRealtime())
+        if (!silentLaunch.arm(request)) return
+        // No Activity prompt. Only an explicit tap can supply one. Keep automatic
+        // permissions, VPN backoff, Bluetooth handoff and receiver screen priority.
+        requestConnect(context, manual = false, source = SilentLaunchPolicy.SOURCE,
+            serviceStart = ticket, launchRequest = request)
+    }
+
+    private fun launchCurrent(request: SilentLaunchPolicy.Request, ticket: ProjectionTargetEpoch.ServiceStart?) =
+        isCarPlayServiceStartCurrent(ticket, automatic = true) && launchAllowed() &&
+            silentLaunch.owns(request, connectionAttemptId, SettingsStore.headUnitProfileId, SettingsStore.carSource)
+
+    private fun hasLaunchPairing() =
+        SilentLaunchPolicy.paired(SettingsStore.targetCarMac, aclCarMac, SettingsStore.pairedCars) &&
+            HeadUnitProfiles.selection().profile != null
+
+    private suspend fun awaitLaunchReady(context: Context, request: SilentLaunchPolicy.Request,
+                                         ticket: ProjectionTargetEpoch.ServiceStart?): Boolean {
+        var grantChecked = false
+        while (launchCurrent(request, ticket)) {
+            val startup = StartupRequirements.read(context)
+            val elapsed = SystemClock.elapsedRealtime() - request.started
+            when (SilentLaunchPolicy.awaitReadiness(elapsed, startup, grantChecked)) {
+                SilentLaunchPolicy.Decision.VERIFY_GRANT -> {
+                    // Refresh once, then poll grant delivery within the same cancellable launch window.
+                    ShizukuTools.verifyReady()
+                    grantChecked = true
+                }
+                SilentLaunchPolicy.Decision.CONNECT -> return true
+                SilentLaunchPolicy.Decision.WAIT -> delay(minOf(SilentLaunchPolicy.POLL_MS, SilentLaunchPolicy.READY_WINDOW_MS - elapsed))
+                SilentLaunchPolicy.Decision.SKIP -> {
+                    log("AUTO: silent-launch skipped wait_ms=$elapsed issues=${startup.automaticIssues.joinToString()}")
+                    return false
+                }
+            }
+        }
+        return false
+    }
+
+    internal fun connect(context: Context, systemPrompt: SystemDiscoverabilityPrompt? = null) {
         requestConnect(context, manual = true, source = "manual", systemPrompt = systemPrompt,
             suppressManualWindow = ReconnectDiscoverability.windowOpenAtManualClick())
+    }
 
     private val ctrlDiscoveryTrace = CtrlDiscoveryTrace(scope, ::log)
 
@@ -1578,12 +1641,14 @@ object HyperCarRepo {
                                systemPrompt: SystemDiscoverabilityPrompt? = null,
                                suppressManualWindow: Boolean = false, aclEdge: AclDiscoverabilityEdge? = null,
                                aclWake: ConnectionDiagnostics.AclWake? = null, wifiWake: KnownWifiWake? = null,
-                               serviceStart: ProjectionTargetEpoch.ServiceStart? = null, wifiRetry: WifiRetryStart? = null) {
+                               serviceStart: ProjectionTargetEpoch.ServiceStart? = null, wifiRetry: WifiRetryStart? = null,
+                               launchRequest: SilentLaunchPolicy.Request? = null) {
         init(context)
         val projectionTicket = projectionTargetEpoch.capture()
         val carSelection = projectionTargetEpoch.captureCarSelection()
         val wakeRequest = automaticModeRequest.get()
         val clickedAttempt = connectionAttemptId
+        val bluetoothOrigin = serviceStart?.wakeAttempt ?: clickedAttempt.takeIf { aclWake != null }
         // Capture before Shizuku and network queries can suspend. A manual connection
         // or another wake can start and finish before this coroutine even runs.
         val initialPause = vpnBindPause.get()
@@ -1593,8 +1658,11 @@ object HyperCarRepo {
             WaitingInvitationRetryPolicy.Request(clickedAttempt, iap2?.captureSessionClose())
         } else null
         val confirmationDeadline = SystemClock.elapsedRealtime() + CtrlInvitationInbox.CONFIRMATION_WAIT_MILLIS
-        scope.launch {
-            if (!hasCurrentSession && !ShizukuTools.verifyReady() && !manual && SettingsStore.carSource == "car_ui") {
+        if (launchRequest == null) silentLaunch.ordinaryStarted()
+        val job = scope.launch {
+            if (launchRequest != null) {
+                if (!hasLaunchPairing() || !awaitLaunchReady(context, launchRequest, serviceStart)) return@launch
+            } else if (!hasCurrentSession && !ShizukuTools.verifyReady() && !manual && SettingsStore.carSource == "car_ui") {
                 // Wait outside autoConnectChanges. Keep the original peer, timestamp and service ticket.
                 ShizukuTools.awaitWakeGrant()
             }
@@ -1603,6 +1671,7 @@ object HyperCarRepo {
             var loggedWait = false
             while (true) {
                 if (pendingConfirmation) delay(50)
+                if (launchRequest != null && !launchCurrent(launchRequest, serviceStart)) return@launch
                 // Keep the original wake and its validation tickets. Never hold the connection
                 // mutex during the wait or delay a live BMW invitation / manual retry.
                 if (!manual && waitingOn == null && !hasCurrentSession) waitingOn = vpnBindPause.get()
@@ -1621,6 +1690,8 @@ object HyperCarRepo {
                 autoConnectChanges.lock()
                 try {
                     if (!projectionTargetEpoch.allowsCarPlay(projectionTicket, SettingsStore.projectionTarget)) return@launch
+                    if (SilentLaunchPolicy.retiredWake(bluetoothOrigin, lastSilentAttempt, hasCurrentSession)) return@launch
+                    if (launchRequest != null && !launchCurrent(launchRequest, serviceStart)) return@launch
                     if (!manual && (wakeRequest != automaticModeRequest.get() ||
                             carSelection != projectionTargetEpoch.captureCarSelection())) return@launch
                     if (serviceStart != null && !isCarPlayServiceStartCurrent(serviceStart, automatic = true)) return@launch
@@ -1647,6 +1718,10 @@ object HyperCarRepo {
                         val readiness = StartupRequirements.read(context)
                         val issues = if (manual) readiness.manualIssues else readiness.automaticIssues
                         if (issues.isNotEmpty()) {
+                            if (launchRequest != null) {
+                                log("AUTO: silent-launch skipped reason=readiness_changed issues=${issues.joinToString()}")
+                                return@launch
+                            }
                             if (!manual && readiness.waitingForStandbyGrant) {
                                 // An automatic foreground wake may already hold session locks.
                                 // Return it to standby without clearing the paired iAP2 endpoint.
@@ -1689,6 +1764,7 @@ object HyperCarRepo {
                         return@launch
                     }
                     if (serviceStart != null && !isCarPlayServiceStartCurrent(serviceStart, automatic = true)) return@launch
+                    if (launchRequest != null && (!hasLaunchPairing() || !launchCurrent(launchRequest, serviceStart))) return@launch
                     if (manual || automaticConnectionAllowed) {
                         val begin = {
                             beginConnect(context, source, manual, wakePeer, systemPrompt, suppressManualWindow, aclEdge, aclWake,
@@ -1701,6 +1777,10 @@ object HyperCarRepo {
                     return@launch
                 } finally { autoConnectChanges.unlock() }
             }
+        }
+        job.invokeOnCompletion {
+            if (launchRequest != null) silentLaunch.finish(launchRequest)
+            else silentLaunch.ordinaryFinished()
         }
     }
 
@@ -1899,6 +1979,7 @@ object HyperCarRepo {
             log("CARWITH-MAP: attempt=$connectionAttemptId source=$sessionCarSource eligibility=$reason")
         }
         manualAclAttempt = if (manual) ManualAclAttempt(connectionAttemptId, SystemClock.elapsedRealtime()) else null
+        if (source == SilentLaunchPolicy.SOURCE) lastSilentAttempt = connectionAttemptId
         sessionLive.set(true)
         val inboundPeer = sessionTargetCar() ?: wakePeer ?:
             if (sessionCarLifeMode) connectionDiagnostics.currentAclWakePeer(connectionAttemptId) else null
@@ -2095,9 +2176,17 @@ object HyperCarRepo {
         // Invalidate on the tap, before the asynchronous stop can wait on the previous connect job.
         val mapTicket = CarUiCaster.projectionGeneration
         val oldRfcomm = iap2?.captureSessionClose()
-        when (ConnectionStopPolicy.decide(true, expectedAttempt, connectionAttemptId, hasCurrentSession,
-                _snapshots.value.link, SettingsStore.autoConnect)) {
+        val decision = ConnectionStopPolicy.decide(true, expectedAttempt, connectionAttemptId, hasCurrentSession,
+            _snapshots.value.link, SettingsStore.autoConnect)
+        val pause = if (decision == ConnectionStopPolicy.Decision.STOP_AND_PAUSE) {
+            captureCarPlayServiceStart(null)?.let { ConnectionStopPolicy.AcceptedPause(expectedAttempt, it) }
+        } else null
+        when (decision) {
             ConnectionStopPolicy.Decision.STOP, ConnectionStopPolicy.Decision.STOP_AND_PAUSE -> {
+                val previous = pendingPause.get()
+                if (connectionAttemptId != expectedAttempt || previous?.attempt == expectedAttempt) return
+                if (pause != null && !pendingPause.compareAndSet(previous, pause)) return
+                silentLaunch.cancel()
                 // Transport loss may win the stop race after the tap was accepted.
                 if (sessionCarSource == "car_ui" && connectionAttemptId == expectedAttempt)
                     CarUiCaster.noteManualMapStop(mapTicket)
@@ -2108,10 +2197,11 @@ object HyperCarRepo {
             else -> return
         }
         disconnect(userInitiated = true, expectedAttempt = expectedAttempt, reason = "用户断开当前会话",
-            endOldRfcomm = oldRfcomm)
+            endOldRfcomm = oldRfcomm, acceptedPause = pause)
     }
 
     private fun clearAutomaticPause(context: Context, reason: String) {
+        pendingPause.set(null)
         val hadPause = SettingsStore.automaticPause.isNotEmpty()
         val wasSuspended = SettingsStore.standbyPaused
         automaticResumeJob?.cancel()
@@ -2128,6 +2218,12 @@ object HyperCarRepo {
         }
     }
 
+    private fun persistManualPause() {
+        reconnectBudget.clear()
+        appContext()?.let { io.github.hypercar.autowake.AutomaticConnectionResume.pause(it) }
+        SettingsRevision.bump()
+    }
+
     private fun disconnect(
         userInitiated: Boolean,
         expectedAttempt: Long = connectionAttemptId,
@@ -2135,6 +2231,7 @@ object HyperCarRepo {
         reason: String,
         endOldRfcomm: RfcommClose?,
         lossNetwork: Network? = null,
+        acceptedPause: ConnectionStopPolicy.AcceptedPause? = null,
         stillCurrent: () -> Boolean = { true },
     ) {
         val attempt = expectedAttempt
@@ -2144,6 +2241,22 @@ object HyperCarRepo {
                 if (expectedEngine != null && !engineCallbacks.isCurrent(expectedEngine)) return@launch
                 val decision = ConnectionStopPolicy.decide(userInitiated, attempt, connectionAttemptId,
                     hasCurrentSession, _snapshots.value.link, SettingsStore.autoConnect)
+                if (decision == ConnectionStopPolicy.Decision.IGNORE_INACTIVE && acceptedPause != null &&
+                    pendingPause.get() === acceptedPause && isCarPlayServiceStartCurrent(acceptedPause.ticket, automatic = true) &&
+                    acceptedPause.mayFinishAfterLoss(connectionAttemptId, hasCurrentSession, SettingsStore.autoConnect,
+                        SettingsStore.standbyPaused || automaticPauseRemaining > 0)) {
+                    // The transport already cleaned up. Persist the accepted pause without
+                    // tearing down a second time or extending an existing deadline.
+                    val app = appContext() ?: return@launch
+                    synchronized(aclDiscoverabilityChanges) { aclDiscoverabilityEdge.set(null) }
+                    cachedHotspotAcl.disconnected()
+                    persistManualPause()
+                    userDisconnectRequested = true
+                    startIdentityOnly()
+                    scheduleAutomaticResume(app)
+                    log("AUTO: 断开清理先完成，保留手动暂停 attempt=$attempt")
+                    return@launch
+                }
                 if (decision == ConnectionStopPolicy.Decision.IGNORE_STALE ||
                     decision == ConnectionStopPolicy.Decision.IGNORE_INACTIVE) {
                     log("SESSION-CONTROL: 忽略停止请求 decision=$decision user=$userInitiated expected=$attempt current=$connectionAttemptId state=${_snapshots.value.link.javaClass.simpleName}")
@@ -2157,9 +2270,7 @@ object HyperCarRepo {
                 }
                 carWithEntries.retire(attempt)
                 if (decision == ConnectionStopPolicy.Decision.STOP_AND_PAUSE) {
-                    reconnectBudget.clear()
-                    appContext()?.let { io.github.hypercar.autowake.AutomaticConnectionResume.pause(it) }
-                    io.github.hypercar.settings.SettingsRevision.bump()
+                    persistManualPause()
                     // releaseSessionResources closes the old RFCOMM after the AirPlay exit.
                     iap2?.pauseSessions(closeCurrent = false)
                     log("AUTO: 手动停止 attempt=$attempt，暂停自动建链 10 分钟；保留 iPhone SDP，手动启动将解除暂停")
@@ -2180,7 +2291,10 @@ object HyperCarRepo {
                 else if (keepIdleIdentity) startIdentityOnly()
                 else stopStandbyListening()
                 appContext()?.let { scheduleAutomaticResume(it) }
-            } finally { autoConnectChanges.unlock() }
+            } finally {
+                if (acceptedPause != null) pendingPause.compareAndSet(acceptedPause, null)
+                autoConnectChanges.unlock()
+            }
         }
     }
 
@@ -2194,7 +2308,8 @@ object HyperCarRepo {
 
     internal fun captureCarPlayServiceStart(source: ProjectionTargetEpoch.Wake?): ProjectionTargetEpoch.ServiceStart? = synchronized(targetCarChanges) {
         val projection = projectionTargetEpoch.capture()
-        projectionTargetEpoch.captureServiceStart(SettingsStore.projectionTarget, automaticModeRequest.get(), projection, source)
+        projectionTargetEpoch.captureServiceStart(SettingsStore.projectionTarget, automaticModeRequest.get(), projection, source,
+            wakeAttempt = connectionAttemptId)
     }
 
     internal fun isCarPlayServiceStartCurrent(start: ProjectionTargetEpoch.ServiceStart?, automatic: Boolean): Boolean =
@@ -2203,6 +2318,8 @@ object HyperCarRepo {
                     automaticRequest = if (automatic) automaticModeRequest.get() else null,
                     currentPeer = SettingsStore.targetCarMac,
                     retainedAcl = { cachedHotspotAcl.matchesWake(it, SystemClock.elapsedRealtime()) }))
+                return@synchronized false
+            if (SilentLaunchPolicy.retiredWake(start?.wakeAttempt, lastSilentAttempt, hasCurrentSession))
                 return@synchronized false
             val companion = start?.source as? ProjectionTargetEpoch.Wake.Companion ?: return@synchronized true
             val app = appContext() ?: return@synchronized false
@@ -2453,6 +2570,7 @@ object HyperCarRepo {
                     HeadUnitProfiles.selection().profile?.withConnectionSettings())
             },
             sessionInFlight = { sessionInFlight },
+            silentAttempt = { lastSilentAttempt?.takeIf { sessionLive.get() && it == connectionAttemptId } },
             onInboundSession = connectionDiagnostics::rfcommAdmitted,
             onBluetoothStep = connectionDiagnostics::bluetoothStep,
             onMfiResult = { attempt, verified, ownsSession ->
@@ -2526,7 +2644,11 @@ object HyperCarRepo {
     private fun startIdentityOnly() {
         if (!keepIdleIdentity || hasCurrentSession) return
         val context = appContext() ?: return
-        val profile = connectionProfile()?.profile ?: return
+        // A transport failure may have kept the session service alive just before
+        // the accepted manual pause was persisted. A blocked selection stops it itself.
+        val selection = connectionProfile() ?: return
+        val profile = selection.profile ?: return stopStandbyListening(standbyReady = false)
+        if (!StartupRequirements.bluetoothEnabled(context)) return stopStandbyListening(standbyReady = false)
         stopWifiReconnectMonitor()
         reconnectJob?.cancel()
         reconnectJob = null
@@ -2535,12 +2657,15 @@ object HyperCarRepo {
         clearEndpointHandoff()
         val coordinator = coordinatorFor(context, profile)
         coordinator.keepIdentityOnly()
-        io.github.hypercar.carui.MusicNotificationListener.sync(context)
-        if (coordinator.isRunning) {
-            runCatching { context.startForegroundService(HyperCarService.identityIntent(context)) }
-                .onFailure { log("SERVICE: 身份声明保活启动失败 ${it.message}") }
+        if (!coordinator.isRunning) return stopStandbyListening(standbyReady = false)
+        val started = runCatching { context.startForegroundService(HyperCarService.identityIntent(context)) }
+            .onFailure { log("SERVICE: 身份声明保活启动失败 ${it.message}") }
+        if (started.getOrNull() == null) {
+            stopForegroundService()
+        } else {
             log("AUTO: 休眠中仅保留 iPhone/CarPlay 服务声明，不扫描、不拨号、不进行 iAP2 握手")
         }
+        io.github.hypercar.carui.MusicNotificationListener.sync(context)
     }
 
     internal fun preserveHcp3Audio(receiver: String?): Boolean {

@@ -485,6 +485,7 @@ class HyperCarService : Service() {
         private const val EXTRA_SERVICE_PROJECTION = "io.github.hypercar.extra.SERVICE_PROJECTION"
         private const val EXTRA_SERVICE_AUTOMATIC = "io.github.hypercar.extra.SERVICE_AUTOMATIC"
         private const val EXTRA_SERVICE_CAR = "io.github.hypercar.extra.SERVICE_CAR"
+        private const val EXTRA_WAKE_ATTEMPT = "io.github.hypercar.extra.WAKE_ATTEMPT"
         private const val EXTRA_SERVICE_SESSION = "io.github.hypercar.extra.SERVICE_SESSION"
 
         /** 下车：ACL 断开时（经 startService）收摊。 */
@@ -533,6 +534,7 @@ class HyperCarService : Service() {
                     putExtra(EXTRA_SERVICE_PROJECTION, start.projection)
                     putExtra(EXTRA_SERVICE_AUTOMATIC, start.automaticRequest)
                     putExtra(EXTRA_SERVICE_CAR, start.carSelection)
+                    start.wakeAttempt?.let { putExtra(EXTRA_WAKE_ATTEMPT, it) }
                 }
             }
 
@@ -549,7 +551,8 @@ class HyperCarService : Service() {
                 else -> null
             }
             return ProjectionTargetEpoch.ServiceStart(origin, getLongExtra(EXTRA_SERVICE_PROJECTION, -1),
-                getLongExtra(EXTRA_SERVICE_AUTOMATIC, -1), getLongExtra(EXTRA_SERVICE_CAR, -1), source)
+                getLongExtra(EXTRA_SERVICE_AUTOMATIC, -1), getLongExtra(EXTRA_SERVICE_CAR, -1), source,
+                getLongExtra(EXTRA_WAKE_ATTEMPT, -1L).takeIf { it >= 0L })
         }
     }
 }
