@@ -251,9 +251,15 @@ pub(crate) struct MainAudioMix<'a> {
     pub navigation_levels: Option<(&'a mut crate::audio_levels::NavigationMediaLevels, usize)>,
 }
 
+// +4 dB for mixed navigation only. Keep headroom until the final PCM clamp.
+pub(crate) fn mixed_navigation_sample(sample: i16) -> i32 {
+    const GAIN: f32 = 1.584_893_2; // 10^(4/20)
+    (f32::from(sample) * GAIN).round() as i32
+}
+
 impl MainAudioMix<'_> {
     fn sample(&self, index: usize) -> i32 {
-        i32::from(self.navigation.get(index).copied().unwrap_or(0)) +
+        mixed_navigation_sample(self.navigation.get(index).copied().unwrap_or(0)) +
             i32::from(self.speech.as_ref().and_then(|queue| queue.get(index)).copied().unwrap_or(0))
     }
 
@@ -2525,7 +2531,7 @@ mod ownership_tests {
         sender.send_main_tick(&vec![500; samples], None, None, now, None).await.unwrap();
         let unit = submitted.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(unit.len(), crate::aac::FRAMES * CHANNELS);
-        assert!(unit[..samples].iter().all(|&sample| sample == 1000));
+        assert!(unit[..samples].iter().all(|&sample| sample == 1585));
         assert!(unit[samples..].iter().all(|&sample| sample == 0));
         assert_eq!(sender.aac_input_ts, 7 * SAMPLES_PER_PACKET as u32);
     }
@@ -2620,7 +2626,7 @@ mod ownership_tests {
         assert_eq!(&survived[..CHANNELS], &[0, 0]);
         assert_eq!(survived[120 * CHANNELS], 500);
         assert_eq!(survived[240 * CHANNELS], 1000);
-        assert_eq!(survived[(crate::aac::FRAMES - SAMPLES_PER_PACKET) * CHANNELS], 1700);
+        assert_eq!(survived[(crate::aac::FRAMES - SAMPLES_PER_PACKET) * CHANNELS], 2109);
     }
 
     #[tokio::test]
@@ -2763,10 +2769,10 @@ mod ownership_tests {
             i16::from_be_bytes(payload[offset..offset + 2].try_into().unwrap())
         };
         for lane in 0..CHANNELS {
-            assert_eq!(sample(0, lane), 777);
-            assert_eq!(sample(120, lane), 1277);
-            assert_eq!(sample(240, lane), 1777);
-            assert_eq!(sample(241, lane), 1527);
+            assert_eq!(sample(0, lane), 1186);
+            assert_eq!(sample(120, lane), 1686);
+            assert_eq!(sample(240, lane), 2186);
+            assert_eq!(sample(241, lane), 1936);
             assert_eq!(sample(SAMPLES_PER_PACKET, lane), 1000);
         }
     }
@@ -3195,8 +3201,8 @@ mod ownership_tests {
             let n = peer.recv(&mut wire).await.unwrap();
             let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &wire[12..n-8], &wire[4..12]).unwrap();
             let sample = |i: usize| i16::from_be_bytes(payload[i * 2..i * 2 + 2].try_into().unwrap());
-            assert_eq!(sample(0), if expired { 777 } else { 1277 });
-            assert_eq!(sample((SAMPLES_PER_PACKET - 1) * CHANNELS), 1277);
+            assert_eq!(sample(0), if expired { 1186 } else { 1686 });
+            assert_eq!(sample((SAMPLES_PER_PACKET - 1) * CHANNELS), 1686);
             assert_eq!(audio.packets_sent(), if expired { 1 } else { 2 });
             let expected_ts = if expired { SAMPLES_PER_PACKET as u32 } else { 0 };
             assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), expected_ts);
@@ -3209,7 +3215,7 @@ mod ownership_tests {
                         media_gain: 0.5, media_splice_gains: &[], navigation_levels: None })).await.unwrap();
                 let n = peer.recv(&mut wire).await.unwrap();
                 let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(1), &wire[12..n-8], &wire[4..12]).unwrap();
-                assert!(payload.chunks_exact(2).all(|sample| sample == 123i16.to_be_bytes()));
+                assert!(payload.chunks_exact(2).all(|sample| sample == 181i16.to_be_bytes()));
                 assert_eq!(u32::from_be_bytes(wire[4..8].try_into().unwrap()), 3 * SAMPLES_PER_PACKET as u32);
                 assert!(navigation.is_empty() && speech.is_empty());
                 assert_eq!(audio.expired_pcm_frames, 2 * SAMPLES_PER_PACKET as u64);
@@ -3239,9 +3245,9 @@ mod ownership_tests {
         let n = peer.recv(&mut wire).await.unwrap();
         let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &wire[12..n - 8], &wire[4..12]).unwrap();
         let sample = |index: usize| i16::from_be_bytes(payload[index * 2..index * 2 + 2].try_into().unwrap());
-        assert_eq!(sample(0), 700);
-        assert_eq!(sample(120 * CHANNELS), 1200);
-        assert_eq!(sample(240 * CHANNELS), 1700);
+        assert_eq!(sample(0), 1109);
+        assert_eq!(sample(120 * CHANNELS), 1609);
+        assert_eq!(sample(240 * CHANNELS), 2109);
         assert!(navigation.is_empty());
         assert_eq!(audio.expired_pcm_frames, SAMPLES_PER_PACKET as u64);
     }
@@ -4115,7 +4121,7 @@ mod ownership_tests {
         let report = audio.take_sent_pcm_report().unwrap();
         assert!(report.contains("packets=1 ") && report.contains("mediaAfterGainPeak=10000 "), "{report}");
         assert!(report.contains("ttsSamples=2 ttsNonzero=2 ttsPeak=25000 "), "{report}");
-        assert!(report.contains(&format!("payloadSamples={} payloadNonzero={} payloadPeak=32767 ", media.len(), media.len() - 1)), "{report}");
+        assert!(report.contains(&format!("payloadSamples={} payloadNonzero={} payloadPeak=32767 ", media.len(), media.len())), "{report}");
         assert!(audio.take_sent_pcm_report().is_none());
     }
 
@@ -4152,14 +4158,14 @@ mod ownership_tests {
             let packets = if expires { 1 } else { 2 };
             assert!(report.contains(&format!("packets={packets} mediaAfterGainSamples={} ", pcm.len() * packets)), "{report}");
             assert!(report.contains(&format!("ttsSamples={} ttsNonzero={} ttsPeak=700 ", pcm.len(), pcm.len())), "{report}");
-            assert!(report.contains("payloadPeak=1777 "), "{report}");
+            assert!(report.contains("payloadPeak=2186 "), "{report}");
             let first_sample = |wire: &mut [u8], nonce| {
                 let size = rx.recv(wire).unwrap();
                 let pcm = crate::crypto::chacha_open(&[7; 32], &nonce64(nonce), &wire[12..size - 8], &wire[4..12]).unwrap();
                 i16::from_be_bytes(pcm[..2].try_into().unwrap())
             };
-            assert_eq!(first_sample(&mut wire, 1), if expires { 1777 } else { 1000 });
-            if !expires { assert_eq!(first_sample(&mut wire, 0), 1777); }
+            assert_eq!(first_sample(&mut wire, 1), if expires { 2186 } else { 1000 });
+            if !expires { assert_eq!(first_sample(&mut wire, 0), 2186); }
             assert!(rx.recv(&mut wire).is_err());
         }
     }
@@ -4191,7 +4197,7 @@ mod ownership_tests {
         }
         let len = rx.recv(&mut wire).unwrap();
         let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(1), &wire[12..len - 8], &wire[4..12]).unwrap();
-        assert_eq!(i16::from_be_bytes(payload[..2].try_into().unwrap()), 1777);
+        assert_eq!(i16::from_be_bytes(payload[..2].try_into().unwrap()), 2186);
     }
 
     #[tokio::test]
@@ -4250,9 +4256,9 @@ mod ownership_tests {
                 let index = frame * CHANNELS * 2;
                 i16::from_be_bytes(payload[index..index + 2].try_into().unwrap())
             };
-            assert_eq!(sample(0), 777, "{failure}");
-            assert_eq!(sample(120), 1277, "{failure}");
-            assert_eq!(sample(240), 1777, "{failure}");
+            assert_eq!(sample(0), 1186, "{failure}");
+            assert_eq!(sample(120), 1686, "{failure}");
+            assert_eq!(sample(240), 2186, "{failure}");
         }
     }
 
