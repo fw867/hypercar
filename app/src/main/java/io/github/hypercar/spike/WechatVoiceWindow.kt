@@ -10,8 +10,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object WechatVoiceWindow {
     private val busy = AtomicBoolean()
 
-    fun inspect(caller: String, answer: Boolean, guard: IWechatClickGuard?): Boolean {
-        if (caller.isBlank() || caller.length > 128 || !busy.compareAndSet(false, true)) return false
+    fun inspect(caller: String, answer: Boolean, guard: IWechatClickGuard?, hangup: Boolean = false): Boolean {
+        if ((!hangup && caller.isBlank()) || caller.length > 128 || !busy.compareAndSet(false, true)) return false
         try {
             val connection = Class.forName("android.app.UiAutomationConnection").getConstructor().newInstance()
             val type = UiAutomation::class.java
@@ -23,6 +23,15 @@ internal object WechatVoiceWindow {
                 val root = activeRoot(automation) ?: return false
                 val id = root.windowId
                 if (id < 0 || root.packageName?.toString() != WechatButtons.PACKAGE) return false
+                if (hangup) {
+                    if (guard == null || answer) return false
+                    val end = endButton(root) ?: return false
+                    if (!guard.isCurrent() || !root.refresh() || root.windowId != id ||
+                        automation.windows.singleOrNull { it.isActive && it.isFocused }?.id != id) return false
+                    val refreshed = endButton(root) ?: return false
+                    return refreshed == end && guard.isCurrent() &&
+                        refreshed.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
                 val pair = findButtons(root, caller) ?: return false
                 if (guard == null) return true
                 // The app-side notification check can queue behind other main-thread work.
@@ -45,6 +54,15 @@ internal object WechatVoiceWindow {
             return false
         } finally {
             busy.set(false)
+        }
+    }
+
+    private fun endButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val labels = listOf("挂断", "掛斷", "Hang up", "End call")
+        return labels.flatMap { root.findAccessibilityNodeInfosByText(it) }.distinct().singleOrNull { node ->
+            node.packageName?.toString() == WechatButtons.PACKAGE && node.windowId == root.windowId &&
+                node.isVisibleToUser && node.isEnabled && node.isClickable &&
+                labels.any { it.equals(node.contentDescription?.toString(), true) || it.equals(node.text?.toString(), true) }
         }
     }
 

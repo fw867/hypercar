@@ -62,6 +62,10 @@ internal class EngineEventListener(
     override fun onMediaKey(usage: Int) {
         prepareMediaKeyInput(usage).run()
     }
+    override fun prepareBmwPhoneKey(usage: Int): Runnable? {
+        val action = target.prepareBmwPhoneKey(usage) ?: return null
+        return Runnable { deliver { action.run() } }
+    }
     override fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? {
         if (!gate.isCurrent(owner)) return null
         val action = target.prepareSamsungTrack(usage, receivedNs, ticket) ?: return null

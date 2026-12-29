@@ -715,6 +715,9 @@ object HyperCarRepo {
 
     /** 当前车机档案（设置里可切换；每次连接重新读取）。 */
     @Volatile private var sessionProfile: HeadUnitProfile? = null
+    private fun bmwPhoneKeysEnabled() = isBmwId85CallSession() && sessionCallAudioEnabled &&
+        sessionCarSource == "carwith" && carWithEntries.provider(connectionAttemptId) == CarWithSourceProvider.Oppo
+
     // Zero keeps the stock receiver policy, even when a profile was changed between sessions.
     internal val mhi2qClusterFps: Int get() =
         if (sessionLive.get() && sessionProfile?.id == HeadUnitProfiles.AUDI_MHI2Q_ID)
@@ -8571,6 +8574,15 @@ object HyperCarRepo {
 
         override fun onMediaKey(usage: Int) = prepareMediaKey(usage).invoke()
 
+        override fun prepareBmwPhoneKey(usage: Int): Runnable? {
+            if (!bmwPhoneKeysEnabled()) return null
+            val context = appContext() ?: return null
+            val attempt = connectionAttemptId
+            return io.github.hypercar.carui.BmwPhoneKey.prepare(context, usage, systemWechat) {
+                attempt == connectionAttemptId && isBmwId85CallSession()
+            }
+        }
+
         override fun prepareMediaKey(usage: Int): () -> Unit {
             val context = appContext()
             val receipt = MusicBridge.keyReceipt(usage, context)
@@ -8732,6 +8744,20 @@ object HyperCarRepo {
         fun live() = sessionLive.get() && connectionAttemptId == attempt && current()
         if (!live()) return
         val carWith = sessionCarSource == "carwith"
+        if (bmwPhoneKeysEnabled()) {
+            val selected = io.github.hypercar.carui.CarCallPopup.current(context)
+            fun matches(id: String?) = id == null || (selected?.wechat == false && selected.id == id)
+            val usage = when (command) {
+                is io.github.hypercar.iap2.Iap2CallCommand.Accept -> if (!command.endAndAccept && matches(command.id)) 0xb0020 else null
+                is io.github.hypercar.iap2.Iap2CallCommand.End -> if (matches(command.id)) 0xb0026 else null
+                else -> null
+            }
+            if (usage != null) {
+                val key = io.github.hypercar.carui.BmwPhoneKey.prepare(context, usage, systemWechat,
+                    answerOnly = usage == 0xb0020, current = ::live)
+                if (key != null) { key.run(); return }
+            }
+        }
         fun target(): io.github.hypercar.carui.CarCallPopup? {
             val popup = io.github.hypercar.carui.CarCallPopup.current(context)
             if (!carWith) return popup

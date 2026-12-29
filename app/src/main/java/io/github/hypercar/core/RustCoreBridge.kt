@@ -70,6 +70,7 @@ object RustCoreBridge {
         fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? = null
         fun prepareMediaKey(usage: Int): () -> Unit = { onMediaKey(usage) }
         /** Called at native receipt, before the input queue; running the result delivers it later. */
+        fun prepareBmwPhoneKey(usage: Int): Runnable? = null
         fun prepareMediaKeyInput(usage: Int): Runnable = prepareMediaKey(usage).let { action -> Runnable { action() } }
         fun onReceiverAudioTake(taken: Boolean) {}
         /** CarWith PCM16. An empty buffer clears the lane, except channels=1 drains TTS. */

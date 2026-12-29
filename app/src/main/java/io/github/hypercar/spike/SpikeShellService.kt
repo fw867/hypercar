@@ -405,6 +405,22 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         } finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    @Suppress("DEPRECATION")
+    override fun bmwPhoneAction(answer: Boolean, wechatEnd: Boolean, guard: IWechatClickGuard): Boolean {
+        val ctx = appContext ?: return false
+        if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid || Process.myUid() != 2000 ||
+            !acceptsCallAudio()) return false
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            if (wechatEnd) return !answer && WechatVoiceWindow.inspect("", false, guard, hangup = true)
+            val shell = ctx.createPackageContext("com.android.shell", 0)
+            val telecom = shell.getSystemService(android.telecom.TelecomManager::class.java) ?: return false
+            if (!guard.isCurrent()) return false
+            if (answer) { telecom.acceptRingingCall(); true } else telecom.endCall()
+        } catch (_: Exception) { false }
+        finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
     private fun wechatWindow(caller: String, answer: Boolean, guard: IWechatClickGuard?): Boolean {
         val context = appContext ?: return false
         val uid = android.os.Binder.getCallingUid()

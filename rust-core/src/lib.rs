@@ -381,9 +381,13 @@ fn prepare_samsung_track(usage: u32, received: std::time::Instant) -> Option<(u6
 }
 
 fn prepare_media_key(usage: u32) -> Option<GlobalRef> {
+    prepare_key_action("prepareMediaKeyInput", usage)
+}
+
+fn prepare_key_action(method: &'static str, usage: u32) -> Option<GlobalRef> {
     let mut prepared = None;
-    call_listener("prepareMediaKeyInput", |env, obj| env.with_local_frame(2, |env| {
-        let action = env.call_method(obj, "prepareMediaKeyInput", "(I)Ljava/lang/Runnable;",
+    call_listener(method, |env, obj| env.with_local_frame(2, |env| {
+        let action = env.call_method(obj, method, "(I)Ljava/lang/Runnable;",
             &[(usage as jint).into()])?.l()?;
         if !action.is_null() { prepared = Some(env.new_global_ref(action)?); }
         Ok(())

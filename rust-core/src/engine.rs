@@ -648,6 +648,10 @@ pub async fn run_engine(
                                 } else {crate::emit_voice_assistant();}
                             }
                         } else {
+                            if key.claimed_phone() {
+                                key.dispatch(crate::emit_media_key, crate::run_media_key);
+                                continue;
+                            }
                             route_display_key(input_hub.as_deref().map(|hub| (hub, &key_engine)), key, |key| {
                                 key.dispatch(crate::emit_media_key, crate::run_media_key);
                             });

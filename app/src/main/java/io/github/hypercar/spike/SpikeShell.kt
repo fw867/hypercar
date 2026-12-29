@@ -143,6 +143,9 @@ object SpikeShell {
     internal fun findWechatVoiceWindow(caller: String): Boolean =
         currentBinding()?.service?.findWechatVoiceWindow(caller) == true
 
+    internal fun bmwPhoneAction(answer: Boolean, wechatEnd: Boolean, guard: IWechatClickGuard) =
+        currentBinding()?.service?.bmwPhoneAction(answer, wechatEnd, guard) == true
+
     internal fun clickWechatVoiceButton(caller: String, answer: Boolean, guard: IWechatClickGuard) =
         currentBinding()?.service?.clickWechatVoiceButton(caller, answer, guard) == true
 

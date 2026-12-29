@@ -22,6 +22,14 @@ impl<T> QueuedKey<T> {
         key
     }
 
+    pub fn claim_phone(&mut self, action: T) {
+        self.prepared = Some(Some(action));
+    }
+
+    pub fn claimed_phone(&self) -> bool {
+        crate::consumer_hid::is_phone_key(self.usage) && self.prepared.is_some()
+    }
+
     pub fn at(mut self, received_at: std::time::Instant) -> Self {
         self.received_at = received_at;
         self
@@ -47,6 +55,16 @@ mod tests {
             QueuedKey::<()>::receive(usage, true, |_| None)
                 .dispatch(|_| panic!("unguarded fallback"), |_| panic!("missing action"));
         }
+    }
+
+    #[test]
+    fn wechat_claim_consumes_only_the_original_phone_press() {
+        let mut key = QueuedKey::receive(0xb0020, false, |_| None);
+        assert!(!key.claimed_phone());
+        key.claim_phone(42);
+        assert!(key.claimed_phone());
+        key.dispatch(|_| panic!("duplicate native control"), |id| assert_eq!(id, 42));
+        assert!(!QueuedKey::<()>::from(crate::consumer_hid::CARWITH_PHONE_DROP).claimed_phone());
     }
 
     #[test]

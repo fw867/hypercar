@@ -8836,7 +8836,12 @@ fn spawn_event_dispatcher(
                         }) {
                             for usage in keys {
                                 crate::emit_hid_log(&format!("HID-KEY: device={uuid:?} input=0x{usage:x} pressed={}",usage!=crate::voice_key::HID_UP));
-                                let key = crate::media_key::QueuedKey::receive(usage, local_phone, crate::prepare_media_key);
+                                let mut key = crate::media_key::QueuedKey::receive(usage, local_phone, crate::prepare_media_key);
+                                if !local_phone && crate::consumer_hid::is_phone_key(usage) {
+                                    if let Some(action) = crate::prepare_key_action("prepareBmwPhoneKey", usage) {
+                                        key.claim_phone(action);
+                                    }
+                                }
                                 let _ = key_tx.send(key.at(msg.received_at));
                             }
                             continue;
