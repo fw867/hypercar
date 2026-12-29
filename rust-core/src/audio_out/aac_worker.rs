@@ -80,6 +80,7 @@ pub(super) struct MediaMix {
 #[derive(Clone, Copy, Default)]
 pub(super) struct MediaFrame {
     pub gain: Option<f32>,
+    pub ingress_fade: Option<f32>,
     pub auxiliary: [i32; CHANNELS],
     pub splice: bool,
 }
@@ -373,12 +374,13 @@ impl AacInput {
                     self.fade_position = self.fade_frames;
                 }
                 if frame.splice().is_some() { self.fade_position = 0; }
-                let mut gain = frame.media.gain.unwrap_or(1.0);
+                let mut fade = frame.media.ingress_fade.unwrap_or(1.0);
                 if frame.media.gain.is_some() && self.fade_position < self.fade_frames {
-                    gain *= crate::audio_pacing::media_fade_gain(self.fade_position, self.fade_frames);
+                    fade = fade.min(crate::audio_pacing::media_fade_gain(self.fade_position, self.fade_frames));
                     self.fade_position += 1;
                     timing.media_fade = self.fade_tag;
                 }
+                let gain = frame.media.gain.unwrap_or(1.0) * fade;
                 for (sample, auxiliary) in samples.iter_mut().zip(frame.media.auxiliary) {
                     *sample = super::mix_media_sample(*sample, auxiliary, gain);
                 }

@@ -269,6 +269,7 @@ object RustCoreBridge {
     /** Bounded claim for a new playback action; the core preserves receiver constraints. */
     external fun nativeRequestAudioOwnership(): Boolean
     external fun nativeNotifyMediaPlayback(playing: Boolean): Boolean
+    external fun nativeNotifyTrackSkip(): Boolean
     external fun nativeNotifyMediaBoundary(): Boolean
 
     /** 投喂一帧 H.264（Annex B，本机 MediaCodec 编码输出）。[ptsUs] 为微秒时间戳。 */

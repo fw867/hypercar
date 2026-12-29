@@ -1590,6 +1590,14 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyM
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyTrackSkip(
+    _env: JNIEnv, _class: JClass,
+) -> jboolean {
+    ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested()
+        && h.source_tx.send(engine::SourceEvent::TrackSkip { at: std::time::Instant::now() }).is_ok()) as jboolean
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyMediaBoundary(
     _env: JNIEnv, _class: JClass,
 ) -> jboolean {

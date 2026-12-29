@@ -28,6 +28,10 @@ pub(crate) struct MediaQueueTrace {
     previous_input: Option<InputTime>,
     splice_pending: bool,
     splice_remaining: usize,
+    // Total length of the fade currently in flight (the fade spans multiple mixer ticks).
+    splice_fade_frames: usize,
+    // A track-change splice uses a longer fade than a packet-loss splice.
+    boundary_fade_pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +61,8 @@ impl MediaQueueTrace {
         self.previous_input = None;
         self.splice_pending = false;
         self.splice_remaining = 0;
+        self.splice_fade_frames = 0;
+        self.boundary_fade_pending = false;
     }
 
     pub fn clear_resampler_history(&mut self) {
@@ -72,6 +78,14 @@ impl MediaQueueTrace {
 
     pub fn note_splice(&mut self) {
         self.splice_pending = true;
+    }
+
+    /// Mark the next queued PCM as the head of a new track. A track change must
+    /// fade in over BOUNDARY_FADE_MS; the 5 ms splice fade is too short to hide
+    /// the discontinuity left by the receiver's ~214 ms buffered audio.
+    pub fn note_boundary_splice(&mut self) {
+        self.splice_pending = true;
+        self.boundary_fade_pending = true;
     }
 
     /// Expire only the PCM that a newly installed realtime stream would inherit.
@@ -101,13 +115,23 @@ impl MediaQueueTrace {
 
     pub fn take_splice_gains(&mut self, mut gains: &mut [f32], rate: u32) {
         gains.fill(1.0);
-        let fade_frames = media_fade_frames(rate) as usize;
         while !gains.is_empty() {
             let Some(batch) = self.batches.front_mut() else { break; };
             let frames = gains.len().min(batch.remaining);
-            if std::mem::take(&mut batch.splice_before) { self.splice_remaining = fade_frames; }
+            if std::mem::take(&mut batch.splice_before) {
+                let millis = if std::mem::take(&mut self.boundary_fade_pending) {
+                    BOUNDARY_FADE_MS
+                } else {
+                    DEFAULT_FADE_MS
+                };
+                self.splice_fade_frames = media_fade_frames_ms(rate, millis) as usize;
+                self.splice_remaining = self.splice_fade_frames;
+            }
             for gain in gains.iter_mut().take(frames.min(self.splice_remaining)) {
-                *gain = media_fade_gain(fade_frames - self.splice_remaining, fade_frames);
+                *gain = media_fade_gain(
+                    self.splice_fade_frames - self.splice_remaining,
+                    self.splice_fade_frames,
+                );
                 self.splice_remaining -= 1;
             }
             self.remove_front(frames, None);
@@ -1160,8 +1184,41 @@ pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
 pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(100);
 pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
 
+/// Splice fade for packet-loss recovery. Track changes use BOUNDARY_FADE_MS.
+pub(crate) const DEFAULT_FADE_MS: u32 = 5;
+pub(crate) const BOUNDARY_FADE_MS: u32 = 20;
+
 pub(crate) fn media_fade_frames(rate: u32) -> u32 {
-    rate * 5 / 1000
+    media_fade_frames_ms(rate, DEFAULT_FADE_MS)
+}
+
+pub(crate) fn media_fade_frames_ms(rate: u32, millis: u32) -> u32 {
+    rate.saturating_mul(millis) / 1000
+}
+
+// Only the available stereo music tail precedes zero padding. Leave prompts untouched.
+pub(crate) fn fade_short_tail(media: &mut VecDeque<i16>, tick: usize, rate: u32) -> bool {
+    let frames = media.len() / 2;
+    if frames == 0 || frames >= tick { return false; }
+    let count = frames.min(media_fade_frames(rate) as usize);
+    for i in 0..count {
+        let gain = media_fade_gain(i, count.saturating_sub(1).max(1));
+        let offset = (frames - 1 - i) * 2;
+        for lane in offset..offset + 2 {
+            media[lane] = (media[lane] as f32 * gain).round() as i16;
+        }
+    }
+    true
+}
+
+#[test]
+fn short_tail_reaches_zero_without_touching_full_ticks() {
+    let mut pcm = VecDeque::from([1000, -1000, 1000, -1000, 1000, -1000]);
+    let original = pcm.clone();
+    assert!(!fade_short_tail(&mut pcm, 3, 48000));
+    assert_eq!(pcm, original);
+    assert!(fade_short_tail(&mut pcm, 4, 48000));
+    assert_eq!(pcm, [1000, -1000, 500, -500, 0, 0]);
 }
 
 pub(crate) fn media_fade_gain(position: usize, frames: usize) -> f32 {
@@ -1275,6 +1332,28 @@ mod tests {
         fifo.take_splice_gains(&mut gains, 48_000);
         assert_eq!(gains[0], media_fade_gain(121, 240));
         assert_eq!(gains[120], 1.0);
+    }
+
+    #[test]
+    fn boundary_splice_uses_a_twenty_millisecond_fade_in() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let now = Instant::now();
+        fifo.note_boundary_splice();
+        fifo.observe_push(0, 1200, 0, now, None, &mut drops);
+        let mut gains = [1.0; 1200];
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!(media_fade_frames_ms(48_000, BOUNDARY_FADE_MS), 960);
+        assert_eq!(gains[0], 0.0);
+        assert_eq!(gains[480], 0.5);
+        assert_eq!(gains[959], media_fade_gain(959, 960));
+        assert_eq!(gains[960..], [1.0; 240]);
+        // A later loss splice must still use the short 5 ms fade.
+        fifo.note_splice();
+        fifo.observe_push(0, 240, 0, now, None, &mut drops);
+        let mut short = [1.0; 240];
+        fifo.take_splice_gains(&mut short, 48_000);
+        assert_eq!(short[239], media_fade_gain(239, 240));
     }
 
     #[test]
@@ -1824,4 +1903,56 @@ mod tests {
         assert_eq!(empty.skipped, 2 * spf as u64);
         assert_eq!(empty.discard, 0);
     }
+}
+
+// A skip is dispatched before player metadata changes. Consume old PCM normally
+// while muted so the media clock keeps running and no stale queue is replayed.
+pub(crate) struct TrackSkipGuard {
+    until: Option<Instant>,
+    level: f32,
+}
+impl Default for TrackSkipGuard {
+    fn default() -> Self { Self { until: None, level: 1.0 } }
+}
+impl TrackSkipGuard {
+    pub fn begin(&mut self, at: Instant) {
+        self.until = Some(at + Duration::from_secs(1));
+    }
+    pub fn apply(&mut self, media: &mut VecDeque<i16>, frames: usize, rate: u32, now: Instant) -> bool {
+        let Some(until) = self.until else { return false; };
+        let protect = now < until;
+        let step = 1.0 / media_fade_frames_ms(rate, if protect { 10 } else { 20 }).max(1) as f32;
+        for i in 0..frames.min(media.len() / 2) {
+            self.level = if protect { (self.level - step).max(0.0) } else { (self.level + step).min(1.0) };
+            let gain = self.level * self.level * (3.0 - 2.0 * self.level);
+            for lane in [2*i, 2*i+1] {
+                media[lane] = (media[lane] as f32 * gain).round() as i16;
+            }
+            if !protect && self.level >= 1.0 {
+                self.until = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[test]
+fn skip_guard_restarts_and_recovers_without_metadata() {
+    let t = Instant::now();
+    let mut guard = TrackSkipGuard::default();
+    let mut media = VecDeque::from(vec![10000; 4096]);
+    guard.begin(t);
+    assert!(!guard.apply(&mut media, 512, 48000, t));
+    assert_eq!(media[0], media[1]);
+    assert!((4900..5100).contains(&media[478]));
+    assert_eq!(media[1023], 0);
+    assert_eq!(media[1024], 10000);
+    guard.begin(t + Duration::from_millis(600));
+    assert!(!guard.apply(&mut media, 1500, 48000, t + Duration::from_millis(1599)));
+    assert!(media.iter().take(3000).all(|&s| s == 0));
+    media.make_contiguous().fill(10000);
+    assert!(guard.apply(&mut media, 1500, 48000, t + Duration::from_millis(1600)));
+    assert!((4900..5100).contains(&media[958]));
+    assert_eq!(media[2999], 10000);
 }

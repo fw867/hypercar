@@ -54,6 +54,7 @@ pub enum SourceEvent {
     StartSelfVoice(u64, u64),
     RequestAudioOwnership(PlaybackIntent, std::time::Instant),
     PhoneMediaPlayback { playing: bool, at: std::time::Instant },
+    TrackSkip { at: std::time::Instant },
     PhoneMediaBoundary { at: std::time::Instant },
     MediaBoundary { generation: u64, at: std::time::Instant },
     /// 视频编码器产出一帧（H.264 Annex B，可能含 SPS/PPS/IDR）。
@@ -704,12 +705,11 @@ pub async fn run_engine(
                             }
                         }
                         Some(SourceEvent::PhoneMediaPlayback { playing, at }) => {
+                            // A transient STATE_STOPPED during a track change is not a media
+                            // boundary: the metadata/discontinuity path already issued one.
+                            // Emitting a second boundary here produced a duplicate RTSP FLUSH
+                            // about 530 ms later (field logs 2026-12-16, 18:30+ session).
                             playback_input.observe_phone_playback(playing, at);
-                            if !playing {
-                                if let Some(generation) = playback_input.playback_boundary(at) {
-                                    let _ = audio_tx.send(SourceEvent::MediaBoundary { generation, at });
-                                }
-                            }
                         }
                         Some(SourceEvent::PhoneMediaBoundary { at }) => {
                             if let Some(generation) = playback_input.playback_boundary(at) {
@@ -725,6 +725,7 @@ pub async fn run_engine(
                                     | SourceEvent::VoiceAudioStop
                                     | SourceEvent::ResetNavigationAudio
                                     | SourceEvent::NavigationRouteStarted | SourceEvent::NavigationRouteEnded
+                                    | SourceEvent::TrackSkip { .. }
                                     | SourceEvent::AuxFallback{..}
                                     | SourceEvent::AudioStop { .. }
                                     | SourceEvent::AudioData { .. }
@@ -1121,8 +1122,19 @@ fn clear_media_pcm(queue: &mut VecDeque<i16>, resampler: &mut PcmToStereo, trace
     trace.clear();
 }
 
+/// Two boundaries closer than this are the same track change seen through two
+/// different signals (metadata change and PlaybackState jitter). Field data:
+/// duplicate FLUSH gaps of 522/527/538/564/568 ms, so 600 ms covers all of them
+/// while still allowing genuine rapid skips.
+const MEDIA_BOUNDARY_DEBOUNCE: Duration = Duration::from_millis(600);
+
 fn is_current_media_boundary(input: &crate::aux_audio::Input, generation: u64, at: std::time::Instant,
     local_only_setup_at: Option<std::time::Instant>, initial_output: bool, last_cut: Option<std::time::Instant>) -> bool {
+    // Applies to every path, including the buffered/local-only one: the old guard
+    // only compared generation numbers, which cannot defuse a second boundary.
+    if last_cut.is_some_and(|last| at.saturating_duration_since(last) < MEDIA_BOUNDARY_DEBOUNCE) {
+        return false;
+    }
     if let Some(setup_at) = local_only_setup_at {
         // The queued cut is still needed locally if playback has already resumed.
         // The initial sender can inherit music from before SETUP; a replacement starts clean.
@@ -1177,6 +1189,7 @@ async fn audio_pump(
     let mut voice = VoicePcm::default();
     let mut duck_hold: u32 = 0;
     let mut last_audio_at: Option<std::time::Instant> = None;
+    let mut skip_guard = crate::audio_pacing::TrackSkipGuard::default();
     let mut gain: f32 = 1.0;
     // Skip elapsed send slots. Queued music is consumed one block per tick.
     let mut mix_rate = TARGET_RATE;
@@ -1553,6 +1566,10 @@ async fn audio_pump(
                 }
                 Some(SourceEvent::NavigationRouteStarted) => auxiliary.begin_navigation_route(),
                 Some(SourceEvent::NavigationRouteEnded) => auxiliary.end_navigation_route(),
+                Some(SourceEvent::TrackSkip { at }) => {
+                    skip_guard.begin(at);
+                    crate::emit_log("TRACK-SKIP: fade out, guard=1000ms");
+                }
                 Some(SourceEvent::MediaBoundary { generation, at }) => {
                     if carlink.has_lane() && sync_carlink(out.as_mut(), false) { continue; }
                     let local_only_setup_at = out.as_ref().filter(|sender| sender.suppresses_buffered_player_flush())
@@ -1561,6 +1578,9 @@ async fn audio_pump(
                     media_boundary_at = Some(at);
                     if let Some(state) = &box_media { state.lock().reset(true); }
                     clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                    // Fade the new track in instead of hard-splicing it onto the
+                    // old track's tail still sitting in the receiver buffer.
+                    media_queue_trace.note_boundary_splice();
                     clock_source_epoch = clock_source_epoch.wrapping_add(1);
                     clock_source_changed_ns = crate::timing::monotonic_at(at);
                     if let Some(sender) = out.as_mut() {
@@ -1900,11 +1920,18 @@ async fn audio_pump(
                 let mixed = &mut mixed[..(SPF + recovered) * 2];
                 let splice_gains = &mut media_splice_gains[..ready_media.min(SPF + recovered)];
                 media_queue_trace.take_splice_gains(splice_gains, mix_rate);
+                if crate::audio_pacing::fade_short_tail(&mut media_mix, SPF + recovered, mix_rate) {
+                    media_queue_trace.note_splice();
+                }
                 let defer_media_mix = main_owned && out.as_ref().is_some_and(AudioOut::supports_main_recovery);
                 let mut media_fade = out.as_mut().and_then(|sender| {
                     sender.observe_media_tick(rtp_generation, missed != 0, dropped_media);
                     if defer_media_mix { None } else { sender.media_recovery_fade() }
                 });
+                // Scale only stereo media before any delayed AAC or prompt mixing.
+                if skip_guard.apply(&mut media_mix, SPF + recovered, mix_rate, std::time::Instant::now()) {
+                    crate::emit_log("TRACK-SKIP: fade in complete");
+                }
                 let measure_navigation_gain = navigation_levels.active() && main_owned;
                 for i in 0..mixed.len() / 2 {
                     // 混音队列里是**交错立体声**（每帧含 L、R 两个样本）。

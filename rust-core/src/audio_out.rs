@@ -1684,6 +1684,7 @@ impl AudioOut {
                 }
                 aac_worker::MediaFrame {
                     gain: has_media.then_some(mix.media_gain),
+                    ingress_fade: ingress_gain,
                     auxiliary: (index * CHANNELS).checked_sub(current_start).map_or([0; CHANNELS], |sample|
                         std::array::from_fn(|lane| mix.sample(sample + lane))),
                     splice: splice || retry || recovery,
@@ -2740,6 +2741,8 @@ mod ownership_tests {
         let mut speech = VecDeque::from(vec![77; block]);
         let mut splice_gains = [1.0; 2 * SAMPLES_PER_PACKET];
         splice_gains[SAMPLES_PER_PACKET - 1] = 0.0;
+        // Preserve music attenuation beyond the worker recovery fade.
+        splice_gains[SAMPLES_PER_PACKET + 241] = 0.75;
         sender.send_main_tick_with_recovery(&vec![1000; 2 * block], None, Some(now), now, None,
             Some(MainAudioMix { navigation: &mut navigation, speech: Some(&mut speech), media_gain: 1.0,
                 media_splice_gains: &splice_gains, navigation_levels: None })).await.unwrap();
@@ -2763,6 +2766,7 @@ mod ownership_tests {
             assert_eq!(sample(0, lane), 777);
             assert_eq!(sample(120, lane), 1277);
             assert_eq!(sample(240, lane), 1777);
+            assert_eq!(sample(241, lane), 1527);
             assert_eq!(sample(SAMPLES_PER_PACKET, lane), 1000);
         }
     }
