@@ -119,6 +119,8 @@
     <string name="phone_stopping">"Stopping…"</string>
     <string name="phone_retry_connection">"Retry connection"</string>
     <string name="phone_start_connection">"Start connection"</string>
+    <string name="phone_silent_launch">"Silent mode"</string>
+    <string name="phone_silent_launch_hint">"Connect automatically on app launch without showing the Bluetooth discoverability prompt. Turn this off during initial pairing if the car cannot find your phone."</string>
     <string name="phone_home">"Home"</string>
     <string name="phone_settings">"Settings"</string>
     <string name="phone_diagnostics">"Diagnostics"</string>

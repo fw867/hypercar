@@ -119,6 +119,8 @@
     <string name="phone_stopping">"停止中…"</string>
     <string name="phone_retry_connection">"重试连接"</string>
     <string name="phone_start_connection">"启动连接"</string>
+    <string name="phone_silent_launch">"无感模式"</string>
+    <string name="phone_silent_launch_hint">"打开应用时自动启动连接，不弹出蓝牙可发现确认框。首次配对若车机搜不到手机，请先关闭此开关。"</string>
     <string name="phone_home">"主页"</string>
     <string name="phone_settings">"设置"</string>
     <string name="phone_diagnostics">"诊断"</string>

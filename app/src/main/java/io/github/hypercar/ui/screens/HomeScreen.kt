@@ -86,6 +86,7 @@ fun HomeScreen(
     onMakeDiscoverable: (() -> Unit)?,
     onStop: () -> Unit,
     onToggleAutoConnect: (Boolean) -> Unit,
+    onToggleSilentLaunch: (Boolean) -> Unit,
     onRequestDegradedPermission: () -> Unit,
     permissions: PermissionSummary,
     locationServiceOn: Boolean,
@@ -172,6 +173,7 @@ fun HomeScreen(
                         profileLabel = profileLabel,
                         badgeKey = badgeKey,
                     )
+                    SilentLaunchCard(onToggleSilentLaunch)
                     ProjectionHelpCard(snapshot)
                     ReceiverPairingRecoveryCard(snapshot, onStop)
                     StatGrid(
@@ -221,6 +223,7 @@ fun HomeScreen(
                     profileLabel = profileLabel,
                     badgeKey = badgeKey,
                 )
+                SilentLaunchCard(onToggleSilentLaunch)
                 ProjectionHelpCard(snapshot)
                 ReceiverPairingRecoveryCard(snapshot, onStop)
                 // 四枚状态芯片改成 2×2：原来单行横滑，Shizuku 在窄屏上被挤出屏幕
@@ -239,6 +242,19 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(8.dp + LocalFloatingNavBarClearance.current))
             }
         }
+    }
+}
+
+@Composable
+private fun SilentLaunchCard(onToggle: (Boolean) -> Unit) {
+    val enabled = remember(SettingsRevision.value) { SettingsStore.silentLaunch }
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        SwitchRow(
+            title = stringResource(R.string.phone_silent_launch),
+            subtitle = stringResource(R.string.phone_silent_launch_hint),
+            checked = enabled,
+            onCheckedChange = onToggle,
+        )
     }
 }
 

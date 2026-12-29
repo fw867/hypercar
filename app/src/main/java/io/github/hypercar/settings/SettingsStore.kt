@@ -158,6 +158,14 @@ object SettingsStore {
     val standbyPaused: Boolean
         get() = automaticPause == io.github.hypercar.session.AutomaticConnectionPause.UNTIL_RESUMED
 
+    /** 无感模式：打开应用时自动启动连接，并跳过系统蓝牙可发现确认框。默认关闭以免影响首次配对。 */
+    var silentLaunch: Boolean
+        get() = p().getBoolean("silent_launch", false)
+        set(value) {
+            p().edit().putBoolean("silent_launch", value).apply()
+            SettingsRevision.bump()
+        }
+
     /** 默认开启，启动条件满足后开始监听。 */
     var autoConnect: Boolean
         get() = p().getBoolean(KEY_AUTO_CONNECT, true)

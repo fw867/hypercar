@@ -90,6 +90,8 @@ import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.perm.PermGroup
 import io.github.hypercar.session.HyperCarRepo
+import io.github.hypercar.session.SilentLaunchAction
+import io.github.hypercar.session.SilentLaunchPolicy
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
@@ -155,9 +157,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private val projectionHomeRequest = mutableIntStateOf(0)
+    private var launchConnectPending by mutableStateOf(false)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (SilentLaunchPolicy.shouldArmOnNewIntent(intent.action, SettingsStore.silentLaunch)) {
+            launchConnectPending = true
+        }
         if (intent.action == ACTION_SHOW_PROJECTION) projectionHomeRequest.intValue++
     }
 
@@ -198,7 +204,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchDiscoverability(request: DiscoverabilityRequest) {
-        if (!request.stillWaiting() || isFinishing) {
+        if (!SilentLaunchPolicy.allowsSystemDiscoverabilityPrompt(SettingsStore.silentLaunch) ||
+            !request.stillWaiting() || isFinishing
+        ) {
             finishDiscoverability(request, null)
             return
         }
@@ -242,6 +250,11 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        launchConnectPending = SilentLaunchPolicy.shouldArmOnCreate(
+            hasSavedInstanceState = savedInstanceState != null,
+            intentAction = intent.action,
+            silentLaunchEnabled = SettingsStore.silentLaunch,
+        )
         if (intent.action == ACTION_SHOW_PROJECTION && savedInstanceState == null) projectionHomeRequest.intValue++
         // ActivityResultRegistry restores the in-flight result with these same launchers.
         pendingDiscoverability = lastCustomNonConfigurationInstance as? DiscoverabilityRequest
@@ -257,7 +270,9 @@ class MainActivity : ComponentActivity() {
 
         val host = WeakReference(this)
         val systemPrompt: SystemDiscoverabilityPrompt = { stillWaiting, request ->
-            host.get()?.requestDiscoverability(stillWaiting, request)
+            if (SilentLaunchPolicy.allowsSystemDiscoverabilityPrompt(SettingsStore.silentLaunch)) {
+                host.get()?.requestDiscoverability(stillWaiting, request)
+            }
         }
         setContent {
             val themeMode = remember(SettingsRevision.value) { SettingsStore.appThemeMode }
@@ -272,8 +287,20 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 MainContent(
+                    launchConnectPending = launchConnectPending,
+                    consumeLaunchConnect = { launchConnectPending = false },
+                    onToggleSilentLaunch = { enabled ->
+                        SettingsStore.silentLaunch = enabled
+                        launchConnectPending = enabled
+                    },
                     projectionHomeRequest = projectionHomeRequest.intValue,
-                    onStart = { HyperCarRepo.connect(applicationContext, systemPrompt) },
+                    onStart = {
+                        launchConnectPending = false
+                        val prompt = systemPrompt.takeIf {
+                            SilentLaunchPolicy.allowsSystemDiscoverabilityPrompt(SettingsStore.silentLaunch)
+                        }
+                        HyperCarRepo.connect(applicationContext, prompt)
+                    },
                     systemPrompt = systemPrompt,
                 )
             }
@@ -299,7 +326,14 @@ private fun <T> collectSessionSlice(select: (SessionSnapshot) -> T): androidx.co
 }
 
 @Composable
-private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemPrompt: SystemDiscoverabilityPrompt) {
+private fun MainContent(
+    launchConnectPending: Boolean,
+    consumeLaunchConnect: () -> Unit,
+    onToggleSilentLaunch: (Boolean) -> Unit,
+    projectionHomeRequest: Int,
+    onStart: () -> Unit,
+    systemPrompt: SystemDiscoverabilityPrompt,
+) {
     val context = LocalContext.current
     LocalConfiguration.current // The activity handles locale changes without recreation.
     val rawCarLink by collectSessionSlice { it.link }
@@ -347,6 +381,12 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
     val lifecycleOwner = LocalLifecycleOwner.current
     var startup by remember { mutableStateOf(StartupRequirements.read(context)) }
     val shizukuState by io.github.hypercar.shizuku.ShizukuTools.status.collectAsStateWithLifecycle()
+    LaunchedEffect(shizukuState) {
+        if (!startup.manualReady) {
+            val next = withContext(Dispatchers.IO) { StartupRequirements.read(context) }
+            if (next != startup) startup = next
+        }
+    }
     LaunchedEffect(lifecycleOwner, permVersion, SettingsRevision.value, shizukuState) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
@@ -376,9 +416,11 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    var initialPermissionsDone by remember { mutableStateOf(AppPermissions.wasPrompted(context)) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
+        initialPermissionsDone = true
         permVersion++
         // 降级模式的连接预检也依赖这些权限，结果回来后刷新 Repo 快照
         HyperCarRepo.onDegradedPermissionResult()
@@ -392,9 +434,38 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         AppPermissions.markPrompted(context)
         val all = AppPermissions.missingForPermissionSetup(context,
             !showingBrowser && !showingYadea && SettingsStore.carSourceSelected && SettingsStore.carSource == "car_ui")
-        if (all.isEmpty()) return@LaunchedEffect
+        if (all.isEmpty()) {
+            initialPermissionsDone = true
+            return@LaunchedEffect
+        }
         delay(300)
         permissionLauncher.launch(all)
+    }
+
+    // 仅消费一次桌面或自动指令启动请求，支持息屏锁屏下后台建链，避免权限返回或手动断开后误重连。
+    LaunchedEffect(
+        launchConnectPending, initialPermissionsDone,
+        showingBrowser, showingYadea, projectionBusy, current, startup.manualReady,
+    ) {
+        when (
+            SilentLaunchPolicy.evaluate(
+                pending = launchConnectPending,
+                initialPermissionsDone = initialPermissionsDone,
+                showingBrowser = showingBrowser,
+                showingYadea = showingYadea,
+                projectionBusy = projectionBusy,
+                onHomeTab = current == AppTab.Home,
+                manualReady = startup.manualReady,
+                hasSelectedProfile = HeadUnitProfiles.selection().profile != null,
+            )
+        ) {
+            SilentLaunchAction.WAIT -> Unit
+            SilentLaunchAction.CONSUME_ONLY -> consumeLaunchConnect()
+            SilentLaunchAction.CONNECT -> {
+                consumeLaunchConnect()
+                onStart()
+            }
+        }
     }
 
     fun requestGroup(group: PermGroup) {
@@ -458,6 +529,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                             startup = startup,
                                             onRefreshSetup = { permVersion++ },
                                             onStart = onStart,
+                                            onToggleSilentLaunch = onToggleSilentLaunch,
                                             systemPrompt = systemPrompt,
                                             onRequestDegradedPermission = {
                                                 permissionLauncher.launch(HyperCarRepo.degradedPermissionsToRequest())
@@ -515,6 +587,7 @@ private fun CarHomeTab(
     startup: io.github.hypercar.session.StartupReadiness,
     onRefreshSetup: () -> Unit,
     onStart: () -> Unit,
+    onToggleSilentLaunch: (Boolean) -> Unit,
     systemPrompt: SystemDiscoverabilityPrompt,
     onRequestDegradedPermission: () -> Unit,
     permissions: io.github.hypercar.perm.PermissionSummary,
@@ -530,6 +603,7 @@ private fun CarHomeTab(
     val session by HyperCarRepo.snapshots.collectAsStateWithLifecycle()
     val connected = session.link as? LinkState.Connected
     val profileId = connected?.fallbackProfileId
+    val silentLaunch = remember(SettingsRevision.value) { SettingsStore.silentLaunch }
     val nameProfile = remember(profileId, SettingsRevision.value) {
         if (profileId == null) null else HeadUnitProfiles.selection().let {
             (it.profile ?: it.lockedProfile)?.takeIf { profile -> profile.id == profileId }
@@ -545,10 +619,14 @@ private fun CarHomeTab(
         onRefreshSetup = onRefreshSetup,
         snapshot = snapshot,
         onStart = onStart,
-        onMakeDiscoverable = discoveryOffer?.takeIf { it.attempt == visibleConnectionAttempt }
+        onMakeDiscoverable = discoveryOffer?.takeIf {
+            SilentLaunchPolicy.allowsSystemDiscoverabilityPrompt(silentLaunch) &&
+                it.attempt == visibleConnectionAttempt
+        }
             ?.let { offer -> { offer.choose(systemPrompt) } },
         onStop = { HyperCarRepo.disconnect(visibleConnectionAttempt) },
         onToggleAutoConnect = { HyperCarRepo.setAutoConnect(context, it) },
+        onToggleSilentLaunch = onToggleSilentLaunch,
         onRequestDegradedPermission = onRequestDegradedPermission,
         permissions = permissions,
         locationServiceOn = locationServiceOn,
