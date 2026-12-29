@@ -2679,6 +2679,10 @@ object MusicBridge {
             val generation = sessionGeneration
             val now = SystemClock.uptimeMillis()
             fun event(code: Int, action: Int) = android.view.KeyEvent(now, now, action, code, 0)
+            when (CarMediaKeys.keyCode(resolved)) {
+                android.view.KeyEvent.KEYCODE_MEDIA_NEXT, android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS ->
+                    HyperCarRepo.notifyTrackSkip(playbackEngine)
+            }
             val route = CarMediaKeys.dispatch(resolved, session = { code ->
                 if (target == null) false else if (resolved != usage && (resolved == 0xB0 || resolved == 0xB1)) {
                     val pause = resolved == 0xB1

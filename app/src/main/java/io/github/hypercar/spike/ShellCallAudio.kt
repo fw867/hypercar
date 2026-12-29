@@ -948,7 +948,7 @@ internal class ShellCallAudio(
     private class Session(
         val token: Long, val offer: Long, val callId: String, val owner: IBinder, val death: IBinder.DeathRecipient,
         val socket: ParcelFileDescriptor, val record: AudioRecord, val track: AudioTrack,
-        val endpoint: ShellCallEndpoint, val outputMute: LocalCallMute,
+        val endpoint: ShellCallEndpoint, val outputMute: LocalCallMute, val bmw: BmwCallOutput?,
     ) {
         val endReason = AtomicReference<String?>()
     }
@@ -1278,7 +1278,7 @@ internal class ShellCallAudio(
 
     @Synchronized
     fun open(context: Context, owner: IBinder, token: Long, offer: Long, callId: String, rate: Int,
-             route: ICallAudioRoute): ParcelFileDescriptor? {
+             route: ICallAudioRoute, bmwSpeaker: Boolean = false): ParcelFileDescriptor? {
         if (stopping || token <= 0 || offer <= 0 || rate !in setOf(16000, 24000, 44100, 48000) || session != null) return null
         var record: AudioRecord? = null
         var track: AudioTrack? = null
@@ -1317,18 +1317,22 @@ internal class ShellCallAudio(
             val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             val telephony = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
             val rates = telephony?.sampleRates
-            val rateSupported = rates != null && (rates.isEmpty() || rate in rates)
+            val music = TelephonyMusic.supported()
+            val outputRate = if (music) 48000 else rate
+            // TelephonyMusic takes a 48 kHz mixer input even on 8/16 kHz voice ports.
+            // Validate track format and actual telephony routing below.
+            val rateSupported = rates != null && (music || rates.isEmpty() || outputRate in rates)
             val selection = when {
                 rates == null -> "no_telephony_output"
                 !rateSupported -> "rate_not_advertised"
                 else -> "eligible"
             }
-            trace("route select token=$token offer=$offer requested_rate=$rate " +
+            trace("route select token=$token offer=$offer requested_rate=$rate mixer_rate=$outputRate music=$music " +
                 "output_types=${outputs.map { it.type }.distinct().sorted()} selected_type=${telephony?.type} " +
                 "device_rates=${rates?.contentToString()} result=$selection")
             stage = selection
             checkNotNull(telephony) { "telephony output unavailable" }
-            check(rateSupported) { "telephony output does not support $rate" }
+            check(rateSupported) { "telephony output does not support $outputRate" }
             fun format(mask: Int) = AudioFormat.Builder().setSampleRate(rate).setChannelMask(mask)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
             stage = "create downlink"
@@ -1337,7 +1341,7 @@ internal class ShellCallAudio(
             stage = "recheck_call_before_uplink"
             check(safeCall()) { "regular cellular call ended while opening endpoints" }
             stage = "create uplink"
-            val uplink = createUplink(shellContext, manager, format(AudioFormat.CHANNEL_OUT_MONO))
+            val uplink = if (music) TelephonyMusic.open(shellContext) else createUplink(shellContext, manager, format(AudioFormat.CHANNEL_OUT_MONO))
             track = uplink
             stage = "validate endpoints"
             trace("route format token=$token offer=$offer record_state=${downlink.state} record_rate=${downlink.sampleRate} " +
@@ -1346,7 +1350,8 @@ internal class ShellCallAudio(
                 "track_state=${uplink.state} track_rate=${uplink.sampleRate} " +
                 "track_mask=0x${uplink.channelConfiguration.toString(16)} track_encoding=${uplink.audioFormat}")
             check(downlink.state == AudioRecord.STATE_INITIALIZED && uplink.state == AudioTrack.STATE_INITIALIZED)
-            check(downlink.sampleRate == rate && uplink.sampleRate == rate && downlink.channelCount == 1 && uplink.channelCount == 1)
+            check(downlink.sampleRate == rate && uplink.sampleRate == outputRate && downlink.channelCount == 1 && uplink.channelCount == (if (music) 2 else 1))
+            trace("uplink music=$music session=${uplink.audioSessionId} rate=$outputRate")
             stage = "prefer_telephony_uplink"
             val preferred = uplink.setPreferredDevice(telephony)
             trace("route preferred token=$token offer=$offer selected_type=${telephony.type} accepted=$preferred")
@@ -1429,21 +1434,46 @@ internal class ShellCallAudio(
                     } else false
                 },
             )
-            val active = Session(token, offer, callId, owner, ownerDeath, pair[0], downlink, uplink, endpoint, outputMute)
+            val active = Session(token, offer, callId, owner, ownerDeath, pair[0], downlink, uplink, endpoint, outputMute,
+                if (bmwSpeaker && music) BmwCallOutput() else null)
+            trace("BMW speaker preference=${active.bmw != null}")
             if (endpoint.runWhileAuthorized(startBefore = Long.MAX_VALUE) {
                 lifetime.whileRunning { session = active } != null
             } != true) throw UnconfirmedCallIdentity()
             ensureOutputWatchdog()
             status = "endpoints_ready_rate_$rate"
+            // Keep identity renewal independent of Telecom emergency IPC latency.
+            // The transport still checks safeCall on every frame in both directions.
+            val eligibility = Thread({
+                try {
+                    while (active.endpoint.isLive()) {
+                        val before = SystemClock.elapsedRealtime()
+                        if (!safeCall()) break
+                        val took = SystemClock.elapsedRealtime() - before
+                        if (took > 250) trace("eligibility IPC ms=$took")
+                        SystemClock.sleep(100)
+                    }
+                } catch (_: Exception) {
+                    trace("eligibility IPC failed")
+                } finally {
+                    if (active.endpoint.isLive()) close(active, CALL_NO_LONGER_ELIGIBLE)
+                }
+            }, "hypercar-call-eligibility")
             val watchdog = Thread({
+                // Keep refresh scheduling independent of the blocked audio writers.
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_FOREGROUND) }
+                var previousCheck = SystemClock.elapsedRealtime()
                 var reason = CALL_NO_LONGER_ELIGIBLE
                 try {
-                    while (active.endpoint.isLive() && safeCall()) {
+                    while (active.endpoint.isLive()) {
+                        val checkAt = SystemClock.elapsedRealtime()
+                        if (checkAt - previousCheck > 320) trace("identity check gap_ms=${checkAt - previousCheck}")
+                        previousCheck = checkAt
                         if (callIdentity.current(allowFallback = true) != callId) {
                             reason = "$IDENTITY_LOST${callIdentity.diagnosticStatus()}"
                             break
                         }
-                        SystemClock.sleep(callIdentity.millisUntilRefresh())
+                        SystemClock.sleep(callIdentity.millisUntilRefresh().coerceAtMost(100L))
                     }
                 } catch (error: Exception) { reason = failureStatus("call_state", error) }
                 finally { close(active, reason) }
@@ -1463,7 +1493,7 @@ internal class ShellCallAudio(
                 catch (error: Exception) { reason = failureStatus("transfer", error) }
                 finally { close(active, reason) }
             }, "hypercar-call-uplink")
-            listOf(watchdog, transport).forEach { it.isDaemon = true; it.start() }
+            listOf(watchdog, eligibility, transport).forEach { it.isDaemon = true; it.start() }
             Log.i("HyperCar", "CALL-AUDIO: shell endpoints ready rate=$rate")
             pair[1]
         } catch (error: Exception) {
@@ -1515,10 +1545,12 @@ internal class ShellCallAudio(
             }) {
             return recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
         }
-        val prefillBeforePlay = shouldPrefillCallUplinkBeforePlay(Build.MANUFACTURER)
+        val prefillBeforePlay = active.track.channelCount == 1 && shouldPrefillCallUplinkBeforePlay(Build.MANUFACTURER)
         val startThresholdFrames = if (prefillBeforePlay) runCatching { active.track.startThresholdInFrames }.getOrNull() else null
         val bufferFrames = if (prefillBeforePlay) runCatching { active.track.bufferSizeInFrames }.getOrNull() else null
-        val silence = ByteArray(callUplinkPrimeFrames(rate, startThresholdFrames, bufferFrames) * 2)
+        val prefillSilence = if (prefillBeforePlay) ByteArray(callUplinkPrimeFrames(rate, startThresholdFrames, bufferFrames) * 2) else null
+        val music = active.track.channelCount == 2
+        val silence = prefillSilence ?: if (music) ByteArray(active.track.bufferSizeInFrames * 4) else ByteArray(rate / 50 * 2)
         var primedBeforePlay = 0
         // Opening the recorder can consume the proof's lifetime. Confirm again before playing into the call.
         if (!callIdentity.confirmsStart(active.callId, authorize = { deadline ->
@@ -1608,12 +1640,15 @@ internal class ShellCallAudio(
                         continue
                     }
                     if (!sendDownlink(active, fd, writable, buffer, count, safeCall)) break
+                    active.bmw?.down(System.nanoTime() / 1_000_000L)
                 }
             } catch (error: Exception) {
                 reason = failureStatus("downlink", error)
             } finally { close(active, reason) }
         }, "hypercar-call-downlink").apply { isDaemon = true; start() }
         val buffer = ByteArray(0x7ffe)
+        val converter = if (music) TelephonyMusic(rate) else null
+        val output = if (music) ByteArray(buffer.size * 6) else buffer
         val readable = arrayOf(StructPollfd().apply { this.fd = fd; events = OsConstants.POLLIN.toShort() })
         while (ownsEndpoint()) {
             if (Os.poll(readable, 100) == 0) continue
@@ -1639,7 +1674,11 @@ internal class ShellCallAudio(
             // POLLHUP is reported even if the retired peer left unread PCM in the socket.
             if (!ownsEndpoint()) return
             var offset = 0
-            while (offset < count && !manager.isMicrophoneMute) {
+            active.bmw?.microphone(System.nanoTime() / 1_000_000L)?.let { deadline ->
+                active.outputMute.receiveReceipt(deadline)
+            }
+            val outputCount = converter?.convert(buffer, count, output) ?: count
+            while (offset < outputCount && !manager.isMicrophoneMute) {
                 val routedType = active.track.routedDevice?.type
                 if (!confirmedCallUplink(routedType)) {
                     revoke(active, "uplink_route_lost_type_$routedType")
@@ -1650,7 +1689,7 @@ internal class ShellCallAudio(
                 }
                 if (!ownsEndpoint()) return
                 val written = active.endpoint.runAudioWhileAuthorized {
-                    active.track.write(buffer, offset, count - offset, AudioTrack.WRITE_NON_BLOCKING)
+                    active.track.write(output, offset, outputCount - offset, AudioTrack.WRITE_NON_BLOCKING)
                 } ?: return recordDeniedLease(active)
                 check(written >= 0) { "call track write=$written" }
                 if (written == 0) SystemClock.sleep(5)

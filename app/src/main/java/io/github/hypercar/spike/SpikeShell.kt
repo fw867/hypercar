@@ -228,7 +228,10 @@ object SpikeShell {
 
     fun openCallAudio(owner: IBinder, token: Long, offer: Long, callId: String, rate: Int,
                       route: ICallAudioRoute): android.os.ParcelFileDescriptor? =
-        requestOutputJournal()?.openCallAudio(owner, token, offer, callId, rate, route)
+        requestOutputJournal()?.openCallAudio(owner, token, offer, callId, rate, route,
+            io.github.hypercar.session.HyperCarRepo.isBmwId85CallSession() &&
+            io.github.hypercar.settings.SettingsStore.carSource == "carwith" &&
+            io.github.hypercar.settings.SettingsStore.bmwCallSpeaker)
     fun closeCallAudio(token: Long, offer: Long) { service?.closeCallAudio(token, offer) }
     fun revokeCallAudio(token: Long, offer: Long) { service?.revokeCallAudio(token, offer) }
     fun audioCaptureStatus(): String = service?.audioCaptureStatus() ?: "shell disconnected"
