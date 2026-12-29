@@ -6,11 +6,12 @@ pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
     pub source: skip::Source,
     pub received_at: std::time::Instant,
     pub dialer_guard: Option<T>,
+    gateway_phone: bool,
     prepared: Option<Option<T>>,
 }
 
 impl<T> From<u32> for QueuedKey<T> {
-    fn from(usage: u32) -> Self { Self { usage, source: skip::Source::Hid, received_at: std::time::Instant::now(), dialer_guard: None, prepared: None } }
+    fn from(usage: u32) -> Self { Self { usage, source: skip::Source::Hid, received_at: std::time::Instant::now(), dialer_guard: None, gateway_phone: false, prepared: None } }
 }
 
 impl<T> QueuedKey<T> {
@@ -20,6 +21,21 @@ impl<T> QueuedKey<T> {
         let mut key = Self::from(usage);
         key.prepared = needs_target.then(|| prepare(usage));
         key
+    }
+
+    // Only a positively identified Car+ target may bypass the native hard key.
+    pub fn with_phone_target(mut self, prepare: impl FnOnce(u32) -> Option<T>) -> Self {
+        if self.prepared.is_none() && crate::consumer_hid::is_phone_key(self.usage) {
+            if let Some(action) = prepare(self.usage) {
+                self.prepared = Some(Some(action));
+                self.gateway_phone = true;
+            }
+        }
+        self
+    }
+
+    pub fn has_phone_target(&self) -> bool {
+        self.gateway_phone
     }
 
     pub fn at(mut self, received_at: std::time::Instant) -> Self {
@@ -46,6 +62,26 @@ mod tests {
             queued.dispatch(|_| panic!("late target capture"), |target| assert_eq!(target, "original-target"));
             QueuedKey::<()>::receive(usage, true, |_| None)
                 .dispatch(|_| panic!("unguarded fallback"), |_| panic!("missing action"));
+        }
+    }
+
+    #[test]
+    fn only_claimed_gateway_phone_actions_replace_the_native_key() {
+        for usage in [0xb0020, 0xb0026] {
+            let key = QueuedKey::receive(usage, false, |_| None).with_phone_target(|_| Some(7));
+            assert!(key.has_phone_target());
+            key.dispatch(|_| panic!("duplicate native key"), |action| assert_eq!(action, 7));
+            let raw = QueuedKey::<()>::from(usage).with_phone_target(|_| None);
+            assert!(!raw.has_phone_target());
+            raw.dispatch(|v| assert_eq!(v, usage), |_| panic!("unexpected target"));
+            let local = QueuedKey::receive(usage, true, |_| Some(1))
+                .with_phone_target(|_| panic!("self-rendered call already captured"));
+            assert!(!local.has_phone_target());
+            local.dispatch(|_| panic!("local action lost"), |v| assert_eq!(v, 1));
+        }
+        for usage in [0xcf, 0xb5, crate::consumer_hid::CARWITH_PHONE_DROP] {
+            let key = QueuedKey::<()>::from(usage).with_phone_target(|_| panic!("not a HID phone button"));
+            assert!(!key.has_phone_target());
         }
     }
 

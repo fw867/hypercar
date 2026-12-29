@@ -174,13 +174,15 @@ function checkLayout(w, h) {
     const minimum = Math.max(86, side.buttonSize ?? 60);
     if (width < minimum * dp || height < 200 * dp)
       return "侧栏 Dock 至少需要 " + minimum + "×200 dp";
-    if (w - x - width < 240 * dp)
+    if (w - x - width - Math.round((side.gap ?? 0) * dp) < 240 * dp)
       return "侧栏 Dock 右侧至少要为页面留出 240 dp";
   }
   for (let [k, [a, b]] of Object.entries({
     music: [210, 212],
     app: [200, 164],
-    dock: theme.horizontalDock ? [240, 68] : [86, 200],
+    dock: theme.horizontalDock
+      ? [240, Math.max(68, theme.widgets.dock.buttonSize ?? 60)]
+      : [Math.max(86, theme.widgets.dock.buttonSize ?? 60), 200],
   }))
     if (boxes[k].w < a * dp || boxes[k].h < b * dp)
       return label(k) + " 至少需要 " + a + "×" + b + " dp";
@@ -413,6 +415,8 @@ function layers() {
           if (k === "sideDock") {
             const side = clone(theme.widgets.dock);
             delete side.font;
+            delete side.statusWidth;
+            side.gap = 8;
             side.buttonSize = 60;
             side.box = [8, 20, 72, 960];
             if (theme.widgets.map.portraitBox)
@@ -855,6 +859,12 @@ function material(p) {
         else m.motion = v;
       },
     );
+    if (m.motion === "sweep") {
+      node(root, "p", "扫光沿面板长边移动。横向从左到右，竖向从上到下。");
+      const sweep = row(root);
+      field(sweep, "光带宽度 %", m, "sweepWidth", 38, 5, 100);
+      field(sweep, "光带强度", m, "sweepIntensity", 0.13, 0, 1, 0.01);
+    }
     heading("材质细节");
     for (const [key, title, defaults] of [
       ["border", "边框", { color: "#ffffff88", width: 1 }],
@@ -1123,18 +1133,61 @@ function inspect() {
       (v) => (p.dial = v),
     );
   if (k === "dock") toggle("横向排列", theme, "horizontalDock");
+  if (k === "dock" || k === "sideDock") {
+    const horizontal = k === "dock" && theme.horizontalDock;
+    const sizes = row(root);
+    field(sizes, "按钮尺寸 (dp)", p, "buttonSize", 60, 48, 88);
+    if (p.alignment !== "evenly")
+      field(sizes, "间距 (dp)", p, "iconSpacing", horizontal ? 10 : 0, 0, 36);
+    if (horizontal)
+      field(root, "状态区宽度 (dp，0 自动)", p, "statusWidth", 0, 0, 320);
+    toggle("图标玻璃外框", p, "iconFrame", true);
+    field(root, "图标圆角 (dp)", p, "iconRadius", 13, 0, 36);
+    choice(
+      root,
+      "图标填充",
+      { crop: "裁剪铺满", fit: "完整显示" },
+      p.iconFit ?? "crop",
+      (v) => (p.iconFit = v),
+    );
+  }
   if (k === "sideDock") {
     node(
       root,
       "p",
       "设置、应用列表、关于和全屏应用共用左侧栏。X、Y 控制左边距和上边距，右侧内容铺满全高。",
     );
-    field(root, "按钮尺寸 (dp)", p, "buttonSize", 60, 48, 88);
+    field(root, "与页面间隙 (dp)", p, "gap", 0, 0, 96);
+    choice(
+      root,
+      "纵向排列",
+      { start: "靠上", center: "居中", end: "靠下", evenly: "均匀分布" },
+      p.alignment ?? "start",
+      (v) => (p.alignment = v),
+    );
+    node(root, "p", "下边距由 Y 和高度决定。均匀分布时自动分配图标间距。");
     btn(root, "返回首页布局", () => select("dock"));
   }
   if (panes.includes(k)) {
     if (k === "music")
       toggle("独立专辑封面", theme, "insetCover", theme.style === "minimal");
+    if (k === "music" && (theme.insetCover ?? theme.style === "minimal")) {
+      field(root, "封面尺寸 (dp，0 自适应)", p, "coverSize", 0, 0, 160);
+      choice(
+        root,
+        "图文水平对齐",
+        { start: "靠左", center: "居中" },
+        p.contentAlign ?? "start",
+        (v) => (p.contentAlign = v),
+      );
+      choice(
+        root,
+        "紧凑卡片纵向对齐",
+        { top: "靠上", center: "居中", bottom: "靠下" },
+        p.contentVertical ?? "center",
+        (v) => (p.contentVertical = v),
+      );
+    }
     choice(
       root,
       "收起按钮",

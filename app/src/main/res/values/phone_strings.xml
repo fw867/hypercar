@@ -469,6 +469,8 @@
     <string name="phone_carlife_calls_experimental">"CarLife+ calls (experimental)"</string>
     <string name="phone_carplus_calls">"Car+ calls"</string>
     <string name="phone_xiaomi_calls">Xiaomi CarWith calls</string>
+    <string name="phone_carplus_wechat">"Car+ WeChat calls (experimental)"</string>
+    <string name="phone_carplus_wechat_hint">"Route WeChat voice and video call audio through this vehicle. Requires Shizuku and phone permission. Applies on next connection."</string>
     <string name="phone_carplus_calls_hint">"Route cellular calls through the head unit for this profile only. Voice assistant and maps are unaffected. Requires Shizuku authorization. Applies on next connection."</string>
     <string name="phone_carlife_calls_hint">"Use the head unit speakers and microphone for cellular calls. Start and authorize Shizuku first. Applies at the next connection."</string>
     <string name="phone_open_vehicle_connectivity">"Open vehicle connectivity"</string>

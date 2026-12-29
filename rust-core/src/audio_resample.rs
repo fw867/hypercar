@@ -62,6 +62,25 @@ pub(crate) struct SourceSpan {
     pub first_frame: usize,
     pub frames: usize,
     pub oldest_input: Instant,
+    pub oldest_read: Instant,
+}
+
+// Keep the two clocks independent. Startup expiry measures completed PCM,
+// while a track change must also reject reads that straddled the key.
+#[derive(Clone, Copy)]
+struct InputStamp {
+    arrival: Instant,
+    read: Instant,
+}
+
+impl InputStamp {
+    fn append(self, spans: &mut Vec<SourceSpan>, first_frame: usize, frames: usize) {
+        if let Some(last) = spans.last_mut().filter(|s| s.oldest_input == self.arrival && s.oldest_read == self.read) {
+            last.frames += frames;
+        } else {
+            spans.push(SourceSpan { first_frame, frames, oldest_input: self.arrival, oldest_read: self.read });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -75,7 +94,7 @@ struct Conversion {
 pub(crate) struct PcmToStereo {
     format: Option<(u32, u8, u32)>,
     bytes: Vec<u8>,
-    arrivals: [Option<Instant>; MAX_RETAINED_BYTES],
+    arrivals: [Option<InputStamp>; MAX_RETAINED_BYTES],
     skip_prefix: usize,
     // Position of the next output sample, in units of 1/output_rate (or 1/FIR_PHASES for FIR).
     phase: u64,
@@ -94,6 +113,13 @@ impl Default for PcmToStereo {
 }
 
 impl PcmToStereo {
+    pub fn has_fresh_remainder(&self, since: Instant) -> bool {
+        // Ignore FIR zero padding. A short new read may not have produced
+        // even one stereo frame yet when the title callback catches up.
+        self.arrivals.iter().take(self.bytes.len()).flatten().map(|s| s.read).min()
+            .is_some_and(|first| first >= since)
+    }
+
     pub fn clear(&mut self) {
         self.format = None;
         self.bytes.clear();
@@ -133,8 +159,9 @@ impl PcmToStereo {
     }
 
     pub fn push_timed(&mut self, raw: &[u8], rate: u32, channels: u8, output_rate: u32, out: &mut VecDeque<i16>,
-        arrival: Instant, spans: &mut Vec<SourceSpan>) {
+        arrival: Instant, read: Instant, spans: &mut Vec<SourceSpan>) {
         spans.clear();
+        let stamp = InputStamp { arrival, read };
         let conversion = self.convert(raw, rate, channels, output_rate, out);
         if output_rate == 0 || rate == 0 || !(1..=2).contains(&channels) { return; }
         let stride = channels as usize * 2;
@@ -152,28 +179,20 @@ impl PcmToStereo {
                 start + stride * (1 + usize::from(phase % clock != 0))
             };
             let oldest = self.arrivals[start.min(self.arrivals.len())..end.min(conversion.before).min(self.arrivals.len())]
-                .iter().flatten().copied().fold(arrival, Instant::min);
-            if let Some(last) = spans.last_mut().filter(|span| span.oldest_input == oldest) {
-                last.frames += 1;
-            } else {
-                spans.push(SourceSpan { first_frame: offset, frames: 1, oldest_input: oldest });
-            }
+                .iter().flatten().fold(stamp, |a, b| InputStamp {
+                    arrival: a.arrival.min(b.arrival), read: a.read.min(b.read),
+                });
+            oldest.append(spans, offset, 1);
         }
         if conversion.appended > carried {
-            let frames = conversion.appended - carried;
-            if let Some(last) = spans.last_mut().filter(|span| span.oldest_input == arrival) {
-                last.frames += frames;
-            } else {
-                spans.push(SourceSpan { first_frame: carried, frames, oldest_input: arrival });
-            }
+            stamp.append(spans, carried, conversion.appended - carried);
         }
-        let previous = self.arrivals;
-        for (offset, time) in self.arrivals.iter_mut().take(self.bytes.len()).enumerate() {
-            let index = conversion.consumed * stride + offset;
-            *time = if index < conversion.before { previous[index] } else { Some(arrival) };
-        }
+        // Only the retained bytes can contribute to the next conversion.
         let retained = self.bytes.len().min(MAX_RETAINED_BYTES);
-        self.arrivals[retained..].fill(None);
+        let start = conversion.consumed * stride;
+        let carried_bytes = conversion.before.saturating_sub(start).min(retained);
+        if carried_bytes != 0 { self.arrivals.copy_within(start..start + carried_bytes, 0); }
+        self.arrivals[carried_bytes..retained].fill(Some(stamp));
     }
 
     fn convert(&mut self, raw: &[u8], rate: u32, channels: u8, output_rate: u32, out: &mut VecDeque<i16>) -> Conversion {
@@ -344,11 +363,14 @@ mod tests {
         let now = Instant::now();
         let earlier = now - Duration::from_millis(50);
         let chunk: Vec<u8> = [500i16, -500i16].repeat(64).into_iter().flat_map(i16::to_le_bytes).collect();
-        converter.push_timed(&chunk, 48_000, 2, 44_100, &mut out, earlier, &mut spans);
+        let read = earlier - Duration::from_millis(60);
+        converter.push_timed(&chunk, 48_000, 2, 44_100, &mut out, earlier, read, &mut spans);
         assert!(!spans.is_empty());
         assert!(spans.iter().all(|s| s.oldest_input == earlier));
-        converter.push_timed(&chunk, 48_000, 2, 44_100, &mut out, now, &mut spans);
+        converter.push_timed(&chunk, 48_000, 2, 44_100, &mut out, now, now, &mut spans);
         assert_eq!(spans.first().unwrap().oldest_input, earlier);
+        assert_eq!(spans.first().unwrap().oldest_read, read);
         assert_eq!(spans.last().unwrap().oldest_input, now);
+        assert_eq!(spans.last().unwrap().oldest_read, now);
     }
 }

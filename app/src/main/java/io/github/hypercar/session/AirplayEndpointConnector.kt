@@ -72,10 +72,28 @@ internal class AirplayPortChanged(val route: AirplayTarget) : AirplayEndpointCha
 /** One live SRV result on one WLAN. Never persisted or used to equate unrelated iAP2 routes. */
 internal class DualStackAirplayService private constructor(
     val network: Long, val port: Int, val ipv4: String, private val ipv6: Set<String>,
+    // H3 only. Pin the IPv6 hotspot or the explicit 0x4301 redirect.
+    // The other family confirms the peer but never authorizes another dial.
+    private val pinnedHost: String? = null,
 ) {
-    fun confirms(target: AirplayTarget, invite: String, handle: Long): Boolean =
-        handle == network && target.allowsNetwork(network) && target.port == port &&
-            target.host == ipv4 && ':' in invite && EndpointScope.addressKey(invite) in ipv6
+    val dialHost get() = pinnedHost ?: ipv4
+
+    fun confirms(target: AirplayTarget, invite: String, handle: Long): Boolean {
+        if (handle != network || !target.allowsNetwork(network) || target.port != port) return false
+        if (target.host != dialHost) return false
+        return if (target.host == ipv4) ':' in invite && EndpointScope.addressKey(invite) in ipv6
+        else EndpointScope.sameAddressOnNetwork(ipv4, invite)
+    }
+
+    fun cheryRedirect(connected: AirplayTarget, reported: AirplayTarget): AirplayTarget? {
+        if (connected.dualStack !== this || connected.verifiedNetworkHandle != network ||
+            connected.port != port || reported.port == port || !reported.allowsNetwork(network) ||
+            connected.sourceGeneration == null || reported.sourceGeneration !== connected.sourceGeneration ||
+            !connected.sourceIsCurrent || !(connected.sameRoute(reported.copy(port = port)) ||
+                confirms(connected, reported.host, network))) return null
+        return reported.copy(verifiedNetworkHandle = network, dualStack =
+            DualStackAirplayService(network, reported.port, ipv4, ipv6, reported.host))
+    }
 
     fun fallback(failed: AirplayTarget?, invite: String, handle: Long): AirplayTarget? {
         if (failed == null || !failed.sourceIsCurrent || !failed.allowsNetwork(handle) || failed.port != port ||
@@ -98,12 +116,17 @@ internal class DualStackAirplayService private constructor(
     }
 
     companion object {
-        fun verified(service: AirplayServiceProbe.Endpoint, network: Long, onLink: (String) -> Boolean): DualStackAirplayService? {
+        fun verified(service: AirplayServiceProbe.Endpoint, network: Long, chery: Boolean = false,
+                     onLink: (String) -> Boolean): DualStackAirplayService? {
             if (service.instance.isBlank() || service.targetHost.isBlank() || service.port !in 1..65535) return null
             val live = service.dualStackAddresses.filter { it in service.addresses && onLink(it) }
             val v4 = live.singleOrNull { ':' !in it && EndpointScope.addressKey(it) != null } ?: return null
             val v6 = live.filter { ':' in it }.mapNotNull(EndpointScope::addressKey).toSet()
-            return if (v6.isEmpty()) null else DualStackAirplayService(network, service.port, v4, v6)
+            if (v6.isEmpty()) return null
+            val pinned = service.host.takeIf { chery && ':' in it }
+            if (pinned != null && (pinned !in live || pinned != service.directResponder ||
+                    pinned != service.srvResponder || EndpointScope.addressKey(pinned) !in v6)) return null
+            return DualStackAirplayService(network, service.port, v4, v6, pinned)
         }
     }
 }
@@ -196,13 +219,20 @@ internal fun CarPlayEndpoint.hostMatchingAirplayRoute(route: AirplayTarget): Str
 
 /** Select a route only after the report has passed the bound WLAN checks. */
 internal fun CarPlayEndpoint.reportedAirplayTarget(network: Long, invitedHost: String?,
-                                                  preferredRoute: AirplayTarget?): AirplayTarget? {
+                                                  preferredRoute: AirplayTarget?, chery: Boolean = false): AirplayTarget? {
     if (!sourceIsCurrent || airPlayPort !in 1..65535 || verifiedAirplayNetworkHandle?.let { it != network } == true) return null
     if (preferredRoute?.fallbackFrom != null && preferredRoute.allowsNetwork(network)) {
         preferredRoute.dualStack?.reconcileFallback(preferredRoute, invitedHost, this)?.let { return it }
     }
     fun target(host: String) = AirplayTarget(host, airPlayPort, verifiedAirplayNetworkHandle, sourceGeneration)
     val routeHost = preferredRoute?.copy(port = airPlayPort)?.let(::hostMatchingAirplayRoute)
+    // ctrl carries no port. An H3 report on the other proven family must
+    // survive the invite filter so the old socket cannot be adopted by mistake.
+    if (chery && preferredRoute?.dualStack != null && preferredRoute.verifiedNetworkHandle == network &&
+        sourceGeneration != null && sourceGeneration === preferredRoute.sourceGeneration) {
+        val host = routeHost ?: ipAddresses.firstOrNull { preferredRoute.confirmsDualStackInvite(it) }
+        if (host != null) return target(host)
+    }
     if (routeHost != null && preferredRoute.fallbackFrom == null && preferredRoute.confirmsDualStackInvite(invitedHost))
         return target(routeHost)
     val host = if (invitedHost == null) routeHost ?: preferredAirplayHost() else invitedHost.takeIf {

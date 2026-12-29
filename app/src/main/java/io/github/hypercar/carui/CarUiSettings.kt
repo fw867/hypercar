@@ -120,6 +120,8 @@ object CarUiSettings {
         private set
     var autoPlayOnConnect: Boolean by mutableStateOf(false)
         private set
+    var videoBottomCrop: Int by mutableStateOf(0)
+        private set
     internal var videoAudio by mutableStateOf(VideoAudioPreference.UNCONFIRMED)
         private set
     var projectionPackages: Set<String> by mutableStateOf(emptySet())
@@ -142,7 +144,7 @@ object CarUiSettings {
         private set
     var musicCardMode: MusicCardMode by mutableStateOf(MusicCardMode.INFO)
         private set
-    /** 投屏模式下指定的包名；空 = 跟随当前/默认音乐 App。 */
+    /** 投屏模式下指定的包名；留空仅跟随当前播放器。 */
     var musicCardProjectionPackage: String by mutableStateOf("")
         private set
 
@@ -168,6 +170,7 @@ object CarUiSettings {
         defaultMusicPackage = p.getString("default_music", "").orEmpty()
         autoVehicleGps = p.getBoolean("amap_auto_vehicle_gps", false)
         autoPlayOnConnect = p.getBoolean("auto_play", false)
+        videoBottomCrop = p.getInt("video_bottom_crop", 0).coerceIn(0, 25)
         videoAudio = VideoAudioPreference.saved(if (p.contains(VIDEO_AUDIO)) p.getBoolean(VIDEO_AUDIO, false) else null)
         projectionPackages = ProjectionApps.eligiblePackages(
             p.getStringSet("projection_packages", emptySet()).orEmpty(), context.packageName,
@@ -245,6 +248,11 @@ object CarUiSettings {
     fun updateAutoVehicleGps(value: Boolean) {
         autoVehicleGps = value
         prefs?.edit()?.putBoolean("amap_auto_vehicle_gps", value)?.apply()
+    }
+
+    fun updateVideoBottomCrop(percent: Int) {
+        videoBottomCrop = percent.coerceIn(0, 25)
+        prefs?.edit()?.putInt("video_bottom_crop", videoBottomCrop)?.apply()
     }
 
     fun updateAutoPlayOnConnect(value: Boolean) {

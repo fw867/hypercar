@@ -266,8 +266,11 @@ class CarPlayCtrlAdvertiser internal constructor(
     @Synchronized internal fun acknowledgedForRedial(network: Network, host: String): List<CtrlInvitation<Network>> =
         invites.acknowledgedForCleanup(network) { it.network == network && EndpointScope.sameAddressOnNetwork(host, it.host) }
 
-    @Synchronized internal fun redialBoundary(network: Network, host: String) =
-        invites.redialBoundary(network) { EndpointScope.sameAddressOnNetwork(host, it.host) }
+    @Synchronized internal fun acknowledgedForRedial(network: Network, matchesHost: (String) -> Boolean) =
+        invites.acknowledgedForCleanup(network) { it.network == network && matchesHost(it.host) }
+
+    @Synchronized internal fun redialBoundary(network: Network, matchesHost: (String) -> Boolean) =
+        invites.redialBoundary(network) { matchesHost(it.host) }
 
     @Synchronized internal fun retireRedialBatch(batch: CtrlInvitationInbox.RedialBoundary<Network, CtrlInvitation<Network>>) =
         invites.retireBatch(batch)

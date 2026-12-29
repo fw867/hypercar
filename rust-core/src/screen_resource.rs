@@ -538,16 +538,26 @@ impl ScreenSession {
         let current = || self.ccnc_resume_deadline(modes).filter(|(g, _)| *g == grant);
         let Some((_, deadline)) = current() else { return Ok(None); };
         if tokio::time::Instant::now() < deadline { return Ok(Some(deadline)); }
-        let blocked = || crate::wifi_iap2::ccnc_parking_blocked(self.wifi_iap_id);
+        let blocked = || self.control.without_pending_ccnc_claim(|| ()).is_none()
+            || crate::wifi_iap2::ccnc_parking_blocked(self.wifi_iap_id);
         let recheck = || Some(tokio::time::Instant::now() + CCNC_GEAR_RECHECK);
         if blocked() { return Ok(recheck()); }
         let mut state = self.resource_state.lock().await;
-        if current().is_none() { return Ok(None); }
-        if blocked() { return Ok(recheck()); }
+        {
+            // Serialize the decision with both parsed and applied claims.
+            // Never hold these locks through Pause or the TEARDOWN reply.
+            let live = modes.lock();
+            if !self.session_is_live() || live.ccnc_return().map(|r| r.0) != Some(grant) { return Ok(None); }
+            let admitted = self.control.without_pending_ccnc_claim(|| {
+                crate::wifi_iap2::while_ccnc_parking_clear(self.wifi_iap_id, || {
+                    if let Some(old) = state.installed.filter(|_| state.negotiated) {
+                        state.ccnc_retiring = Some(old.connection_id);
+                    }
+                })
+            }).flatten();
+            if admitted.is_none() { return Ok(recheck()); }
+        }
         if state.negotiated {
-            if let Some(old) = state.installed {
-                state.ccnc_retiring = Some(old.connection_id);
-            }
             crate::emit_log(&format!("HYUNDAI-CCNC: parking clear grant={grant} old={:?}; retire type 110 only", state.ccnc_retiring));
             self.release_resource_stream(&mut state).await?;
         }
@@ -595,6 +605,7 @@ impl ScreenSession {
         let mut retired = false;
         let sender = response.map_err(|e| e.to_string()).and_then(|reply| self.finish_screen_setup(id, reply, || {
             retired = !self.session_is_live() || !valid(&modes.lock())
+                || self.control.without_pending_ccnc_claim(|| ()).is_none()
                 || crate::wifi_iap2::ccnc_parking_blocked(self.wifi_iap_id);
             !retired
         }));
@@ -1050,11 +1061,14 @@ pub(crate) mod tests {
         car.write_all(format!("RTSP/1.0 {status} Reply\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",message.cseq().unwrap(),body.len()).as_bytes()).await.unwrap();
         car.write_all(body).await.unwrap();
     }
-    fn borrow(modes:&mut Modes,unborrow:i64) {
-        assert!(modes.change(&Value::dict(vec![("resources",Value::array(vec![Value::dict(vec![
+    fn borrow_params(unborrow:i64) -> Value {
+        Value::dict(vec![("resources",Value::array(vec![Value::dict(vec![
             ("resourceID",Value::int(1)),("transferType",Value::int(3)),
             ("transferPriority",Value::int(500)),("unborrowConstraint",Value::int(unborrow)),
-        ])]))])));
+        ])]))])
+    }
+    fn borrow(modes:&mut Modes,unborrow:i64) {
+        assert!(modes.change(&borrow_params(unborrow)));
     }
     pub(crate) struct Fixture {
         pub(crate) session:Arc<ScreenSession>,modes:Arc<Mutex<Modes>>,pub(crate) car:TcpStream,video:TcpListener,
@@ -1472,6 +1486,7 @@ pub(crate) mod tests {
         let mut f = Fixture::new(Modes::ccnc_initial(&info, true)).await;
         let session = Arc::get_mut(&mut f.session).unwrap();
         session.params.head_unit_profile = "hyundai_ccnc".into();
+        session.control.watch_ccnc_parking();
         session.params.manual_connection = manual;
         session.params.bmw_capabilities = false;
         session.params.bmw_box_bootstrap = false;
@@ -1859,6 +1874,31 @@ pub(crate) mod tests {
             update_ccnc_wheel(LINK, 0, 0, 0.0, 0);
         }
         assert!(matches!(f.car.try_read(&mut [0; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[tokio::test]
+    async fn ccnc_borrow_parsed_at_350ms_blocks_retirement_before_business_reply() {
+        let (f, _video, old_id) = ccnc_with_live_screen().await;
+        tokio::time::pause();
+        f.update(|m| borrow(m, 1000));
+        f.update(end_parking);
+        let (grant, deadline) = f.session.ccnc_resume_deadline(&f.modes).unwrap();
+        tokio::time::advance(Duration::from_millis(350)).await;
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", borrow_params(1000))]);
+        let pending = f.session.control.queue_ccnc_claim_for_test(&command);
+        let before = f.session.control.last_cseq_for_test();
+        assert!(f.session.resume_ccnc_return(&f.modes, grant).await.unwrap().is_some());
+        assert_eq!(f.session.control.last_cseq_for_test(), before);
+        assert_eq!(f.session.resource_state.lock().await.installed.unwrap().connection_id, old_id);
+        f.update(|m| borrow(m, 1000));
+        drop(pending);
+        assert!(f.session.resume_ccnc_return(&f.modes, grant).await.unwrap().is_none());
+        f.update(end_parking);
+        let (next, due) = f.session.ccnc_resume_deadline(&f.modes).unwrap();
+        assert_ne!(next, grant);
+        assert_eq!(due, deadline + CCNC_RETURN_DEBOUNCE);
+        assert!(!f.session.owned.load(Ordering::Acquire));
     }
 
     #[tokio::test]

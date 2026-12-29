@@ -283,9 +283,10 @@ internal class BmwCaffProbe(
     /** A queued accept is still inbound even if the classic audio state has
      * changed. Keep the target generation that opened the temporary listener. */
     @Synchronized fun stagedArrival(accept: RfcommStamp, selection: RfcommCarSelection?,
-                                    target: String, peer: String?): RfcommStamp? {
+                                    target: String, peer: String?, admitted: RfcommStamp? = null): RfcommStamp? {
         if (localSdp != LocalSdp.CLAIMED || !queryInProgress || finished || attempted ||
             accept.attempt != attempt || !target.equals(peer, true)) return null
+        if (admitted?.attempt == attempt && admitted.carSelection == selection?.generation) return null
         return accept.copy(carSelection = selection?.generation)
     }
 

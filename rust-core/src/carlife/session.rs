@@ -56,6 +56,7 @@ const TRACK_TTL: Duration = Duration::from_secs(1);
 async fn write_track<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W, state: &Shared, owner: &std::sync::Weak<crate::shutdown::EngineShutdown>,
     expires: std::time::Instant, plain: bool, wire: &[u8], check: Option<&IdleCheck>,
+    notify: impl FnOnce(&Arc<crate::shutdown::EngineShutdown>, std::time::Instant) -> bool,
 ) -> std::io::Result<bool> {
     use std::task::Poll;
     let Some(engine) = owner.upgrade() else { return Ok(false); };
@@ -66,16 +67,29 @@ async fn write_track<W: tokio::io::AsyncWrite + Unpin>(
             return Poll::Ready(Ok(None));
         }
         let s = state.lock();
-        if !s.tracks.owner.ptr_eq(owner) || s.keys_bound_at.is_none_or(|bound| at < bound) ||
-            std::time::Instant::now() >= expires || !s.track_ready(plain) {
+        if !s.tracks.owner.ptr_eq(owner) || s.keys_bound_at.is_none_or(|bound| at < bound) || !s.track_ready(plain) {
             return Poll::Ready(Ok(None));
         }
-        engine.with_live_key(at, || std::pin::Pin::new(&mut *writer).poll_write(cx, wire).map_ok(Some))
-            .unwrap_or(Poll::Ready(Ok(None)))
+        engine.with_live_key(at, || {
+            let dispatched_at = std::time::Instant::now();
+            if dispatched_at >= expires { return Poll::Ready(Ok(None)); }
+            std::pin::Pin::new(&mut *writer).poll_write(cx, wire)
+                .map_ok(|n| Some((n, dispatched_at, s.keys_bound_at)))
+        }).unwrap_or(Poll::Ready(Ok(None)))
     }).await?;
-    let Some(n) = written else { return Ok(false); };
+    let Some((n, dispatched_at, binding)) = written else { return Ok(false); };
     if n == 0 { return Err(std::io::ErrorKind::WriteZero.into()); }
     writer.write_all(&wire[n..]).await?;
+    // A partial write must finish on the old socket, but cannot arm a new
+    // subscriber's mixer. Never take the engine registry lock under Session.
+    let current = {
+        let s = state.lock();
+        s.keys_bound_at == binding && s.tracks.owner.ptr_eq(owner) && s.track_ready(plain)
+    };
+    if current && engine.accepts_key(dispatched_at) && std::time::Instant::now() < expires {
+        // The command is already on the wire. A retired mixer is not a retry.
+        let _ = notify(&engine, dispatched_at);
+    }
     Ok(true)
 }
 
@@ -326,7 +340,8 @@ async fn samsung_native_track_rechecks_idle_after_backpressure_and_rebind() {
     assert!(target.finish_track(1, Some(check.clone()), |_, _, expires| { deadline = Some(expires); true }));
     let (mut tx, mut rx) = tokio::io::duplex(1);
     tx.write_all(&[1]).await.unwrap();
-    let send = write_track(&mut tx, &state, &owner, deadline.unwrap(), false, &[16], Some(&check));
+    let send = write_track(&mut tx, &state, &owner, deadline.unwrap(), false, &[16], Some(&check),
+        |_, _| panic!("rejected Samsung key armed the mixer"));
     tokio::pin!(send);
     tokio::select! {
         biased;
@@ -349,6 +364,68 @@ async fn samsung_native_track_rechecks_idle_after_backpressure_and_rebind() {
 }
 
 #[tokio::test]
+async fn track_skip_is_published_once_only_after_a_complete_current_write() {
+    use crate::media_key::skip::Source::{Hid, Wifi};
+    use std::time::Instant;
+    for plain in [false, true] {
+        for outcome in ["sent", "rebind", "shutdown", "broken"] {
+            let state = if plain {
+                let mut s = Session::new(CarLifeDialect::SystemPlain32);
+                s.started = true;
+                s.matched = true;
+                s.info = Some(Default::default());
+                Arc::new(Mutex::new(s))
+            } else { microphone_test_session() };
+            let target = HardKeyTarget::default();
+            target.bind(&state);
+            let engine = Arc::new(crate::shutdown::EngineShutdown::new());
+            let owner = Arc::downgrade(&engine);
+            let at = Instant::now();
+            assert_eq!(target.track_key(&engine, 16, at, Hid, None, |_| true), if plain { "CMD" } else { "CTRL" });
+            assert_eq!(target.track_key(&engine, 16, at, Wifi, None, |_| panic!()), "mirror");
+            let (mut tx, mut rx) = tokio::io::duplex(1);
+            let notified = std::cell::Cell::new(None);
+            let before = Instant::now();
+            let send = write_track(&mut tx, &state, &owner, at + TRACK_TTL, plain, &[8, 16], None, |live, sent| {
+                assert!(Arc::ptr_eq(live, &engine));
+                assert!(state.try_lock().is_some());
+                assert!(notified.replace(Some(sent)).is_none());
+                false // A closed mixer must never retry a sent hard key.
+            });
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                _ = &mut send => panic!("partial frame reported as complete"),
+                first = rx.read_u8() => assert_eq!(first.unwrap(), 8),
+            }
+            let first_written = Instant::now();
+            assert!(notified.get().is_none());
+            let replacement;
+            match outcome {
+                "rebind" => {
+                    target.clear();
+                    replacement = microphone_test_session();
+                    target.bind(&replacement);
+                    assert_eq!(target.track_key(&engine, 15, Instant::now(), Hid, None, |_| true), "CTRL");
+                }
+                "shutdown" => engine.request(false),
+                "broken" => {
+                    drop(rx);
+                    assert!(send.await.is_err());
+                    assert!(notified.get().is_none());
+                    continue;
+                }
+                _ => {}
+            }
+            assert!(send.await.unwrap());
+            assert_eq!(rx.read_u8().await.unwrap(), 16);
+            assert_eq!(notified.get().is_some(), outcome == "sent");
+            if let Some(sent) = notified.get() { assert!((before..=first_written).contains(&sent)); }
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_track_rechecks_owner_after_backpressure_and_protocol_changes() {
     use crate::media_key::skip::Source::*;
     use crate::shutdown::EngineShutdown;
@@ -362,7 +439,8 @@ async fn native_track_rechecks_owner_after_backpressure_and_protocol_changes() {
     let (mut tx, mut rx) = tokio::io::duplex(1);
     tx.write_all(&[1]).await.unwrap();
     let owner = Arc::downgrade(&old);
-    let send = write_track(&mut tx, &state, &owner, at + TRACK_TTL, false, &[16], None);
+    let send = write_track(&mut tx, &state, &owner, at + TRACK_TTL, false, &[16], None,
+        |_, _| panic!("retired engine armed the mixer"));
     tokio::pin!(send);
     tokio::select! {
         biased;
@@ -383,7 +461,7 @@ async fn native_track_rechecks_owner_after_backpressure_and_protocol_changes() {
     let before = plain.lock().keys_bound_at.unwrap() - Duration::from_millis(1);
     assert_eq!(target.track_key(&next, 15, before, Bluetooth, None, |_| panic!()), "stale");
     assert!(!write_track(&mut tokio::io::sink(), &state, &Arc::downgrade(&next),
-        at + TRACK_TTL, false, &[16], None).await.unwrap());
+        at + TRACK_TTL, false, &[16], None, |_, _| panic!("stale key armed the mixer")).await.unwrap());
 }
 
 #[test]
@@ -1468,7 +1546,8 @@ pub(super) async fn run(stream: TcpStream, events: mpsc::UnboundedSender<CarLife
                 };
                 let wire = build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &[8, code as u8]);
                 match tokio::time::timeout(Duration::from_millis(250),
-                    write_track(&mut wr, &state, &owner, expires, true, &wire, check.as_ref())).await {
+                    write_track(&mut wr, &state, &owner, expires, true, &wire, check.as_ref(),
+                        crate::notify_gateway_track_skip)).await {
                     Ok(Ok(false)) => continue,
                     Ok(Ok(true)) => {}
                     _ => return Err("CarLife track hard key write failed".into()),
@@ -1838,7 +1917,8 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
                 }
             } else if track_key.is_some() {
                 let (Some((owner, check)), Some(expires)) = (&packet.track_owner, packet.expires) else { continue; };
-                match write_track(&mut stream, &state, owner, expires, false, &wire, check.as_ref()).await {
+                match write_track(&mut stream, &state, owner, expires, false, &wire, check.as_ref(),
+                    crate::notify_gateway_track_skip).await {
                     Ok(false) => continue,
                     Ok(true) => {}
                     Err(error) => return ChannelEnd::io("CTRL", "write", error),

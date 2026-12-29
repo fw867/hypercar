@@ -461,6 +461,8 @@
     <string name="phone_carlife_calls_experimental">"CarLife+ 车机通话（实验）"</string>
     <string name="phone_carplus_calls">"Car+ 车机通话"</string>
     <string name="phone_xiaomi_calls">小米 CarWith 车机通话</string>
+    <string name="phone_carplus_wechat">"Car+ 微信通话音频（实验）"</string>
+    <string name="phone_carplus_wechat_hint">"将微信语音和视频通话的声音接入车机。需授权 Shizuku 和电话权限，仅对当前档案生效，重连后应用。"</string>
     <string name="phone_carplus_calls_hint">"仅控制当前车机档案的蜂窝通话桥接，不影响语音助手和地图。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_carlife_calls_hint">"使用车机扬声器和麦克风进行蜂窝通话。需启动并授权 Shizuku，下次连接生效。"</string>
     <string name="phone_open_vehicle_connectivity">"打开手机车联"</string>

@@ -127,13 +127,19 @@ internal class MediaCardProjection(
     // Each attachment publishes its own mapping, including two successive surfaces of equal size.
     class WindowViewport(
         val size: PhoneProjectionSize, val region: ProjectionRegion?, private val fit: Boolean,
-        val watchRegion: Boolean = false,
+        val watchRegion: Boolean = false, private val bottomCrop: Int = 0,
     ) {
-        fun withRegion(region: ProjectionRegion?) = WindowViewport(size, region, fit, watchRegion)
+        // Keep measured task bounds intact for ownership and resize checks. Only
+        // rendering and inverse touch mapping use the same trimmed source.
+        val visibleRegion = if (bottomCrop == 0) region else {
+            val source = region ?: ProjectionRegion(0, 0, size.width, size.height)
+            source.copy(bottom = source.bottom - source.height * bottomCrop.coerceIn(0, 25) / 100)
+        }
+        fun withRegion(region: ProjectionRegion?) = WindowViewport(size, region, fit, watchRegion, bottomCrop)
 
         fun fitRegion(width: Int, height: Int): ProjectionRegion? = if (fit ||
-            region != null && (region.width != size.width || region.height != size.height)) {
-            val source = region?.let { size.copy(width = it.width, height = it.height) } ?: size
+            visibleRegion != null && (visibleRegion.width != size.width || visibleRegion.height != size.height)) {
+            val source = visibleRegion?.let { size.copy(width = it.width, height = it.height) } ?: size
             source.fitRegion(width, height)
         } else null
     }
@@ -539,7 +545,7 @@ internal class MediaCardProjection(
             }
         }
         val frame = CarTouchFrame.fromView(event, viewWidth, viewHeight, viewport.size.width, viewport.size.height,
-            viewport.region, fitted) ?: return
+            viewport.visibleRegion, fitted) ?: return
         if (input.touch(display.request, display.displayId, frame, event.downTime) && frame.masked == MotionEvent.ACTION_UP) {
             observeProjectedPlayback(display)
         }
@@ -697,7 +703,8 @@ internal class MediaCardProjection(
             resizeOwnedPlayer() ?: measured
         } else measured?.let { fitPlayer(request, target, it) }
         return WindowViewport(size, fitted ?: window.projectedRegion,
-            fit = window.weChatTablet || request.inMusicCard || fitWindow, watchRegion = measureWindow)
+            fit = window.weChatTablet || request.inMusicCard || fitWindow, watchRegion = measureWindow,
+            bottomCrop = if (shortVideo) CarUiSettings.videoBottomCrop else 0)
     }
 
     private suspend fun markWindowReady(request: Request, target: SpikeShell.MediaCardDisplay, viewport: WindowViewport) {
@@ -932,6 +939,19 @@ internal class MediaCardProjection(
     companion object {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val handoffs = MediaCardHandoffs()
+        private val automatic = java.util.concurrent.atomic.AtomicReference<MediaCardProjection?>()
+        internal fun bindAutomatic(owner: MediaCardProjection): () -> Unit {
+            automatic.set(owner)
+            return { automatic.compareAndSet(owner, null) }
+        }
+
+        internal fun automaticReady(pkg: String): Boolean {
+            val owner = automatic.get() ?: return false
+            val receiver = CarReceiverUi.state.value
+            return owner.packageName == pkg && receiver.session == owner.receiverSession &&
+                owner.windowViewport.value != null && owner.sessionCurrent() && receiver.screenOwned != false &&
+                !receiver.limits.musicLists && receiver.limits.allowsProjection(pkg, owner.dialer)
+        }
         internal fun ownsPlayer(pkg: String) = handoffs.owns(pkg)
     }
 }

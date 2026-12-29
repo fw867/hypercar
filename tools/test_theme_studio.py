@@ -77,6 +77,22 @@ class StudioTest(unittest.TestCase):
                 for raw in [package, base64.b64decode(export_theme(t, {}, "json"))]:
                     self.assertEqual(import_theme(raw), dict(theme=t, images={}))
 
+    def test_shared_sweep_and_dock_layout_round_trip(self):
+        t = self.theme
+        side = t["sideDock"] = dict(box=[8, 20, 72, 960], material="tide", gap=8, alignment="center",
+                                    iconFrame=False, iconFit="fit", iconRadius=12, iconSpacing=4)
+        dock, music = t["widgets"]["dock"], t["widgets"]["music"]
+        dock.update(buttonSize=68, statusWidth=160)
+        music.update(coverSize=96, contentAlign="center", contentVertical="bottom")
+        tide = t["materials"]["tide"]
+        tide.update(sweepWidth=50, sweepIntensity=0.25)
+        self.assertEqual(import_theme(export_theme(t, {}, "link").encode())["theme"], t)
+        for panel, key, value in [(side, "gap", -1), (side, "alignment", "left"), (side, "statusWidth", 120),
+                                  (dock, "iconFrame", 1), (dock, "gap", 8), (tide, "sweepWidth", 0),
+                                  (tide, "sweepIntensity", 2), (music, "coverSize", 161)]:
+            with self.subTest(field=key), patch.dict(panel, {key: value}), self.assertRaises(ValueError):
+                export_theme(t, {}, "json")
+
     def test_sidebar_keeps_material_and_does_not_replace_home_dock(self):
         side = dict(box=[8, 20, 72, 960], buttonSize=68, material="tide", radius=22)
         self.theme["sideDock"] = side

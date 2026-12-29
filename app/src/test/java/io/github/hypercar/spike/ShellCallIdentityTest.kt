@@ -135,17 +135,24 @@ class ShellCallIdentityTest {
         identity.trackingReady(monitor)
         val first = checkNotNull(identity.currentBridgeIdentity())
 
+        val music = CallMusicAttempts()
+        music.failed(first.retryKey)
         repeat(2) {
             elapsed += 600
             val resumed = checkNotNull(identity.currentBridgeIdentity())
             assertNotEquals(first.lease, resumed.lease)
             assertFalse(identity.matchesCached(first.lease))
             assertEquals(first.retryKey, resumed.retryKey)
+            assertNull(identity.retryKeyFor(first.lease))
+            assertEquals(first.retryKey, identity.retryKeyFor(resumed.lease))
+            assertNull(music.candidate(identity.retryKeyFor(resumed.lease)))
         }
 
         elapsed += 200
         active = "TC@9"
-        assertNotEquals(first.retryKey, checkNotNull(identity.currentBridgeIdentity()).retryKey)
+        val next = checkNotNull(identity.currentBridgeIdentity())
+        assertNotEquals(first.retryKey, next.retryKey)
+        assertEquals(next.retryKey, music.candidate(identity.retryKeyFor(next.lease)))
     }
 
     @Test fun repeatedUnchangedActiveStateDoesNotRetireTheCurrentAudioBridge() {

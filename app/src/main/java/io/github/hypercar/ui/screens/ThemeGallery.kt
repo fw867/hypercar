@@ -33,6 +33,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.hypercar.R
 import io.github.hypercar.carui.*
+import io.github.hypercar.session.AsyncLogcat
 import io.github.hypercar.ui.components.AdaptiveChoiceGroup
 import io.github.hypercar.ui.theme.*
 import kotlinx.coroutines.CancellationException
@@ -90,7 +91,8 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
             offline = false
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            AsyncLogcat.w("ThemeStore", "在线目录刷新失败", error)
             offline = true
         } finally {
             refreshing = false
@@ -110,7 +112,8 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
             }
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            if (!importing) AsyncLogcat.w("ThemeStore", "在线主题下载失败", error)
             if (opened === requested && pending === requested) failed = true
         } finally {
             if (pending === requested) pending = null

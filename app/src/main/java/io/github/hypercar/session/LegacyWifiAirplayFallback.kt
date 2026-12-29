@@ -67,6 +67,9 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         val currentSource: Boolean get() = route.sourceIsCurrent && (authenticated == null ||
             authenticated.source.authenticatedDiscoveryLink(authenticated.attempt))
 
+        fun matchesPeer(host: String): Boolean = route.host == host || EndpointScope.sameAddressOnNetwork(route.host, host) ||
+            (authenticated?.chery == true && route.confirmsDualStackInvite(host))
+
         // Both activation sources are serialized by the caller at the actual connect boundary.
         fun begin(currentInvite: CtrlInvitation<N>? = invitation, report: CarPlayEndpoint? = null,
                   acknowledged: List<CtrlInvitation<N>> = emptyList()): Boolean {
@@ -87,7 +90,8 @@ internal class LegacyWifiAirplayFallback<N : Any> {
                                report: CarPlayEndpoint, acks: List<CtrlInvitation<N>>,
                                boundary: CtrlInvitationInbox.RedialBoundary<N, CtrlInvitation<N>>? = null): Boolean {
             val owner = authenticated ?: return false
-            if (losses.attempt != owner.attempt || invite?.isOn(network) == false) return false
+            if (losses.attempt != owner.attempt || invite?.isOn(network) == false ||
+                (owner.chery && invite != null && !matchesPeer(invite.host))) return false
             var admitted = false
             owner.source.runIfCurrent {
                 losses.claimLiveNetwork(network) {
@@ -128,8 +132,13 @@ internal class LegacyWifiAirplayFallback<N : Any> {
             return PortRedial(network, carSelection, binding, route, null, authenticated)
         }
 
+        private fun samePortAlias(target: AirplayTarget): Boolean = authenticated?.chery == true &&
+            route.port == target.port && route.verifiedNetworkHandle?.let(target::allowsNetwork) == true &&
+            route.confirmsDualStackInvite(target.host)
+
         fun confirms(latest: AirplayTarget?): Boolean = currentSource && latest != null &&
-            latest.sourceGeneration === route.sourceGeneration && route.sameRoute(latest)
+            latest.sourceGeneration === route.sourceGeneration &&
+            (route.sameRoute(latest) || attempted && samePortAlias(latest))
 
         // Cache handoffs consume their exact FIFO batch. A later 0x4301 on
         // the same link can legitimately retry a receiver that was not ready.
@@ -143,7 +152,7 @@ internal class LegacyWifiAirplayFallback<N : Any> {
         fun matches(target: AirplayTarget, invite: CtrlInvitation<N>?): Boolean =
             (binding != null || authenticated != null) && (invite == null || invite === invitation) &&
                 (target.sourceGeneration == null || target.sourceGeneration === route.sourceGeneration) &&
-                route.sameRoute(target)
+                (route.sameRoute(target) || samePortAlias(target))
     }
 
     @Volatile var binding: Binding<N>? = null

@@ -89,20 +89,31 @@ internal class PanelPaint(private val spec: PanelMaterial, private val area: Siz
 
 // A changing phase invalidates just the highlight's display list. The clipped
 // background and the nested text, vector paths and controls keep their recordings.
+internal data class SweepAxis(val vertical: Boolean, val length: Float, val width: Float) {
+    fun offset(t: Float) = t * (length + width) - width
+}
+
+internal fun sweepAxis(w: Float, h: Float, percent: Int): SweepAxis {
+    val length = max(w, h)
+    return SweepAxis(h > w, length, length * percent / 100f)
+}
+
 private fun Modifier.panelMotion(spec: PanelMaterial, phase: FloatState) =
     graphicsLayer().drawWithCache {
         if (size.isEmpty()) return@drawWithCache onDrawBehind {}
-        val sweep = spec.motion == "sweep"
+        val sweep = if (spec.motion == "sweep") sweepAxis(size.width, size.height, spec.sweepWidth) else null
         val brush = when {
-            sweep -> Brush.linearGradient(listOf(Color.Transparent, Color.White.copy(.13f), Color.Transparent),
-                Offset.Zero, Offset(size.width * .38f, size.height * .08f))
+            sweep != null -> Brush.linearGradient(listOf(Color.Transparent, Color.White.copy(spec.sweepIntensity), Color.Transparent),
+                Offset.Zero, if (sweep.vertical) Offset(0f, sweep.width) else Offset(sweep.width, 0f))
             spec.highlight > 0f -> spec.sheen(size)
             else -> SolidColor(Color.White.copy(.12f))
         }
         onDrawBehind {
             val t = (phase.floatValue * spec.speed) % 1f
-            if (sweep) {
-                translate(left = size.width * (t * 2 - .65f)) { drawRect(brush, size = size) }
+            if (sweep != null) {
+                val shift = sweep.offset(t)
+                if (sweep.vertical) translate(top = shift) { drawRect(brush, size = Size(size.width, sweep.width)) }
+                else translate(left = shift) { drawRect(brush, size = Size(sweep.width, size.height)) }
             } else {
                 drawRect(brush, alpha = (.5 - .5 * cos(t * 2 * PI)).toFloat())
             }
@@ -141,5 +152,6 @@ internal fun Modifier.materialSurface(spec: PanelMaterial, radius: Int, frameOnl
             paint?.rim(this)
         }
     }
-    return if (spec.motion == null) panel else panel.panelMotion(spec, panelLightPhase())
+    return if (spec.motion == null || spec.motion == "sweep" && spec.sweepIntensity == 0f) panel
+        else panel.panelMotion(spec, panelLightPhase())
 }

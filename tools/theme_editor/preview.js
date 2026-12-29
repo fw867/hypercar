@@ -323,10 +323,30 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
   }
   if (boxes[0]?.[0] === "sideDock") {
     const [x, , w] = boxes[0][2],
-      left = x + w,
+      left = x + w + Math.round((theme.sideDock.gap ?? 0) * dp),
       width = W - left;
     if (width > 0) {
-      rect(left, 0, width, H, 0, dark ? "#142338cc" : "#f6fbffcf");
+      const side = theme.sideDock,
+        material = theme.materials?.[side.material];
+      const fill = material?.background;
+      const base = fill
+        ? (dark && (fill.nightColor ?? fill.nightColors?.[0])) ||
+          fill.color ||
+          fill.colors[0]
+        : side[mode];
+      const rim = material?.border;
+      const radius = Math.min(width / 2, H / 2, 22 * dp);
+      c.save();
+      c.translate(left, 0);
+      c.globalAlpha = (fill?.opacity ?? side.opacity ?? 86) / 100;
+      rect(0, 0, width, H, radius, base || (dark ? "#142338" : "#f6fbff"));
+      c.globalAlpha = 1;
+      if (rim && !simplified) {
+        c.strokeStyle = fillPaint(c, rim, width, H, dark);
+        c.lineWidth = (rim.width ?? 1) * dp;
+        if (rim.width !== 0) c.stroke();
+      }
+      c.restore();
       text(
         "菜单与全屏应用区域",
         left + width / 2,
@@ -472,29 +492,75 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
         case "music": {
           const inset = theme.insetCover ?? theme.style === "minimal",
             color = inset ? ink : "white";
+          let center = w * 0.5,
+            titleY = h * 0.3,
+            artistY = h * 0.47,
+            labelWidth = w * 0.52;
           if (inset) {
-            let a = Math.min(w * 0.32, h * 0.52);
+            const start = 42 * dp,
+              bottom = h * 0.63,
+              free = Math.max(dp, bottom - start);
+            const compact = free < (68 + (p.coverSize || 108)) * dp,
+              centered = p.contentAlign === "center";
+            const a = Math.min(
+              compact ? w * 0.4 : w,
+              compact ? free : Math.max(dp, free - 68 * dp),
+              p.coverSize
+                ? p.coverSize * dp
+                : compact
+                  ? Math.min(108 * dp, free * 0.82)
+                  : free,
+            );
+            const x = compact
+              ? centered
+                ? Math.max(8 * dp, (w - a - 196 * dp) / 2)
+                : 8 * dp
+              : (w - a) / 2;
+            const y = compact
+              ? start +
+                (free - a) *
+                  (p.contentVertical === "top"
+                    ? 0
+                    : p.contentVertical === "bottom"
+                      ? 1
+                      : 0.5)
+              : start + (free - a - 52 * dp) / 2;
+            labelWidth = compact ? Math.max(dp, w - x - a - 64 * dp) : w * 0.7;
+            center = compact
+              ? x + a + 10 * dp + Math.min(labelWidth / 2, 88 * dp)
+              : centered
+                ? w * 0.5
+                : w * 0.37;
+            titleY = compact ? y + a / 2 - 9 * dp : bottom - 35 * dp;
+            artistY = titleY + 23 * dp;
             c.save();
             c.beginPath();
-            c.roundRect(0.07 * w, 0.11 * h, a, a, a * 0.12);
+            c.roundRect(x, y, a, a, a * 0.12);
             c.clip();
-            landscape(0.07 * w, 0.11 * h, a, a);
+            landscape(x, y, a, a);
             c.restore();
           } else {
             landscape(0, 0, w, h);
             rect(0, 0, w, h, 0, "#10142669");
           }
-          let center = w * (inset ? 0.66 : 0.5);
           text(
             "Midnight Drive",
             center,
-            h * 0.3,
-            s * 0.112,
+            titleY,
+            inset ? 21 * dp : s * 0.112,
             color,
             650,
-            w * 0.52,
+            labelWidth,
           );
-          text("Neon Valley", center, h * 0.47, s * 0.075, color, 400, w * 0.5);
+          text(
+            "Neon Valley",
+            center,
+            artistY,
+            inset ? 13 * dp : s * 0.075,
+            color,
+            400,
+            labelWidth,
+          );
           rect(w * 0.08, h * 0.69, w * 0.84, s * 0.015, 4, "#8a99b17a");
           rect(
             w * 0.08,
@@ -518,29 +584,82 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
         case "sideDock":
         case "dock": {
           const horizontal = key === "dock" && theme.horizontalDock,
-            icons = ["⌂", "➤", "♫", "☎", "⚙", "⠿"];
+            icons = ["➤", "♫", "☎", "⚙", key === "sideDock" ? "⌂" : "⠿"];
+          const b = Math.min(s, (p.buttonSize ?? 60) * dp),
+            end = icons.length - 1;
+          let gap = (p.iconSpacing ?? (horizontal ? 10 : 0)) * dp;
+          const status = horizontal ? (p.statusWidth || 204) * dp : 86 * dp;
+          const padding = (horizontal ? 12 : 10) * dp;
+          const free = Math.max(
+            0,
+            (horizontal ? w : h) -
+              2 * padding -
+              status -
+              icons.length * b -
+              30 * dp,
+          );
+          // A vertical rail contains status, two separators and the buttons.
+          const even = p.alignment === "evenly";
+          if (even) gap = free / (icons.length + 4);
+          const rest = Math.max(0, free - (end - 1) * gap);
+          const offset =
+            padding +
+            (even
+              ? gap
+              : p.alignment === "center"
+                ? rest / 2
+                : p.alignment === "end"
+                  ? rest
+                  : 0);
+          text(
+            horizontal ? "09:41    ▴ 5G    86%" : "09:41",
+            horizontal ? offset + status / 2 : w / 2,
+            horizontal ? h / 2 : offset + 24 * dp,
+            18 * dp,
+            ink,
+            600,
+            horizontal ? status : w * 0.9,
+          );
+          if (!horizontal)
+            text(
+              "5G   86%",
+              w / 2,
+              offset + 53 * dp,
+              13 * dp,
+              ink,
+              500,
+              w * 0.9,
+            );
           icons.forEach((ic, j) => {
-            let a = (j + 0.5) / icons.length,
-              b =
-                key === "sideDock"
-                  ? (p.buttonSize ?? 60) * dp
-                  : Math.min(s, (horizontal ? w : h) / icons.length),
-              cx = horizontal ? a * w : w / 2,
-              cy = horizontal ? h / 2 : Math.max(a * h, (j + 0.5) * b);
-            if (j === 1)
+            let a =
+              offset +
+              status +
+              15 * dp +
+              b / 2 +
+              j * b +
+              (even ? j + 2 : Math.min(j, end - 1)) * gap;
+            if (j === end)
+              a = horizontal
+                ? w - padding - b / 2
+                : a + 15 * dp + (even ? gap : 0);
+            else if (horizontal && a + b / 2 > w - padding - b - 12 * dp)
+              return;
+            const cx = horizontal ? a : w / 2,
+              cy = horizontal ? h / 2 : a;
+            if (j === 1 || p.iconFrame !== false)
               rect(
                 cx - b * 0.34,
                 cy - b * 0.34,
                 b * 0.68,
                 b * 0.68,
-                b * 0.2,
-                accent,
+                (p.iconRadius ?? 13) * dp,
+                j === 1 ? accent : dark ? "#ffffff20" : "#ffffff90",
               );
             text(
               ic,
               cx,
               cy,
-              b * 0.42,
+              b * (p.iconFit === "fit" ? 0.38 : 0.42),
               j === 1 ? (dark ? "#143043" : "white") : ink,
               600,
             );

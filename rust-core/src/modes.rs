@@ -28,10 +28,19 @@ impl BorrowId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 struct Borrow {
     id: BorrowId,
     unborrow: i64,
+    // The event and control readers may acquire the modes lock out of order.
+    ccnc_received: Option<Instant>,
+}
+
+// Refreshing a hold's receive time is not a change of grant or constraints.
+impl PartialEq for Borrow {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.unborrow == other.unborrow
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,18 +102,19 @@ impl Resource {
     fn unborrow_constraint(&self) -> i64 {
         self.borrows.iter().map(|b| b.unborrow).max().unwrap_or(ANYTIME)
     }
-    fn record_borrow(&mut self, id: BorrowId, unborrow: i64) -> bool {
+    fn record_borrow(&mut self, id: BorrowId, unborrow: i64, ccnc_received: Option<Instant>) -> bool {
         // Preserve the single anonymous camera borrow on a receiver-owned screen.
         // Otherwise only named borrows are idempotent; anonymous borrows nest.
         if id != BorrowId::Anonymous || self.permanent == self.current {
             if let Some(existing) = self.borrows.iter_mut().find(|b| b.id == id) {
                 // A retransmitted ID can tighten the constraint, never silently relax it.
                 existing.unborrow = if id == BorrowId::Anonymous { unborrow } else { existing.unborrow.max(unborrow) };
+                existing.ccnc_received = existing.ccnc_received.max(ccnc_received);
                 return true;
             }
         }
         if self.borrows.len() >= 64 { return false; }
-        self.borrows.push(Borrow { id, unborrow });
+        self.borrows.push(Borrow { id, unborrow, ccnc_received });
         true
     }
     fn allowed(priority: i64, constraint: i64) -> bool {
@@ -118,9 +128,9 @@ impl Resource {
         true
     }
     fn request(&mut self, value: &Value, actor: i64) -> bool {
-        self.checked_request(value, actor).is_ok()
+        self.checked_request(value, actor, None).is_ok()
     }
-    fn checked_request(&mut self, value: &Value, actor: i64) -> Result<(), &'static str> {
+    fn checked_request(&mut self, value: &Value, actor: i64, ccnc_received: Option<Instant>) -> Result<(), &'static str> {
         let other = 3 - actor;
         match integer(value, "transferType") {
             Some(1) => {
@@ -151,7 +161,7 @@ impl Resource {
                     self.current = actor;
                 }
                 if self.snapshot_hold() { self.borrows.clear(); }
-                self.record_borrow(id, unborrow).then_some(()).ok_or("borrow-limit")
+                self.record_borrow(id, unborrow, ccnc_received).then_some(()).ok_or("borrow-limit")
             }
             Some(4) => {
                 if !release_fields_empty(value) { return Err("release-fields"); }
@@ -159,6 +169,12 @@ impl Resource {
                 if self.current == actor {
                     if let Some(index) = self.borrows.iter().rposition(|b| b.id == id ||
                         b.id == BorrowId::Snapshot && id == BorrowId::Anonymous) {
+                        if let (Some(release), Some(start)) = (ccnc_received, self.borrows[index].ccnc_received) {
+                            if release < start {
+                                crate::emit_log("HYUNDAI-CCNC: ignored queued Unborrow predating active screen hold");
+                                return Ok(());
+                            }
+                        }
                         self.borrows.remove(index);
                         if self.borrows.is_empty() { self.current = self.permanent; }
                     }
@@ -568,7 +584,7 @@ impl Modes {
     fn sole_anonymous_screen_hold(&self) -> bool {
         let screen = &self.resources[0];
         screen.current == 2 && screen.permanent == 1 &&
-            matches!(screen.borrows.as_slice(), [Borrow { id: BorrowId::Anonymous, unborrow: NEVER }])
+            matches!(screen.borrows.as_slice(), [Borrow { id: BorrowId::Anonymous, unborrow: NEVER, .. }])
     }
 
     pub(crate) fn configure_initial_screen_return(&mut self, info: &Value, profile: &str, desktop: bool, skip_handoff: bool) {
@@ -773,11 +789,22 @@ impl Modes {
         if !self.ccnc || matches!(self.ccnc_parking, CcncParking::NotInstalled) { return; }
         let screen = &self.resources[0];
         match integer(row, "transferType") {
-            Some(1) => self.ccnc_parking = CcncParking::Idle,
+            Some(1) if screen.borrows.is_empty() => self.ccnc_parking = CcncParking::Idle,
+            Some(4) if screen.current == 2 && screen.permanent == 2 && screen.borrows.is_empty() =>
+                self.ccnc_parking = CcncParking::Idle,
             // A Take, a snapshot or an ordinary interrupt alone is not camera evidence.
             Some(3) if screen.current == 2 && screen.permanent == 1 &&
-                priority(row) == Some(USER_INITIATED) && constraint(row, "unborrowConstraint") == Some(NEVER) => {
-                self.ccnc_parking = CcncParking::Borrowed;
+                priority(row) == Some(USER_INITIATED) => {
+                // #608: a standalone 360 view uses 500/500 with a 12-byte text ID.
+                // This is a receiver signature, not authority to take the screen.
+                // The exact ID must still be returned through normal arbitration.
+                let release = constraint(row, "unborrowConstraint");
+                let surround_view = release == Some(USER_INITIATED) &&
+                    unique_fields(row, &["resourceID", "transferType", "transferPriority", "unborrowConstraint", "borrowID"]) &&
+                    row.get("borrowID").and_then(Value::as_str).is_some_and(|id| id.len() == 12 && !id.trim().is_empty());
+                if release == Some(NEVER) || surround_view {
+                    self.ccnc_parking = CcncParking::Borrowed;
+                }
             }
             _ => {}
         }
@@ -801,7 +828,12 @@ impl Modes {
         let after = &self.resources[0];
         if before.permanent != after.permanent {
             self.screen_permanent_generation = self.screen_permanent_generation.wrapping_add(1);
-            if self.ccnc && !matches!(self.ccnc_parking, CcncParking::NotInstalled) {
+            // A permanent Take/Untake between camera borrows cannot cancel the
+            // pending debounce. The final Unborrow can leave a free slot (0)
+            // until response_at reclaims it after constructing the ACK.
+            let parked = matches!(self.ccnc_parking, CcncParking::Borrowed) &&
+                (!after.borrows.is_empty() || before.current == 0 && after.current == 1);
+            if self.ccnc && !parked && !matches!(self.ccnc_parking, CcncParking::NotInstalled) {
                 self.ccnc_parking = CcncParking::Idle;
             }
         }
@@ -958,7 +990,7 @@ impl Modes {
                     3 => if id == 0 || r.permanent != 2 {
                         r.current = 2;
                         let borrow_id = BorrowId::parse(v).unwrap_or(BorrowId::UnknownInitial);
-                        r.record_borrow(borrow_id, optional_constraint(v, "unborrowConstraint")?);
+                        r.record_borrow(borrow_id, optional_constraint(v, "unborrowConstraint")?, None);
                         if id == 0 { fields[0].current = true; fields[0].unborrow = v.get("unborrowConstraint").is_some(); }
                     },
                     2 | 4 => {}, // Initial releases do not erase initialPermanentEntity.
@@ -1020,7 +1052,12 @@ impl Modes {
             for v in values {
                 let Some(id) = resource_id(v) else { return Err("resource-id"); };
                 let before = next.resources[id].clone();
-                if let Err(reason) = next.resources[id].checked_request(v, 2) {
+                let ccnc_screen = next.ccnc && id == 0;
+                if ccnc_screen && (!unique_fields(v, &["resourceID", "transferType"]) ||
+                    v.get("borrowID").is_some() && !unique_fields(v, &["borrowID"])) {
+                    return Err("ambiguous-screen-transfer");
+                }
+                if let Err(reason) = next.resources[id].checked_request(v, 2, ccnc_screen.then_some(received)) {
                     crate::emit_log(&format!("MODES: rejected resourceID={} transfer={:?} current={} permanent={} take={} borrow={} unborrow={}",
                         id + 1, integer(v, "transferType"), before.current, before.permanent,
                         before.take, before.borrow, before.unborrow_constraint()));
@@ -1032,7 +1069,10 @@ impl Modes {
                     // or releasing the permanent Take does not return the camera.
                     // With permanent=0 the last matching Unborrow frees the slot
                     // for the usual post-ACK local reclaim, in either packet order.
-                    if next.aibox && matches!(transfer, Some(1 | 2)) && before.current == 2 &&
+                    // #608: ccNC also interleaves permanent transfers with active
+                    // camera holds. Only matching Unborrows release those holds.
+                    if (next.aibox || matches!(next.ccnc_parking, CcncParking::Borrowed)) &&
+                        matches!(transfer, Some(1 | 2)) && before.current == 2 &&
                         !before.borrows.is_empty() {
                         let screen = &mut next.resources[0];
                         screen.borrows = before.borrows.iter().filter(|hold|
@@ -1281,7 +1321,7 @@ impl Modes {
                 next.resources[id].current = entity;
                 next.resources[id].permanent = permanent;
                 if id == 0 && entity == 2 && permanent == 1 {
-                    next.resources[id].record_borrow(BorrowId::Snapshot, ANYTIME);
+                    next.resources[id].record_borrow(BorrowId::Snapshot, ANYTIME, None);
                 } else if id == 0 || entity == permanent || entity == 0 {
                     next.resources[id].borrows.clear();
                 }
@@ -2446,6 +2486,103 @@ mod tests {
             m.ccnc_video_installed();
             assert!(m.main_video_allowed());
             assert!(m.ccnc_return().is_none());
+        }
+    }
+
+    #[test]
+    fn ccnc_surround_view_waits_for_exact_return_and_does_not_rearm_on_duplicate() {
+        let name = "test-view-01"; // Same wire shape as #608, not a known literal.
+        let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
+        assert!(m.claim_ccnc_screen().is_some());
+        m.ccnc_video_installed();
+        let borrow = |id: &str| {
+            let mut row = camera_borrow(USER_INITIATED);
+            if let Value::Dict(fields) = &mut row { fields.push((Value::str("borrowID"), Value::str(id))); }
+            resources(vec![row])
+        };
+        let release = |id: &str| resources(vec![named(1, 4, Value::str(id))]);
+        assert!(m.change(&borrow("ordinary")));
+        assert!(m.change(&release("ordinary")));
+        assert!(m.ccnc_return().is_none());
+        assert!(m.change(&borrow(name)));
+        assert!(m.change(&release("test-view-02")));
+        assert!(!m.screen_owned() && m.ccnc_return().is_none());
+        assert!(m.change(&release(name)));
+        let pending = m.ccnc_return().unwrap();
+        assert!(!m.main_video_allowed());
+        assert!(m.change(&release(name)));
+        assert_eq!(m.ccnc_return(), Some(pending));
+        assert!(m.change(&borrow(name)));
+        assert!(m.ccnc_return().is_none());
+        assert!(m.change(&release(name)));
+        assert_ne!(m.ccnc_return().unwrap().0, pending.0);
+
+        let mut other = Modes::initial();
+        other.ccnc_video_installed();
+        assert!(other.change(&borrow(name)));
+        assert!(other.change(&release(name)));
+        assert!(other.ccnc_return().is_none());
+    }
+
+    #[test]
+    fn ccnc_queued_return_cannot_release_a_new_cycle_with_the_same_id() {
+        let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
+        assert!(m.claim_ccnc_screen().is_some());
+        m.ccnc_video_installed();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let id = Value::str("test-view-01");
+        let borrow = resources(vec![held(1, id.clone())]);
+        let release = resources(vec![named(1, 4, id.clone())]);
+        assert!(m.change_at(&borrow, at(0)));
+        assert!(m.change_at(&release, at(1)));
+        let old = m.ccnc_return().unwrap().0;
+        assert!(m.change_at(&borrow, at(3)));
+        assert!(m.change_at(&release, at(2))); // queued on the other RTSP reader
+        let revision = m.screen_generation();
+        assert!(m.change_at(&borrow, at(5))); // reassertion overtakes another queued release
+        assert_eq!(m.screen_generation(), revision);
+        assert!(m.change_at(&release, at(4)));
+        let mut ambiguous = named(1, 4, id);
+        if let Value::Dict(fields) = &mut ambiguous {
+            fields.push((Value::str("borrowID"), Value::str("other")));
+        }
+        assert!(!m.change_at(&resources(vec![ambiguous]), at(6)));
+        m.request_ui();
+        assert!(!m.screen_owned() && !m.can_write_main(old) && m.ccnc_return().is_none());
+        assert!(m.change_at(&release, at(7)));
+        let pending = m.ccnc_return().unwrap();
+        assert_ne!(old, pending.0);
+        assert!(m.change_at(&release, at(8)));
+        assert_eq!(m.ccnc_return(), Some(pending));
+    }
+
+    #[test]
+    fn ccnc_surround_view_untake_cannot_pop_overlapping_holds() {
+        for take in [false, true] {
+            let mut m = Modes::ccnc_initial(&Value::dict(vec![]), true);
+            assert!(m.claim_ccnc_screen().is_some());
+            m.ccnc_video_installed();
+            let mut view = camera_borrow(USER_INITIATED);
+            if let Value::Dict(fields) = &mut view {
+                fields.push((Value::str("borrowID"), Value::str("test-view-01")));
+            }
+            let apply = |m: &mut Modes, row| {
+                let cmd = Value::dict(vec![("type", Value::str("changeModes")), ("params", resources(vec![row]))]);
+                let ack = m.response(&cmd, &Default::default()).unwrap();
+                assert_eq!(integer(&bplist::parse(&ack.body).unwrap(), "status"), Some(0));
+            };
+            apply(&mut m, view.clone());
+            apply(&mut m, view);
+            apply(&mut m, held(1, Value::str("park")));
+            if take { apply(&mut m, resource(1, 1)); }
+            for row in [resource(1, 2), named(1, 4, Value::str("test-view-01")), resource(1, 2)] {
+                apply(&mut m, row);
+                m.request_ui();
+                assert!(!m.screen_owned() && m.ccnc_return().is_none());
+            }
+            apply(&mut m, named(1, 4, Value::str("park")));
+            assert!(m.screen_owned() && m.ccnc_return().is_some() && !m.main_video_allowed());
         }
     }
 

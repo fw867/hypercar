@@ -40,6 +40,14 @@ internal fun DisplayRect.inCanvas(w: Int, h: Int): DisplayRect {
     return DisplayRect(l, t, (edge(right, w) - l).coerceAtLeast(1), (edge(bottom, h) - t).coerceAtLeast(1))
 }
 
+internal data class DockOptions(
+    val gap: Int = 0, val alignment: String = "start", val iconSpacing: Int? = null,
+    val iconRadius: Int? = null, val iconFrame: Boolean = true, val iconFit: String = "crop",
+    val statusWidth: Int = 0,
+)
+
+internal data class CoverLayout(val size: Int = 0, val horizontal: String = "start", val vertical: String = "center")
+
 internal data class WidgetBox(
     val x: Int, val y: Int, val width: Int, val height: Int,
     val finish: PanelFinish, val radius: Int, val opacity: Int, val border: Int,
@@ -49,6 +57,8 @@ internal data class WidgetBox(
     val portraitBox: DisplayRect? = null,
     val material: PanelMaterial? = null,
     val buttonSize: Int = 60,
+    val dockOptions: DockOptions = DockOptions(),
+    val coverLayout: CoverLayout = CoverLayout(),
 ) {
     val bounds get() = DisplayRect(x, y, width, height)
     fun bounds(portrait: Boolean) = if (portrait && portraitBox != null) portraitBox else bounds
@@ -96,9 +106,11 @@ internal data class DesktopPack(
             val rect = boxes.getValue(slot)
             return rect.width >= width * density && rect.height >= height * density
         }
+        val button = widgets.getValue(DesktopSlot.DOCK).buttonSize
         if (!fits(DesktopSlot.MUSIC, 210, 212) ||
             !fits(DesktopSlot.APP, 200, 164) ||
-            !fits(DesktopSlot.DOCK, if (horizontalDock) 240 else 86, if (horizontalDock) 68 else 200)) return emptyMap()
+            !fits(DesktopSlot.DOCK, if (horizontalDock) 240 else maxOf(86, button),
+                if (horizontalDock) maxOf(68, button) else 200)) return emptyMap()
         val dock = boxes.getValue(DesktopSlot.DOCK)
         // Only the map can be a full-bleed background behind the Dock.
         if (boxes.any { (slot, rect) ->
@@ -127,6 +139,7 @@ internal object ThemeFormat {
     private val header = setOf("api", "id", "name", "author", "version", "description", "style",
         "widgets", "horizontalDock", "insetCover", "dayAccent", "nightAccent", "illustrations")
     private val fields = setOf("box", "portraitBox", "finish", "radius", "opacity", "border", "day", "night", "font")
+    private val dockFields = fields + setOf("buttonSize", "iconSpacing", "iconRadius", "iconFrame", "iconFit")
     private val mandatory = setOf(DesktopSlot.MAP, DesktopSlot.MUSIC, DesktopSlot.DOCK, DesktopSlot.APP)
 
     fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -161,10 +174,11 @@ internal object ThemeFormat {
     private fun widget(o: JSONObject, slot: DesktopSlot?, materials: Map<String, PanelMaterial>,
                        sidebar: Boolean = false): WidgetBox {
         val allowed = when (slot) {
-            DesktopSlot.APP, DesktopSlot.MUSIC -> fields + "collapseHandle"
+            DesktopSlot.APP -> fields + "collapseHandle"
+            DesktopSlot.MUSIC -> fields + setOf("collapseHandle", "coverSize", "contentAlign", "contentVertical")
             DesktopSlot.WEATHER -> fields + setOf("days", "icons")
             DesktopSlot.SPEED, DesktopSlot.COMPASS -> fields + "dial"
-            DesktopSlot.DOCK -> if (sidebar) fields - "font" + "buttonSize" else fields
+            DesktopSlot.DOCK -> if (sidebar) dockFields - "font" + setOf("gap", "alignment") else dockFields + "statusWidth"
             null -> fields - "font"
             else -> fields
         }
@@ -185,8 +199,19 @@ internal object ThemeFormat {
             o.number("border", 0..4, 1), o.color("day", Color(0xFFF4F8FF), true),
             o.color("night", Color(0xFF101926), false), o.number("font", 70..150, 100), handle, days, o.flag("icons", false), gtDial,
             if (o.has("portraitBox")) o.rect("portraitBox") else null, material,
-            o.number("buttonSize", 48..88, 60))
+            o.number("buttonSize", 48..88, 60),
+            DockOptions(o.number("gap", 0..96, 0),
+                o.choice("alignment", "start", "center", "end", "evenly"),
+                if (o.has("iconSpacing")) o.number("iconSpacing", 0..36) else null,
+                if (o.has("iconRadius")) o.number("iconRadius", 0..36) else null,
+                o.flag("iconFrame", true), o.choice("iconFit", "crop", "fit"),
+                o.number("statusWidth", 0..320, 0)),
+            CoverLayout(o.number("coverSize", 0..160, 0), o.choice("contentAlign", "start", "center"),
+                o.choice("contentVertical", "center", "top", "bottom")))
     }
+
+    private fun JSONObject.choice(key: String, default: String, vararg alternatives: String) =
+        if (!has(key)) default else text(key, 16).also { require(it == default || it in alternatives) }
 
     private fun illustrations(o: JSONObject, widgets: Map<DesktopSlot, WidgetBox>,
         materials: Map<String, PanelMaterial>): List<ThemeIllustration> {

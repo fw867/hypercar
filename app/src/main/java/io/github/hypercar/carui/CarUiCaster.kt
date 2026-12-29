@@ -87,6 +87,23 @@ object CarUiCaster {
 
     val currentDisplayId: Int get() = displayId
 
+    /** One explicit phone action. No frame listener or readback during normal projection. */
+    internal suspend fun saveScreenshot(context: Context): Boolean = withContext(Dispatchers.IO) {
+        val page = MapController.touchPageStamp()
+        val request = MapController.stablePageRequest(page) ?: return@withContext false
+        fun source() = if (page.map) MapController.fullscreenEncoder else caster
+        val encoder = source() ?: return@withContext false
+        val binding = encoder.videoBinding
+        val surface = encoder.encoderSurface ?: return@withContext false
+        val receiver = CarReceiverUi.state.value.session
+        fun current() = running && encoder.isRunning && source() === encoder &&
+            MapController.stablePageRequest(page) === request && encoder.videoBinding === binding &&
+            encoder.encoderSurface === surface && surface.isValid && !MapController.mapPausedForLock &&
+            CarReceiverUi.state.value.let { it.session == receiver && it.screenOwned != false }
+        if (!current()) return@withContext false
+        saveCarFrame(context.contentResolver, surface, width, height, main, ::current)
+    }
+
     internal fun followMapDisplay(output: MapPreview.ProjectionOutput) {
         val home = privateHome as? DirectCarHome ?: return
         val display = output.display

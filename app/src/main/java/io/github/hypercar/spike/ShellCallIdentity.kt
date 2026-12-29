@@ -402,10 +402,11 @@ internal class ShellCallIdentity(
 
     fun currentBridgeIdentity(): CallAudioBridgeIdentity? {
         val lease = current(allowFallback = true) ?: return null
-        return synchronized(stateLock) {
-            if (freshSampleLocked(elapsed())?.identity != lease) return@synchronized null
-            retryKey?.let { CallAudioBridgeIdentity(lease, it) }
-        }
+        return retryKeyFor(lease)?.let { CallAudioBridgeIdentity(lease, it) }
+    }
+
+    fun retryKeyFor(lease: String): String? = synchronized(stateLock) {
+        if (freshSampleLocked(elapsed())?.identity == lease) retryKey else null
     }
 
     private fun confirmFallbackLocked(callId: String, observedAt: Long): Boolean {

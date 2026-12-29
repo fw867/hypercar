@@ -30,6 +30,23 @@ class RouteGuidanceSessionTest {
         }
     }
 
+    @Test fun ccncRoundsOnlyTheKilometerLabelLeavingRawMetersAndUnitsIntact() {
+        fun status(ccnc: Boolean, meters: Long) = fields(RouteGuidanceSession(ccnc = ccnc) {}
+            .also { it.handle(start(42)) }
+            .updates(0, true, cue.copy(remainingDistanceMeters = meters, distanceMeters = 1234))
+            .single { it.messageId == 0x5201 })
+        for ((meters, expected) in listOf(4791L to "4.8", 4750L to "4.8", 4749L to "4.7",
+            1000L to "1", 999L to "999")) {
+            val trip = status(true, meters)
+            assertArrayEquals(Iap2Csm.u32Bytes(meters), trip[7])
+            assertEquals(expected, trip.getValue(8).dropLast(1).toByteArray().decodeToString())
+            assertArrayEquals(if (meters >= 1000) byteArrayOf(0) else byteArrayOf(2), trip[9])
+            assertArrayEquals(Iap2Csm.u32Bytes(1234), trip[10])
+            assertEquals("1.2", trip.getValue(11).dropLast(1).toByteArray().decodeToString())
+        }
+        assertEquals("4.791", status(false, 4791).getValue(8).dropLast(1).toByteArray().decodeToString())
+    }
+
     @Test fun ccncUsesRoadBesideTurnArrowAndPreservesUnsignedTripDistance() {
         val turn = cue.copy(instruction = "右转 御窑路", nextRoad = "御窑路",
             generatedTurnLabel = R.string.car_turn_right, remainingDistanceMeters = 136000L)

@@ -265,13 +265,19 @@ object HyperCarRepo {
             sessionLive.get() && RustCoreBridge.nativeRequestAudioOwnership()
         }
 
-    internal fun notifyMediaPlayback(owner: Long, playing: Boolean) = engineCallbacks.notifyMediaPlayback(owner) {
-        sessionLive.get() && RustCoreBridge.nativeNotifyMediaPlayback(playing)
+    internal fun notifyMediaPlayback(owner: Long, playing: Boolean, stopped: Boolean, player: Long) =
+        engineCallbacks.notifyMediaPlayback(owner) {
+            sessionLive.get() && RustCoreBridge.nativeNotifyMediaPlayback(playing, stopped, player)
+        }
+
+    internal fun notifyTrackSkip(owner: Long, dispatchedNanos: Long) = engineCallbacks.notifyMediaPlayback(owner) {
+        sessionLive.get() && RustCoreBridge.nativeNotifyTrackSkip(dispatchedNanos)
     }
 
-    internal fun notifyMediaBoundary(owner: Long) = engineCallbacks.notifyMediaPlayback(owner) {
-        sessionLive.get() && RustCoreBridge.nativeNotifyMediaBoundary()
-    }
+    internal fun notifyMediaBoundary(owner: Long, trackChanged: Boolean, player: Long, restart: Boolean) =
+        engineCallbacks.notifyMediaPlayback(owner) {
+            sessionLive.get() && RustCoreBridge.nativeNotifyMediaBoundary(trackChanged, player, restart)
+        }
 
     private suspend fun startNativeForSession(
         fd: Int, sockets: SessionSocketLease<Network>, attempt: Long, activation: ProactiveActivation,
@@ -414,6 +420,14 @@ object HyperCarRepo {
                     override fun onPipeline(json: String) = rustListener.acceptPipeline(json, bmwHandoff)
                     override fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) {
                         audioOrigin.forward(mediaLog, line, eventWallMs)
+                    }
+
+                    override fun prepareBmwPhoneKey(usage: Int, receivedMs: Long): Runnable? {
+                        val keys = bmwPhoneKeys ?: return null
+                        return keys.prepare(usage, receivedMs) {
+                            bmwPhoneKeys === keys && connectionAttemptId == attempt && sessionSockets === sockets &&
+                                engineCallbacks.isCurrent(callbackOwner)
+                        }
                     }
 
                     override fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? {
@@ -848,6 +862,11 @@ object HyperCarRepo {
         private set
     @Volatile private var sessionCallAudioEnabled = false
     @Volatile private var sessionSelfCallAudio = false
+    @Volatile private var bmwPhoneKeys: io.github.hypercar.carui.BmwPhoneKeys? = null
+    @Volatile private var carPlusWechat = false
+    internal fun wechatEnabled() = sessionLive.get() && (sessionSelfCallAudio || carPlusWechat)
+    private fun bmwPhoneKeysEnabled() = sessionLive.get() && CarLifeSourcePolicy.bmwPhoneKeys(
+        sessionCarSource, carWithEntries.provider(connectionAttemptId), sessionProfile?.id, sessionCallAudioEnabled)
     internal fun selfCallsEnabled() = sessionLive.get() && sessionSelfCallAudio
     private val sessionCarLifeMode: Boolean get() = CarLifeSourcePolicy.isGateway(sessionCarSource)
     private val sessionSystemCarLife: Boolean get() = sessionCarSource == "system_carlife"
@@ -986,8 +1005,19 @@ object HyperCarRepo {
             }
             scope.launch {
                 projectionOwner.collectLatest { owner ->
-                    if (owner != null && sessionCarSource == "car_ui") {
-                        io.github.hypercar.carui.WechatCalls.observe(app)
+                    if (owner == null || !bmwPhoneKeysEnabled()) return@collectLatest
+                    val attempt = connectionAttemptId
+                    val keys = io.github.hypercar.carui.BmwPhoneKeys(app, carPlusWechat) {
+                        projectionOwner.value == owner && connectionAttemptId == attempt && bmwPhoneKeysEnabled()
+                    }
+                    bmwPhoneKeys = keys
+                    try { keys.observe() } finally { bmwPhoneKeys = null }
+                }
+            }
+            scope.launch {
+                projectionOwner.collectLatest { owner ->
+                    if (owner != null && (sessionCarSource == "car_ui" || carPlusWechat && bmwPhoneKeysEnabled())) {
+                        io.github.hypercar.carui.WechatCalls.observe(app, carPlus = sessionCarSource == "carwith")
                     }
                 }
             }
@@ -1807,6 +1837,8 @@ object HyperCarRepo {
         sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, selfCalls, callShellReady)
         sessionCallAudioEnabled = sessionSelfCallAudio ||
             CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, systemCalls, callShellReady, carWithProvider, carPlusCalls, xiaomiCalls)
+        carPlusWechat = CarLifeSourcePolicy.carPlusWechat(sessionCarSource, carWithProvider, android.os.Build.VERSION.SDK_INT,
+            sessionCallAudioEnabled, callShellReady, SettingsStore.carPlusWechat(profile.id))
         hudSessionEnabled = true
         io.github.hypercar.navigation.NavigationSources.clear()
         sessionIdentity = null
@@ -4985,7 +5017,7 @@ object HyperCarRepo {
                         // Check only before opening. A matching report after connect confirms the existing socket.
                         p.id == HeadUnitProfiles.CHERY_H3_ID && selectedInvite != null -> { _ ->
                             val failed = legacyWifiDiscovery.attemptedPortRedial(network, pairingCarSelection)
-                            if (failed != null && sameControlAddress(selectedInvite.host, failed.route.host) &&
+                            if (failed != null && failed.matchesPeer(selectedInvite.host) &&
                                 failed.acceptsFresh(endpoints.handoffReport(failed.route, null))) throw AirplayEndpointChanged()
                         }
                         else -> null
@@ -4999,7 +5031,8 @@ object HyperCarRepo {
                         fun consume() {
                             redial.ctrlBoundary?.let(advertiser::retireRedialBatch)
                             advertiser.discardRedialAcks(redial.cacheAcks)
-                            endpoints.consumeCacheReports(used, redial.route, lateAirplayEndpoint)
+                            endpoints.consumeCacheReports(used, redial.route, lateAirplayEndpoint,
+                                if (cheryDiscovery != null && redial.route.dualStack != null) redial::matchesPeer else null)
                         }
                         if (cheryDiscovery == null) return consume()
                         synchronized(advertiser) {
@@ -5044,7 +5077,10 @@ object HyperCarRepo {
                             (listOf(apHost) + candidateHosts).distinct().flatMap { address ->
                                 val verifiedNetwork = endpoint.verifiedAirplayNetworkHandle.takeIf { mdnsEndpoint == null }
                                 candidatePorts.map { port ->
-                                    val proof = dualStack?.takeIf { it.ipv4 == address && it.port == port && !cachedRoute }
+                                    val proof = dualStack?.takeIf { it.dialHost == address && it.port == port && !cachedRoute }
+                                        ?: candidate.portRedial?.route?.takeIf { cheryDiscovery != null &&
+                                            it.host == address && it.port == port && it.sourceGeneration === endpoint.sourceGeneration
+                                        }?.dualStack
                                     AirplayTarget(address, port, verifiedNetwork ?: proof?.network, endpoint.sourceGeneration, proof)
                                 }
                             }, advertiser, selectedInvite, cachedRoute,
@@ -5148,7 +5184,8 @@ object HyperCarRepo {
                                 val invite = routeInvitation()
                                 val snapshot = if (cheryDiscovery != null)
                                     endpoints.handoffReport(current, lateAirplayEndpoint.get()) else lateAirplayEndpoint.get()
-                                val report = lateAirplayTarget(context, sockets.network, snapshot, invite?.host, preferredRoute = current)
+                                val report = lateAirplayTarget(context, sockets.network, snapshot, invite?.host,
+                                    preferredRoute = current, chery = cheryDiscovery != null)
                                 val confirmed = if (!cachedRoute && audiDiscovery.cached.dialed)
                                     audiDiscovery.cached.confirmHandoff(current, invite?.host, report)
                                 else current.confirmAirplayHandoff(invite?.host, report)
@@ -7612,14 +7649,15 @@ object HyperCarRepo {
             }
     }
 
-    private fun verifyDualStackService(context: Context, network: Network, service: AirplayServiceProbe.Endpoint): DualStackAirplayService? {
+    private fun verifyDualStackService(context: Context, network: Network, service: AirplayServiceProbe.Endpoint,
+                                       chery: Boolean = false): DualStackAirplayService? {
         if (service.dualStackAddresses.isEmpty() || boundNetwork != network || wifiLosses.observedNetworkLoss(network)) return null
         val cm = context.getSystemService(ConnectivityManager::class.java)
         val caps = cm?.getNetworkCapabilities(network) ?: return null
         if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
         val link = cm.getLinkProperties(network) ?: return null
         val retired = retiredSsidAirplayAddresses.get()
-        return DualStackAirplayService.verified(service, network.networkHandle) {
+        return DualStackAirplayService.verified(service, network.networkHandle, chery) {
             it.substringBefore('%') !in retired && onAirplayLink(link, it)
         }
     }
@@ -7678,9 +7716,9 @@ object HyperCarRepo {
             if (fromCache) {
                 if (wifiLosses.observedNetworkLoss(network) || !cachedHotspotMatchesTarget()) return false
             } else if (discoveryCurrent?.invoke() != true) return false
-            if (invite != null && !sameControlAddress(invite.host, route.host)) return false
+            if (invite != null && !replacement.matchesPeer(invite.host)) return false
             return replacement.confirms(lateAirplayTarget(context, network, snapshot, invite?.host,
-                preferredRoute = route))
+                preferredRoute = route, chery = cheryDiscovery != null))
         }
         fun admit(target: AirplayTarget): Boolean {
             if (cheryDiscovery == null) return synchronized(advertiser) {
@@ -7697,10 +7735,10 @@ object HyperCarRepo {
                     userDisconnectRequested || projectionTargetEpoch.captureCarSelection() != selection ||
                     bindingCurrent?.invoke() != true || !replacement.confirms(target) ||
                     cheryDiscovery.committedFor(network, target) == null ||
-                    (invite != null && !sameControlAddress(invite.host, route.host))) return@admitVerifiedRedial false
+                    (invite != null && !replacement.matchesPeer(invite.host))) return@admitVerifiedRedial false
                 fun start() = replacement.beginAuthenticated(losses, invite, used,
-                    advertiser.acknowledgedForRedial(network, target.host),
-                    advertiser.redialBoundary(network, target.host))
+                    advertiser.acknowledgedForRedial(network, replacement::matchesPeer),
+                    advertiser.redialBoundary(network, replacement::matchesPeer))
                 if (previous == null) start() else discovery.admitSuccessor(previous, replacement, used, ::start)
             }
         }
@@ -7709,7 +7747,7 @@ object HyperCarRepo {
         val redirected = base.copy(airPlayPort = route.port, ipAddresses = listOf(route.host), gateway = null,
             sourceGeneration = route.sourceGeneration)
         if (previous != null) log("CHERY-MDNS: 收到新的同端口 0x4301，合并本轮 ctrl 邀请，仅连接一次 port=${route.port}")
-        else log("ENDPOINT: 交接前收到同地址的新端口 ${route.port}，已关闭旧连接，本轮只拨一次新端口 cache=$fromCache")
+        else log("ENDPOINT: 交接前收到同一车机的新端口 ${route.port}，已关闭旧连接，本轮只拨一次新端口 cache=$fromCache")
         return SelectedEndpoint(redirected, discoveryNetwork = network, discoveryCurrent = { current(routeInvitation()) },
             verifiedReceiver = when {
                 fromCache -> null
@@ -7720,9 +7758,9 @@ object HyperCarRepo {
     }
 
     private fun lateAirplayTarget(context: Context, network: Network, endpoint: CarPlayEndpoint?, invitedHost: String?,
-                                  preferredRoute: AirplayTarget? = null): AirplayTarget? {
+                                  preferredRoute: AirplayTarget? = null, chery: Boolean = false): AirplayTarget? {
         val verified = endpoint?.let { verifyBoundAirplayEndpoint(context, it, network) } ?: return null
-        return verified.reportedAirplayTarget(network.networkHandle, invitedHost, preferredRoute)
+        return verified.reportedAirplayTarget(network.networkHandle, invitedHost, preferredRoute, chery)
     }
 
     private fun sameControlAddress(first: String, second: String): Boolean =
@@ -8264,9 +8302,13 @@ object HyperCarRepo {
                         fun current() = sessionLive.get() && engineCallbacks.isCurrent(callbackOwner) &&
                             connectionAttemptId == attempt && sessionSockets === sockets &&
                             receiver.equals(sessionReceiverMac, ignoreCase = true)
-                        val wechat = if (sessionSelfCallAudio && current()) WechatCallOffers.arm(token, ::current) else null
+                        val watchCarPlus = carPlusWechat && sessionCarSource == "carwith" &&
+                            carWithEntries.provider(attempt) == CarWithSourceProvider.Oppo
+                        val wechat = if ((sessionSelfCallAudio || watchCarPlus) && current())
+                            WechatCallOffers.arm(token, watchCarPlus, ::current) else null
                         try {
                             CarWithCallAudio.monitor(context, token, rate, ::current, receiver, muteCompat = true,
+                                watchWechat = wechat != null && watchCarPlus,
                                 onOfferLink = { offer, call, knownHfpReturn -> hfpTrace?.linkOffer(token, offer, call, knownHfpReturn) }) { line ->
                                 hfpTrace?.bridgeLine(line, token)
                                 log(line)
@@ -8711,6 +8753,14 @@ object HyperCarRepo {
     }
 
     /** Fallback for iAP2 AcceptCall/EndCall when Android InCallService is unbound (e.g. CarWith or notification calls). */
+    internal fun handleBmwCallCommand(command: io.github.hypercar.iap2.Iap2CallCommand, receivedMs: Long,
+                                      current: () -> Boolean): Boolean {
+        val keys = bmwPhoneKeys ?: return false
+        val key = keys.prepare(0, receivedMs, command) { bmwPhoneKeys === keys && current() } ?: return false
+        key.run()
+        return true
+    }
+
     internal fun onIap2CallCommandFallback(
         context: Context,
         command: io.github.hypercar.iap2.Iap2CallCommand,
@@ -8828,13 +8878,15 @@ object HyperCarRepo {
         if (!discovery.ready(window, SystemClock.elapsedRealtime()) || !current()) return null
 
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
-        fun hotspotHosts(): Set<String> {
-            val link = cm.getLinkProperties(network) ?: return emptySet()
+        val initialLink = cm.getLinkProperties(network) ?: return null
+        fun hotspotHosts(link: android.net.LinkProperties? = cm.getLinkProperties(network)): Set<String> {
+            if (link == null || window.chery &&
+                (initialLink.interfaceName.isNullOrBlank() || link.interfaceName != initialLink.interfaceName)) return emptySet()
             val gateways = link.routes.filter { it.isDefaultRoute && it.hasGateway() }.mapNotNull { it.gateway }
             return (gateways + listOfNotNull(link.dhcpServerAddress)).filterNot { it.isAnyLocalAddress }
                 .mapNotNull { it.hostAddress }.toSet()
         }
-        val hosts = hotspotHosts()
+        val hosts = hotspotHosts(initialLink)
         if (hosts.isEmpty()) return null
         val brand = if (profile == HeadUnitProfiles.CHERY_H3_ID) "CHERY" else "AUDI"
         val tag = "$brand-MDNS: attempt=$attempt network=#$network source=${if (live == null) "paired_cache" else "live"}"
@@ -8842,7 +8894,8 @@ object HyperCarRepo {
         var interrupted = false
         fun keepSearching() = current().also { if (!it) interrupted = true }
         val service = AirplayServiceProbe(context, ::log).browse(network, strictNetwork = true,
-            startQuery = ::keepSearching, continueQuery = ::keepSearching, preserveDirectIpv4 = true) {
+            startQuery = ::keepSearching, continueQuery = ::keepSearching, preserveDirectIpv4 = true,
+            verifyByFamily = window.chery) {
             window.endpoint(it, hosts) != null && matchesAirplayService(it)
         }
         if (interrupted) return null
@@ -8856,6 +8909,9 @@ object HyperCarRepo {
             log("$tag 未核实车机自报端点，保留监听，等待 0x4301 或 ctrl 邀请")
             return null
         }
+        if (window.chery && ':' !in service.host && service.srvResponder?.contains(':') == true) {
+            log("$tag 已核实车机双栈重复应答，保留本轮 IPv4 热点自报端点 port=${service.port}")
+        }
         fun routeCurrent() = window.endpoint(service, hotspotHosts()) != null && current()
         fun admit(target: AirplayTarget): Boolean {
             // A slow LinkProperties query must not block ctrl ACK admission or 0x4301 publication.
@@ -8863,7 +8919,8 @@ object HyperCarRepo {
                 target.verifiedNetworkHandle != network.networkHandle || !routeCurrent()) return false
             return synchronized(advertiser) {
                 synchronized(iap2EndpointChanges) {
-                    bindingCurrent() && discovery.admit(window, SystemClock.elapsedRealtime(), losses, ::pending)
+                    bindingCurrent() && discovery.admit(window, SystemClock.elapsedRealtime(), losses,
+                        service.proofExpiresAtMs, ::pending)
                 }
             }
         }
@@ -8871,7 +8928,7 @@ object HyperCarRepo {
         log("$tag 已核实车机自报端点 ${service.host}:${service.port}，仅尝试一次")
         awaitingCarInvitation = false
         return SelectedEndpoint(verified, discoveryNetwork = network, discoveryCurrent = ::routeCurrent,
-            dualStack = verifyDualStackService(context, network, service), verifiedReceiver = receiver,
+            dualStack = verifyDualStackService(context, network, service, window.chery), verifiedReceiver = receiver,
             admitDiscoveryDial = ::admit, singleDiscoveryDial = true, discoveryBindingCurrent = ::bindingCurrent)
     }
 
@@ -9847,7 +9904,7 @@ object HyperCarRepo {
             val selected = checkNotNull(usable)
             if (chery) {
                 val previous = legacyWifiDiscovery.attemptedPortRedial(boundNetwork, discoveryTarget)
-                if (previous != null && selected.ipAddresses.any { sameControlAddress(it, previous.route.host) }) {
+                if (previous != null && selected.ipAddresses.any(previous::matchesPeer)) {
                     val network = previous.network
                     val route = previous.route
                     val window = audiDiscovery.cached.committedFor(network, route)

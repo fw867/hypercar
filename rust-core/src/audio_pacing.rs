@@ -19,15 +19,21 @@ pub(crate) struct DroppedFrames {
     pub voice_overflow: u64,
 }
 
-/// Arrival time of each batch of stereo frames produced by the resampler. Between
-/// media pushes the mixer can only consume the FIFO head or clear the entire queue.
+/// Provenance of the stereo frames in the mixer FIFO, including TTS on a MEDIA socket.
 #[derive(Default)]
 pub(crate) struct MediaQueueTrace {
     batches: VecDeque<MediaBatch>,
     frames: usize,
+    prompt_frames: usize,
     previous_input: Option<InputTime>,
+    // A fragmented input can leave resampler bytes without producing a batch.
+    partial_music_input: Option<InputTime>,
+    last_mixed_music: Option<InputTime>,
     splice_pending: bool,
     splice_remaining: usize,
+    // Advances only on music samples. A gap, a new INIT or a silent RTP tick
+    // must not consume a track fade that hasn't reached the mixer yet.
+    track_position: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -38,10 +44,17 @@ impl InputTime {
         crate::timing::monotonic_at(self.arrival) >= since_ns
             && self.capture_nanos.is_none_or(|capture| capture >= since_ns)
     }
+
+    fn started_since(self, since: Instant) -> bool {
+        self.arrival >= since &&
+            self.capture_nanos.is_none_or(|stamp| stamp >= crate::timing::monotonic_at(since))
+    }
 }
 
 struct MediaBatch {
     arrival: Instant,
+    // None denotes TTS_DATA on the gateway's MEDIA socket.
+    music_started: Option<Instant>,
     capture_nanos: Option<u64>,
     remaining: usize,
     consumed: usize,
@@ -50,17 +63,146 @@ struct MediaBatch {
     splice_before: bool,
 }
 
+// Check the socket read, the oldest sample carried through resampling and
+// (when present) the capture timestamp. Gateway PCM needs no clock conversion.
+fn music_since(since: Instant) -> impl FnMut(&MediaBatch) -> bool {
+    let mut capture_cut = None;
+    move |batch| batch.music_started.is_some_and(|started| started >= since)
+        && batch.oldest_input >= since
+        && batch.capture_nanos.is_none_or(|stamp|
+            stamp >= *capture_cut.get_or_insert_with(|| crate::timing::monotonic_at(since)))
+}
+
 impl MediaQueueTrace {
     pub fn clear(&mut self) {
+        self.clear_queue();
+        self.clear_resampler_history();
+        self.last_mixed_music = None;
+    }
+
+    fn clear_queue(&mut self) {
         self.batches.clear();
         self.frames = 0;
-        self.previous_input = None;
+        self.prompt_frames = 0;
         self.splice_pending = false;
         self.splice_remaining = 0;
+        self.track_position = None;
+    }
+
+    pub fn has_prompt(&self) -> bool { self.prompt_frames != 0 }
+
+    #[cfg(test)]
+    fn contains_music_since(&self, since: Instant) -> bool {
+        self.music_in_next(since, usize::MAX)
+    }
+
+    // A late player callback is common. Do not cut on receipt of the first
+    // post-key read while a full tick of older audio is still ahead of it.
+    pub fn music_in_next(&self, since: Instant, mut frames: usize) -> bool {
+        let mut fresh = music_since(since);
+        for batch in &self.batches {
+            if frames == 0 { break; }
+            if fresh(batch) { return true; }
+            frames = frames.saturating_sub(batch.remaining);
+        }
+        false
+    }
+
+    pub fn mixed_music_since(&self, since: Instant) -> bool {
+        self.last_mixed_music.is_some_and(|input| input.started_since(since))
+    }
+
+    pub fn ends_before(&self, since: Instant) -> bool {
+        self.partial_music_input.is_some_and(|input| !input.started_since(since)) ||
+            self.batches.back().is_some_and(|batch| batch.music_started.is_some() && !music_since(since)(batch))
+    }
+
+    pub fn fresh_partial_since(&self, since: Instant) -> bool {
+        self.partial_music_input.is_some_and(|input| input.started_since(since))
+    }
+
+    // Only samples queued before the accepted command are known to belong to
+    // the old song. Never mute future PCM while waiting for Android metadata.
+    pub fn fade_track_tail(&self, media: &mut VecDeque<i16>, at: Instant, rate: u32) -> usize {
+        // Fade the last run of old music, never a prompt at or across its tail.
+        let (mut offset, mut run, mut end, mut count) = (0, 0, 0, 0);
+        for batch in self.batches.iter().take_while(|batch| batch.arrival < at) {
+            offset += batch.remaining;
+            if batch.music_started.is_none() {
+                run = 0;
+            } else {
+                run += batch.remaining;
+                end = offset;
+                count = run.min(media_fade_frames(rate) as usize);
+            }
+        }
+        if end > media.len() / 2 { return 0; }
+        for i in 0..count {
+            let gain = media_fade_gain(i, count.saturating_sub(1).max(1));
+            let offset = (end - 1 - i) * 2;
+            for lane in [offset, offset + 1] {
+                media[lane] = (media[lane] as f32 * gain).round() as i16;
+            }
+        }
+        count
+    }
+
+    // A new song can already be in the FIFO by the time its metadata arrives.
+    // Retain all verified new PCM, even when an older read completes later.
+    pub fn begin_track(&mut self, media: &mut VecDeque<i16>, since: Instant) -> usize {
+        let keep = self.retain_since(media, since);
+        self.track_position = Some(0);
+        keep
+    }
+
+    pub fn retain_since(&mut self, media: &mut VecDeque<i16>, since: Instant) -> usize {
+        self.remove_front(self.frames.saturating_sub(media.len() / 2), None);
+        let mut fresh = music_since(since);
+        if self.ends_before(since) && !self.fresh_partial_since(since) { self.clear_resampler_history(); }
+        self.remove_music(media, |batch| batch.music_started.is_some() && !fresh(batch))
+    }
+
+    pub fn pause_music(&mut self, media: &mut VecDeque<i16>) {
+        self.remove_front(self.frames.saturating_sub(media.len() / 2), None);
+        self.remove_music(media, |batch| batch.music_started.is_some());
+        self.clear_resampler_history();
+        self.last_mixed_music = None;
+        self.splice_pending = false;
+    }
+
+    fn remove_music(&mut self, media: &mut VecDeque<i16>, mut stale: impl FnMut(&MediaBatch) -> bool) -> usize {
+        let prefix = self.batches.iter().take_while(|batch| stale(batch)).map(|batch| batch.remaining).sum::<usize>();
+        if prefix == self.frames {
+            media.clear();
+            // The converter and the last submitted packet outlive the FIFO.
+            self.clear_queue();
+            return 0;
+        }
+        // In-order music needs only a prefix drain. Compact samples only when
+        // prompts or delayed packets actually split the stale part of the queue.
+        if prefix != 0 {
+            media.drain(..2 * prefix);
+            self.remove_front(prefix, None);
+        }
+        if self.batches.iter().skip(1).any(&mut stale) {
+            let mut keep_samples = self.batches.iter_mut().flat_map(|batch| {
+                let samples = batch.remaining * 2;
+                let keep = !stale(batch);
+                if !keep { batch.remaining = 0; }
+                std::iter::repeat_n(keep, samples)
+            });
+            media.retain(|_| keep_samples.next().unwrap_or(false));
+            self.batches.retain(|batch| batch.remaining != 0);
+            self.frames = media.len() / 2;
+        }
+        self.splice_remaining = 0;
+        self.track_position = None;
+        self.frames
     }
 
     pub fn clear_resampler_history(&mut self) {
         self.previous_input = None;
+        self.partial_music_input = None;
     }
 
     pub fn retire_unqueued_splice(&mut self) {
@@ -95,11 +237,23 @@ impl MediaQueueTrace {
         media.retain(|_| keep_samples.next().unwrap_or(true));
         self.batches.retain(|batch| batch.remaining != 0);
         self.frames -= discarded;
+        if discarded != 0 && self.has_prompt() {
+            self.prompt_frames = self.batches.iter().filter(|batch| batch.music_started.is_none())
+                .map(|batch| batch.remaining).sum();
+        }
         self.splice_pending |= splice;
         discarded
     }
 
-    pub fn take_splice_gains(&mut self, mut gains: &mut [f32], rate: u32) {
+    #[cfg(test)]
+    pub fn take_splice_gains(&mut self, gains: &mut [f32], rate: u32) {
+        self.take_mix_gains(gains, rate, None);
+    }
+
+    pub fn take_mix_gains(&mut self, mut gains: &mut [f32], rate: u32,
+        mut gateway: Option<(&VecDeque<i16>, &mut Vec<std::ops::Range<usize>>)>) -> bool {
+        let mut offset = 0;
+        let mut prompt = false;
         gains.fill(1.0);
         let fade_frames = media_fade_frames(rate) as usize;
         while !gains.is_empty() {
@@ -110,9 +264,31 @@ impl MediaQueueTrace {
                 *gain = media_fade_gain(fade_frames - self.splice_remaining, fade_frames);
                 self.splice_remaining -= 1;
             }
+            if let Some(started) = batch.music_started {
+                self.last_mixed_music = Some(InputTime {
+                    arrival: started.min(batch.oldest_input), capture_nanos: batch.capture_nanos,
+                });
+                if let Some(position) = self.track_position {
+                    let total = rate as usize * TRACK_FADE_MS / 1000;
+                    let n = frames.min(total.saturating_sub(position));
+                    for (i, gain) in gains[..n].iter_mut().enumerate() {
+                        *gain = (*gain).min(media_fade_gain(position + i, total));
+                    }
+                    self.track_position = (position + n < total).then_some(position + n);
+                }
+            } else if let Some((samples, spans)) = &mut gateway {
+                // Only this TTS_DATA span counts. Adjacent music in the same
+                // tick must not turn a silent gateway prompt into speech.
+                if samples.range(offset..offset + frames * 2).any(|&sample| sample != 0) {
+                    prompt = true;
+                    spans.push(offset / 2..offset / 2 + frames);
+                }
+            }
+            offset += frames * 2;
             self.remove_front(frames, None);
             gains = &mut gains[frames..];
         }
+        prompt
     }
 
     pub fn discard_front(&mut self, count: usize, setup: Option<Instant>) -> usize {
@@ -147,6 +323,7 @@ impl MediaQueueTrace {
             removed_splice |= std::mem::take(&mut batch.splice_before);
             count -= n;
             self.frames -= n;
+            if batch.music_started.is_none() { self.prompt_frames -= n; }
             batch.remaining -= n;
             batch.consumed += n;
             if batch.remaining == 0 { self.batches.pop_front(); }
@@ -157,24 +334,35 @@ impl MediaQueueTrace {
     #[cfg(test)]
     pub fn observe_push(&mut self, queued_before: usize, appended: usize, overflow: usize,
         arrival: Instant, setup: Option<Instant>, dropped: &mut DroppedFrames) {
-        let span = SourceSpan { first_frame: 0, frames: appended, oldest_input: arrival };
-        self.observe_timed_push(queued_before, &[span], appended, overflow, arrival, None, setup, dropped);
+        let span = SourceSpan { first_frame: 0, frames: appended, oldest_input: arrival, oldest_read: arrival };
+        self.observe_timed_push(queued_before, &[span], appended, overflow, arrival, Some(arrival), None, setup, dropped);
     }
 
     pub fn observe_timed_push(&mut self, queued_before: usize, spans: &[SourceSpan], converted: usize, overflow: usize,
-        arrival: Instant, capture_nanos: Option<u64>, setup: Option<Instant>, dropped: &mut DroppedFrames) {
+        arrival: Instant, music_started: Option<Instant>, capture_nanos: Option<u64>, setup: Option<Instant>, dropped: &mut DroppedFrames) {
         // Mirror prior playback/clears without counting them as overflow or touching PCM.
         debug_assert!(self.frames >= queued_before);
         self.remove_front(self.frames - queued_before, None);
         let mut retained_until = 0;
         for span in spans.iter().filter(|span| span.frames != 0) {
             let splice_before = std::mem::take(&mut self.splice_pending) || span.first_frame > retained_until;
-            self.batches.push_back(MediaBatch { arrival, capture_nanos, remaining: span.frames, consumed: span.first_frame,
+            let music_started = music_started.map(|read| read.min(span.oldest_read));
+            self.batches.push_back(MediaBatch { arrival, music_started, capture_nanos, remaining: span.frames, consumed: span.first_frame,
                 previous_input: self.previous_input, oldest_input: span.oldest_input, splice_before });
             self.frames += span.frames;
+            if music_started.is_none() { self.prompt_frames += span.frames; }
             retained_until = span.first_frame + span.frames;
         }
         self.splice_pending |= retained_until < converted;
+        if converted == 0 {
+            if let Some(started) = music_started {
+                let input = self.partial_music_input.get_or_insert(InputTime { arrival: started, capture_nanos });
+                input.arrival = input.arrival.min(started);
+                input.capture_nanos = input.capture_nanos.into_iter().chain(capture_nanos).min();
+            }
+        } else {
+            self.partial_music_input = None;
+        }
         // Resampling can carry an endpoint from the preceding source batch.
         // A push with no new output can still leave that endpoint buffered.
         if !spans.is_empty() || self.previous_input.is_none() {
@@ -1159,6 +1347,7 @@ pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
 // Time spent waiting for the mixer to accept a realtime media event.
 pub(crate) const REALTIME_MEDIA_INGRESS_MAX_AGE: Duration = Duration::from_millis(100);
 pub(crate) const MAX_RECOVERY_BLOCKS: usize = 8;
+pub(crate) const TRACK_FADE_MS: usize = 20;
 
 pub(crate) fn media_fade_frames(rate: u32) -> u32 {
     rate * 5 / 1000
@@ -1249,7 +1438,7 @@ mod tests {
     use super::*;
 
     fn input_span(frames: usize, arrival: Instant) -> [SourceSpan; 1] {
-        [SourceSpan { first_frame: 0, frames, oldest_input: arrival }]
+        [SourceSpan { first_frame: 0, frames, oldest_input: arrival, oldest_read: arrival }]
     }
 
     #[test]
@@ -1275,6 +1464,240 @@ mod tests {
         fifo.take_splice_gains(&mut gains, 48_000);
         assert_eq!(gains[0], media_fade_gain(121, 240));
         assert_eq!(gains[120], 1.0);
+    }
+
+    #[test]
+    fn skip_fades_only_the_queued_old_tail_and_keeps_new_audio_ahead_of_metadata() {
+        for rate in [44_100, 48_000] {
+            let mut fifo = MediaQueueTrace::default();
+            let mut drops = DroppedFrames::default();
+            let old = Instant::now();
+            let command = old + Duration::from_millis(10);
+            let fresh = command + Duration::from_millis(80);
+            let mut pcm = VecDeque::from([1000, -1000].repeat(352));
+            fifo.observe_push(0, 352, 0, old, None, &mut drops);
+            // A CarLife read that started before the command is still stale
+            // even though the socket finished reading it after the command.
+            pcm.extend([2100, -2100].repeat(64));
+            fifo.observe_timed_push(352, &input_span(64, fresh), 64, 0, fresh, Some(old), None, None, &mut drops);
+            pcm.extend([3200, -3200].repeat(1200));
+            fifo.observe_push(416, 1200, 0, fresh, None, &mut drops);
+            assert_eq!(fifo.fade_track_tail(&mut pcm, command, rate), media_fade_frames(rate) as usize);
+            assert_eq!((pcm[0], pcm[1], pcm[702], pcm[703]), (1000, -1000, 0, 0));
+            assert_eq!((pcm[704], pcm[705]), (2100, -2100));
+            assert_eq!(fifo.begin_track(&mut pcm, command), 1200);
+            assert_eq!(pcm, [3200, -3200].repeat(1200));
+            fifo.retire_unqueued_splice(); // MEDIA_INIT before the next mixer tick.
+            let mut gains = [0.0; 1200];
+            for tick in gains.chunks_mut(352) { fifo.take_splice_gains(tick, rate); }
+            let fade = rate as usize / 50;
+            assert_eq!(gains[0], 0.0);
+            assert!(gains[120] > 0.0);
+            assert_eq!(gains[fade / 2], 0.5);
+            assert!(gains[fade..].iter().all(|&g| g == 1.0));
+        }
+    }
+
+    #[test]
+    fn delayed_music_cannot_erase_a_new_head_or_fade_interleaved_gateway_prompts() {
+        let mut trace = MediaQueueTrace::default();
+        let mut pcm = VecDeque::new();
+        let mut drops = DroppedFrames::default();
+        let old = Instant::now();
+        let key = old + Duration::from_millis(10);
+        let fresh = key + Duration::from_millis(20);
+        // A delayed old read can also be the final batch at the time of confirmation.
+        for (arrival, music, sample, frames) in [
+            (old, Some(old), 100i16, 8), (old, None, 700, 3),
+            (fresh, Some(key), 200, 480), (fresh, Some(old), 101, 2),
+            (fresh, None, 800, 1), (fresh, Some(fresh), 300, 481), (fresh, Some(old), 102, 1),
+        ] {
+            trace.observe_timed_push(pcm.len() / 2, &input_span(frames, arrival), frames, 0,
+                arrival, music, None, None, &mut drops);
+            pcm.extend([sample, -sample].repeat(frames));
+        }
+        assert!(trace.has_prompt());
+        assert!(trace.contains_music_since(key));
+        assert!(!trace.mixed_music_since(key));
+        assert!(trace.ends_before(key));
+        assert_eq!(trace.fade_track_tail(&mut pcm, key, 48_000), 8);
+        assert_eq!((pcm[14], pcm[15], pcm[16], pcm[17]), (0, 0, 700, -700));
+        assert_eq!(trace.begin_track(&mut pcm, key), 965);
+        assert_eq!(pcm, [[700, -700].repeat(3), [200, -200].repeat(480),
+            [800, -800].repeat(1), [300, -300].repeat(481)].concat());
+        assert!(!trace.mixed_music_since(key));
+        assert!(!trace.ends_before(key));
+        let mut prompt = [0.0; 3];
+        trace.take_splice_gains(&mut prompt, 48_000);
+        assert_eq!(prompt, [1.0; 3]);
+        assert!(!trace.mixed_music_since(key));
+        assert!(trace.has_prompt());
+        let mut gains = [0.0; 962];
+        trace.take_splice_gains(&mut gains, 48_000);
+        assert_eq!((gains[0], gains[480], gains[481], gains[961]), (0.0, 1.0, 0.5, 1.0));
+        assert!(!trace.has_prompt());
+        assert!(!trace.contains_music_since(key));
+        assert!(trace.mixed_music_since(key));
+        assert!(!trace.mixed_music_since(fresh + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn late_capture_and_carried_samples_are_checked_independently_of_delivery() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut pcm = VecDeque::new();
+        let mut converter = crate::audio_resample::PcmToStereo::default();
+        let mut drops = DroppedFrames::default();
+        let mut spans = Vec::new();
+        let old = Instant::now();
+        let key = old + Duration::from_millis(5);
+        let arrival = key + Duration::from_millis(15);
+        for (value, read) in [(-100i16, old), (300, key)] {
+            let before = pcm.len() / 2;
+            converter.push_timed(&value.to_le_bytes().repeat(2), 16_000, 1, 48_000, &mut pcm, arrival, read, &mut spans);
+            fifo.observe_timed_push(before, &spans, pcm.len() / 2 - before, 0,
+                arrival, Some(read), None, None, &mut drops);
+        }
+        fifo.observe_timed_push(pcm.len() / 2, &input_span(1, arrival), 1, 0,
+            arrival, Some(arrival), Some(1), None, &mut drops);
+        pcm.extend([-500, -500]);
+        assert!(fifo.contains_music_since(key));
+        assert!(fifo.ends_before(key));
+        assert_eq!(fifo.retain_since(&mut pcm, key), 4);
+        assert_eq!(pcm, [300; 8]);
+        assert!(fifo.contains_music_since(key));
+        assert!(!fifo.ends_before(key));
+        // A final half frame from an older read must retire the converter's
+        // remainder without sacrificing the already converted new music.
+        fifo.observe_timed_push(4, &[], 0, 0, arrival, Some(old), None, None, &mut drops);
+        assert!(fifo.ends_before(key));
+        assert_eq!(fifo.retain_since(&mut pcm, key), 4);
+        assert_eq!(pcm, [300; 8]);
+        assert!(!fifo.ends_before(key));
+    }
+
+    #[test]
+    fn empty_or_stale_fifo_keeps_submitted_music_and_a_fresh_fragment() {
+        let mut drops = DroppedFrames::default();
+        let old = Instant::now();
+        let key = old + Duration::from_millis(10);
+        for stale in [false, true] {
+            let mut trace = MediaQueueTrace::default();
+            trace.observe_push(0, 1, 0, key, None, &mut drops);
+            trace.take_splice_gains(&mut [0.0], 48_000);
+            let mut pcm = VecDeque::new();
+            if stale {
+                trace.observe_push(0, 1, 0, old, None, &mut drops);
+                pcm.extend([1, 1]);
+            }
+            trace.observe_timed_push(pcm.len() / 2, &[], 0, 0, key, Some(key), None, None, &mut drops);
+            assert_eq!(trace.retain_since(&mut pcm, key), 0);
+            assert!(trace.mixed_music_since(key));
+            assert!(trace.partial_music_input.is_some());
+            trace.retain_since(&mut pcm, key + Duration::from_millis(1));
+            assert!(trace.partial_music_input.is_none());
+        }
+    }
+
+    #[test]
+    fn same_socket_pause_only_retires_music_between_gateway_prompts() {
+        let mut trace = MediaQueueTrace::default();
+        let mut pcm = VecDeque::new();
+        let mut drops = DroppedFrames::default();
+        let at = Instant::now();
+        for (sample, music) in [(11, true), (700, false), (22, true), (800, false)] {
+            trace.observe_timed_push(pcm.len() / 2, &input_span(1, at), 1, 0,
+                at, music.then_some(at), None, None, &mut drops);
+            pcm.extend([sample, -sample]);
+        }
+        trace.pause_music(&mut pcm);
+        assert_eq!(pcm, [700, -700, 800, -800]);
+        assert!(trace.has_prompt());
+        trace.take_splice_gains(&mut [0.0; 2], 48_000);
+        assert!(!trace.has_prompt());
+        assert!(!trace.mixed_music_since(at));
+    }
+
+    #[test]
+    fn only_audible_gateway_prompt_samples_in_the_consumed_range_count() {
+        let mut drops = DroppedFrames::default();
+        let mut trace = MediaQueueTrace::default();
+        let at = Instant::now();
+        trace.observe_push(0, 1, 0, at, None, &mut drops);
+        trace.observe_timed_push(1, &input_span(2, at), 2, 0, at, None, None, None, &mut drops);
+        let mut pcm = VecDeque::from([100, 100, 0, 0, 0, 500]);
+        let mut spans = Vec::new();
+        assert!(!trace.take_mix_gains(&mut [0.0; 2], 48_000, Some((&pcm, &mut spans))));
+        assert!(spans.is_empty());
+        pcm.drain(..4);
+        assert!(trace.take_mix_gains(&mut [0.0], 48_000, Some((&pcm, &mut spans))));
+        assert_eq!(spans, vec![0..1]);
+        assert!(!trace.has_prompt());
+    }
+
+    #[test]
+    fn only_consumed_music_advances_the_track_cut_position() {
+        let mut trace = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let key = Instant::now();
+        let old = key - Duration::from_millis(10);
+        let fresh = key + Duration::from_millis(5);
+        let mut gain = [0.0];
+        for (read, oldest, capture, mixed) in [
+            (Some(old), fresh, None, false),
+            (Some(fresh), old, None, false),
+            (Some(fresh), fresh, Some(1), false),
+            (Some(fresh), fresh, None, true),
+            (None, fresh, None, true),
+        ] {
+            trace.observe_timed_push(0, &input_span(1, oldest), 1, 0, fresh, read, capture, None, &mut drops);
+            trace.take_splice_gains(&mut gain, 48_000);
+            assert_eq!(trace.mixed_music_since(key), mixed);
+        }
+        trace.take_splice_gains(&mut gain, 48_000); // an empty RTP tick
+        assert!(trace.mixed_music_since(key));
+        trace.clear();
+        assert!(!trace.mixed_music_since(key));
+    }
+
+    #[test]
+    fn prompt_protection_ends_on_expiry_overflow_and_clear() {
+        let mut trace = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let now = Instant::now();
+        for i in 0..3 {
+            trace.observe_timed_push(0, &input_span(4, now), 4, 0, now, None, None, None, &mut drops);
+            assert!(trace.has_prompt());
+            assert!(!trace.contains_music_since(now));
+            match i {
+                0 => {
+                    let mut prompt = VecDeque::from([500; 8]);
+                    assert_eq!(trace.expire_startup_media(&mut prompt, now + REALTIME_MEDIA_INGRESS_MAX_AGE), 4);
+                }
+                1 => { trace.discard_front(4, None); }
+                _ => trace.clear(),
+            }
+            assert!(!trace.has_prompt());
+        }
+    }
+
+    #[test]
+    fn no_metadata_never_mutes_future_music_and_normal_gaps_keep_the_short_fade() {
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let now = Instant::now();
+        let mut pcm = VecDeque::from(vec![1000; 351 * 2]);
+        fifo.observe_push(0, 351, 0, now, None, &mut drops);
+        assert_eq!(fifo.fade_track_tail(&mut pcm, now, 48_000), 0);
+        assert!(pcm.iter().all(|s| *s == 1000));
+        let mut gains = [0.0; 351];
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!(gains, [1.0; 351]);
+        fifo.begin_track(&mut pcm, now);
+        fifo.clear(); // Pause/transport replacement cancels the pending track fade.
+        fifo.note_splice();
+        fifo.observe_push(0, 351, 0, now, None, &mut drops);
+        fifo.take_splice_gains(&mut gains, 48_000);
+        assert_eq!((gains[0], gains[120], gains[240]), (0.0, 0.5, 1.0));
     }
 
     #[test]
@@ -1345,9 +1768,9 @@ mod tests {
         let now = Instant::now();
         let cutoff = crate::timing::monotonic_nanos().saturating_add(1_000_000_000);
         let fresh = now + Duration::from_secs(2);
-        fifo.observe_timed_push(0, &input_span(32, fresh), 32, 0, fresh, Some(cutoff - 1), None, &mut drops);
-        fifo.observe_timed_push(32, &input_span(32, fresh), 32, 0, fresh, Some(cutoff + 10), None, &mut drops);
-        fifo.observe_timed_push(64, &input_span(32, fresh), 32, 0, fresh, Some(cutoff + 20), None, &mut drops);
+        fifo.observe_timed_push(0, &input_span(32, fresh), 32, 0, fresh, Some(fresh), Some(cutoff - 1), None, &mut drops);
+        fifo.observe_timed_push(32, &input_span(32, fresh), 32, 0, fresh, Some(fresh), Some(cutoff + 10), None, &mut drops);
+        fifo.observe_timed_push(64, &input_span(32, fresh), 32, 0, fresh, Some(fresh), Some(cutoff + 20), None, &mut drops);
         assert!(!fifo.diagnostic_pcm_since(96, 32, cutoff));
         assert!(!fifo.diagnostic_pcm_since(64, 32, cutoff));
         assert!(fifo.diagnostic_pcm_since(32, 32, cutoff));
@@ -1359,11 +1782,32 @@ mod tests {
         let mut fifo = MediaQueueTrace::default();
         let mut drops = DroppedFrames::default();
         let arrival = Instant::now();
-        fifo.observe_timed_push(0, &input_span(96, arrival), 96, 0, arrival, Some(9_000_000), None, &mut drops);
+        fifo.observe_timed_push(0, &input_span(96, arrival), 96, 0, arrival, Some(arrival), Some(9_000_000), None, &mut drops);
         assert_eq!(fifo.head_clock(48, 48_000).unwrap().1, Some(10_000_000));
-        fifo.observe_timed_push(48, &input_span(48, arrival), 48, 48, arrival, None, None, &mut drops);
+        fifo.observe_timed_push(48, &input_span(48, arrival), 48, 48, arrival, Some(arrival), None, None, &mut drops);
         assert_eq!(fifo.head_clock(48, 48_000).unwrap().1, None);
         assert_eq!(drops.media, 48);
+    }
+
+    #[test]
+    fn a_split_read_can_be_fresh_for_setup_but_stale_for_the_next_song() {
+        let mut converter = crate::audio_resample::PcmToStereo::default();
+        let mut queue = VecDeque::new();
+        let mut spans = Vec::new();
+        let mut fifo = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let read = Instant::now();
+        let setup = read + REALTIME_MEDIA_INGRESS_MAX_AGE;
+        let command = read + Duration::from_millis(1);
+        converter.push_timed(&123i16.to_le_bytes(), 48_000, 2, 48_000, &mut queue, setup, read, &mut spans);
+        let rest: Vec<u8> = [456i16, 700, -700].into_iter().flat_map(i16::to_le_bytes).collect();
+        converter.push_timed(&rest, 48_000, 2, 48_000, &mut queue, setup, setup, &mut spans);
+        assert_eq!(expire_appended_media(&mut queue, 0, &mut spans, setup), 0);
+        fifo.observe_timed_push(0, &spans, 2, 0, setup, Some(setup), None, Some(setup), &mut drops);
+        assert_eq!(fifo.expire_startup_media(&mut queue, setup), 0);
+        assert_eq!(queue, [123, 456, 700, -700]);
+        assert_eq!(fifo.begin_track(&mut queue, command), 1);
+        assert_eq!(queue, [700, -700]);
     }
 
     #[test]
@@ -1377,8 +1821,8 @@ mod tests {
         let stale = now - Duration::from_millis(180);
         for (sample, arrival) in [(-100i16, stale), (300, now)] {
             let before = queue.len() / 2;
-            converter.push_timed(&sample.to_le_bytes().repeat(2), 16_000, 1, 48_000, &mut queue, arrival, &mut spans);
-            fifo.observe_timed_push(before, &spans, queue.len() / 2 - before, 0, arrival, None, None, &mut drops);
+            converter.push_timed(&sample.to_le_bytes().repeat(2), 16_000, 1, 48_000, &mut queue, arrival, arrival, &mut spans);
+            fifo.observe_timed_push(before, &spans, queue.len() / 2 - before, 0, arrival, Some(arrival), None, None, &mut drops);
         }
         // Four source frames expanded to ten outputs. Two at the fresh batch's start
         // depend on the prior endpoint, and four came entirely from the stale batch.
@@ -1400,8 +1844,8 @@ mod tests {
         let stale = now - Duration::from_millis(180);
         for (sample, arrival) in [(100i16, now), (-1000, stale), (200, now)] {
             let before = queue.len() / 2;
-            converter.push_timed(&sample.to_le_bytes(), 88_200, 1, 48_000, &mut queue, arrival, &mut spans);
-            fifo.observe_timed_push(before, &spans, queue.len() / 2 - before, 0, arrival, None, None, &mut drops);
+            converter.push_timed(&sample.to_le_bytes(), 88_200, 1, 48_000, &mut queue, arrival, arrival, &mut spans);
+            fifo.observe_timed_push(before, &spans, queue.len() / 2 - before, 0, arrival, Some(arrival), None, None, &mut drops);
         }
         assert_eq!(queue, [100, 100, 5, 5]);
         assert_eq!(fifo.expire_startup_media(&mut queue, now), 1);
@@ -1415,10 +1859,10 @@ mod tests {
         let mut spans = Vec::new();
         let now = Instant::now();
         let stale = now - Duration::from_millis(180);
-        converter.push_timed(&11i16.to_le_bytes(), 48_000, 2, 48_000, &mut queue, stale, &mut spans);
+        converter.push_timed(&11i16.to_le_bytes(), 48_000, 2, 48_000, &mut queue, stale, stale, &mut spans);
         assert!(queue.is_empty());
         let fresh: Vec<_> = [12i16, 700, -1300].into_iter().flat_map(i16::to_le_bytes).collect();
-        converter.push_timed(&fresh, 48_000, 2, 48_000, &mut queue, now, &mut spans);
+        converter.push_timed(&fresh, 48_000, 2, 48_000, &mut queue, now, now, &mut spans);
         assert_eq!(expire_appended_media(&mut queue, 0, &mut spans, now), 1);
         assert_eq!(queue, [700, -1300]);
     }

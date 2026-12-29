@@ -260,6 +260,9 @@ pub struct ScreenSender {
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时为 true → opcode=5 + 统计体。 */
     keep_alive_with_stats: bool,
     ccnc_keep_alive: bool,
+    // Only a replacement after parking, until the first picture is written.
+    ccnc_resume_link: Option<u64>,
+    ccnc_deferred_sync: bool,
     /** 首包从 TCP 就绪起算，之后按上一次屏幕流 keepAlive 的时刻节流。 */
     last_keep_alive: tokio::time::Instant,
     /** 累计发送帧数（对外统计）。 */
@@ -345,6 +348,8 @@ impl ScreenSender {
             receiver_size: None,
             keep_alive_with_stats,
             ccnc_keep_alive: false,
+            ccnc_resume_link: None,
+            ccnc_deferred_sync: false,
             last_keep_alive: opened,
             opened, first_keep_alive_ms: None, last_keep_alive_write: None,
             last_interval_ms: None, max_interval_ms: None, keyframe_trace: None, return_window: None, live_start: false,
@@ -430,7 +435,7 @@ impl ScreenSender {
                 // #433: a complete parking cycle can fit between TCP open and
                 // installation. After publication, retained_screen_changed
                 // advances the floor under this same lock on each return.
-                if self.live_start && !self.aibox_grant_guard {
+                if self.live_start && !self.aibox_grant_guard && (!self.ccnc_keep_alive || self.return_window.is_none()) {
                     self.return_window = Some(keyframe::ReturnWindow::new(0, p.screen_source.is_some()));
                 }
                 p.keyframe_trace = Arc::downgrade(trace);
@@ -668,10 +673,14 @@ impl ScreenSender {
         let Some((pipeline, _)) = &self.tcp_diagnostics else { return false; };
         let Some(gate) = &self.ownership else { return false; };
         let link = pipeline.lock().wifi_id;
-        // A low-speed sample can arrive while InstallIfOwned is in the pump queue.
-        if crate::wifi_iap2::while_ccnc_parking_clear(link, || {
-            gate.store(true, std::sync::atomic::Ordering::Release);
-        }).is_none() { return false; }
+        // A new claim or low-speed sample can arrive while InstallIfOwned is queued.
+        let Some(monitor) = &self.transport_monitor else { return false; };
+        if monitor.control.without_pending_ccnc_claim(|| {
+            crate::wifi_iap2::while_ccnc_parking_clear(link, || {
+                gate.store(true, std::sync::atomic::Ordering::Release);
+            })
+        }).flatten().is_none() { return false; }
+        self.ccnc_resume_link = Some(link);
         self.live_start = true;
         // The receiver's Unborrow did not reopen the old trace. Invalidate
         // queued source RESETs here, before requesting a live frame on the new one.
@@ -682,9 +691,9 @@ impl ScreenSender {
     }
 
     pub(crate) fn set_retained_modes(&mut self, modes: Arc<parking_lot::Mutex<crate::modes::Modes>>, grant: u64) {
-        if self.aibox_grant_guard {
-            // Called under the installation grant lock. The preconnected TCP
-            // may predate this grant and several complete take/return cycles.
+        if self.aibox_grant_guard || (self.ccnc_keep_alive && self.live_start) {
+            // Capture the installation grant, not the current owner at the
+            // time the encoder eventually supplies its first picture.
             let external = self.tcp_diagnostics.as_ref().is_some_and(|(p, _)| p.lock().screen_source.is_some());
             self.return_window = Some(keyframe::ReturnWindow::new(grant, external));
         }
@@ -722,6 +731,37 @@ impl ScreenSender {
                 monitor.failures.send_replace(self.transport_for(revision));
             }
         }
+    }
+
+    fn while_ccnc_first_clear<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        self.transport_monitor.as_ref()?.control.without_pending_ccnc_claim(|| {
+            match self.ccnc_resume_link {
+                Some(link) => crate::wifi_iap2::while_ccnc_parking_clear(link, write),
+                None => Some(write()),
+            }
+        }).flatten()
+    }
+
+    // A static source may not send any deltas after the first IDR was vetoed.
+    // Reuse the sender heartbeat and the same retry budget as the delta path.
+    fn retry_deferred_ccnc_sync(&mut self) {
+        if self.last_sync_request.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            || !self.session_is_live()
+            || self.ownership.as_ref().is_some_and(|v| !v.load(std::sync::atomic::Ordering::Acquire)) {
+            return;
+        }
+        let Some(trace) = self.current_keyframe_trace() else { return; };
+        let (Some(control), Some((pipeline, _))) = (trace.control, &self.tcp_diagnostics) else { return; };
+        let token = trace.reset_token();
+        {
+            let Some(m) = self.retained_modes.as_ref().and_then(|m| m.try_lock()) else { return; };
+            if !m.main_video_allowed() || self.return_window.is_some_and(|w| !m.can_restore_screen(w.grant))
+                || self.while_ccnc_first_clear(|| ()).is_none() { return; }
+        }
+        if !request_return_sync(pipeline, control, "await_config_idr", Some(&token)) {
+            crate::emit_local_keyframe();
+        }
+        self.last_sync_request = Some(tokio::time::Instant::now());
     }
 
     fn observe_owner(&mut self) -> bool {
@@ -869,6 +909,25 @@ impl ScreenSender {
                     if !m.can_restore_screen(self.return_window?.grant) || !self.session_is_live() { return None; }
                     return self.write_picture_prefix(trace, picture, source, write);
                 }
+                // An unapplied claim revokes this picture. Waiting here would
+                // count a slow business ACK against the TCP progress timeout.
+                if self.ccnc_keep_alive && self.frames == 0 {
+                    let Some(m) = self.retained_modes.as_ref()?.try_lock() else {
+                        return Some(Err(std::io::ErrorKind::ResourceBusy.into()));
+                    };
+                    if !self.session_is_live() || !m.main_video_allowed() ||
+                        self.return_window.is_some_and(|w| !m.can_restore_screen(w.grant)) { return None; }
+                    // Serialize only try_write with the parser, after the
+                    // source and trace locks. Never interrupt a partial record.
+                    let mut revoked = false;
+                    let result = self.write_picture_prefix(trace, picture, source, &mut || {
+                        self.while_ccnc_first_clear(&mut *write).unwrap_or_else(|| {
+                            revoked = true;
+                            Err(std::io::ErrorKind::Interrupted.into())
+                        })
+                    });
+                    return if revoked { None } else { result };
+                }
                 self.write_picture_prefix(trace, picture, source, write)
             };
             checked_prefix(&self.w, bytes, &check).await?
@@ -884,7 +943,10 @@ impl ScreenSender {
             Some(VideoWrite::External { check }) => checked_prefix(&self.w, bytes, check).await?,
             Some(VideoWrite::M2ProPreview { .. }) => return Ok(false),
         }};
-        let Some(offset) = offset else { return Ok(false); };
+        let Some(offset) = offset else {
+            if self.ccnc_keep_alive && self.frames == 0 { self.ccnc_deferred_sync = true; }
+            return Ok(false);
+        };
         if offset < bytes.len() {
             // A started record must be completed even after its source is retired.
             if matches!(scope, Some(VideoWrite::Instrument { .. })) {
@@ -1167,6 +1229,11 @@ impl ScreenSender {
         if !self.config_sent || (self.waiting_idr && !is_idr) {
             self.sync_skips += 1;
             if self.last_sync_request.map(|t| t.elapsed() >= Duration::from_secs(1)).unwrap_or(true) {
+                if self.ccnc_resume_link.is_some() || self.ccnc_deferred_sync {
+                    self.ccnc_deferred_sync = true;
+                    self.retry_deferred_ccnc_sync();
+                    return Ok(false);
+                }
                 self.last_sync_request = Some(tokio::time::Instant::now());
                 if self.instrument_map {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cluster encoder lost config/IDR"));
@@ -1248,6 +1315,10 @@ impl ScreenSender {
             if let Some(window) = first_window { self.return_window = Some(window); }
         }
         if let Some(next) = next_aes { self.cipher = ScreenCipher::AesCtr(next); }
+        if self.ccnc_keep_alive && self.frames == 0 {
+            self.ccnc_resume_link = None;
+            self.ccnc_deferred_sync = false;
+        }
         self.frame_counter = self.frame_counter.wrapping_add(1);
         // A delta after a repeated IDR may depend on pictures omitted by the replay.
         self.waiting_idr = preview;
@@ -1411,6 +1482,7 @@ impl ScreenSender {
             self.video_log(format_args!("keepAlive written opcode={opcode} body={}B count={} window_fps={:.1} window_payload_Bps={:.0}{placeholders} {}", body.len(), self.keep_alive_count,
                 frames_in_window as f64 / window, bytes_in_window as f64 / window, self.diagnostics()));
         }
+        if self.ccnc_deferred_sync { self.retry_deferred_ccnc_sync(); }
         Ok(())
     }
 
@@ -1551,7 +1623,7 @@ mod tests {
     {
         let session = Arc::get_mut(&mut f.session).unwrap();
         session.params.head_unit_profile = profile.into();
-        session.params.id9_screen_bootstrap = true;
+        session.params.id9_screen_bootstrap = profile != "hyundai_ccnc";
         session.params.bmw_box_bootstrap = false;
         session.owned.store(true, std::sync::atomic::Ordering::Release);
         let session = f.session.clone();
@@ -1559,6 +1631,115 @@ mod tests {
         let setup = crate::screen_resource::tests::read(&mut f.car).await;
         let (peer, id) = f.setup_reply(&setup).await;
         (open.await.unwrap().unwrap(), peer, crate::airplay::stream_key(&[9;32], id))
+    }
+
+    #[tokio::test]
+    async fn ccnc_queued_claim_fences_install_and_first_picture_before_ownership_updates() {
+        use crate::bplist::Value;
+        let mut f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
+        let control = &f.session.control;
+        control.watch_ccnc_parking();
+        f.session.params.pipeline.lock().control_trace_id = Some(control.trace_id());
+        let (mut sender, mut peer, _) = open_main_screen(&mut f, "hyundai_ccnc").await;
+        let control = &f.session.control;
+        let command = Value::dict(vec![("type", Value::str("changeModes")), ("params", Value::dict(vec![
+            ("resources", Value::array(vec![Value::dict(vec![("resourceID", Value::int(1)),
+                ("transferType", Value::int(3)), ("transferPriority", Value::int(500)),
+                ("unborrowConstraint", Value::int(1000))])])),
+        ]))]);
+        f.session.owned.store(false, std::sync::atomic::Ordering::Release);
+        let guard = control.queue_ccnc_claim_for_test(&command);
+        assert!(!sender.try_resume_ccnc_video());
+        assert!(!f.session.owned.load(std::sync::atomic::Ordering::Acquire));
+        drop(guard);
+        assert!(sender.try_resume_ccnc_video());
+        let mut live = crate::modes::Modes::ccnc_initial(&Value::dict(vec![]), true);
+        assert!(live.claim_ccnc_screen().is_some());
+        live.ccnc_video_installed();
+        let grant = live.screen_grant_generation();
+        let modes = Arc::new(parking_lot::Mutex::new(live));
+        sender.set_retained_modes(modes.clone(), grant);
+        sender.activate_keyframe_trace();
+        assert_eq!(sender.return_window.unwrap().grant, grant);
+        let avcc = build_avcc(&[0x67,0x42,0,31], &[0x68,1]);
+        assert!(sender.write_config(&avcc, None, None).await.unwrap());
+        record(&mut peer, OP_CONFIG).await;
+        let guard = control.queue_ccnc_claim_for_test(&command);
+        // Do not park the pump waiting for a slow business ACK or consume the nonce.
+        let frame = sender.send_video_access_unit(&[0,0,0,1,0x65,0x88], 1, FrameOrigin::Live,
+            Some(tokio::time::Instant::now()), None);
+        assert!(!tokio::time::timeout(Duration::from_secs(1), frame).await.unwrap().unwrap());
+        assert_eq!(sender.frame_counter, 0);
+        assert!(sender.waiting_idr);
+        assert!(modes.lock().change(command.get("params").unwrap()));
+        drop(guard);
+        // Even before the trace changes, a retired grant cannot publish a byte.
+        assert!(!sender.write_video_record(&[1], None, None).await.unwrap());
+        assert!(modes.lock().change(&Value::dict(vec![("resources", Value::array(vec![
+            Value::dict(vec![("resourceID", Value::int(1)), ("transferType", Value::int(4))])
+        ]))])));
+        assert!(modes.lock().ccnc_return().is_some());
+        modes.lock().ccnc_video_installed();
+        assert!(modes.lock().main_video_allowed());
+        assert!(!sender.write_video_record(&[1], None, None).await.unwrap());
+        assert_eq!(peer.try_read(&mut [0; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn ccnc_reverse_and_creep_after_install_veto_config_and_first_idr_only() {
+        use crate::bplist::Value;
+        use crate::wifi_iap2::{tests::{OUTPUT_TEST_LOCK, set_handoff_session}, update_ccnc_wheel};
+        const LINK: u64 = 2559;
+        let mut f = crate::screen_resource::tests::Fixture::new(crate::modes::Modes::initial()).await;
+        let control = &f.session.control;
+        control.watch_ccnc_parking();
+        f.session.params.pipeline.lock().control_trace_id = Some(control.trace_id());
+        let (mut sender, mut peer, _) = open_main_screen(&mut f, "hyundai_ccnc").await;
+        if crate::timing::monotonic_nanos() < 1_000_000 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let _exclusive = OUTPUT_TEST_LOCK.lock();
+        struct ClearLink;
+        impl Drop for ClearLink {
+            fn drop(&mut self) { set_handoff_session(0); }
+        }
+        let _clear = ClearLink;
+        set_handoff_session(LINK);
+        f.session.params.pipeline.lock().wifi_id = LINK;
+        assert!(sender.try_resume_ccnc_video());
+        let mut live = crate::modes::Modes::ccnc_initial(&Value::dict(vec![]), true);
+        assert!(live.claim_ccnc_screen().is_some());
+        live.ccnc_video_installed();
+        let grant = live.screen_grant_generation();
+        sender.set_retained_modes(Arc::new(parking_lot::Mutex::new(live)), grant);
+        sender.activate_keyframe_trace();
+
+        let gear = |g: u8, speed| update_ccnc_wheel(LINK, 0, g.into(), speed,
+            (crate::timing::monotonic_nanos() / 1_000_000) as i64);
+        let avcc = build_avcc(&[0x67,0x42,0,31], &[0x68,1]);
+        gear(b'R', 0.0);
+        assert!(!sender.write_config(&avcc, None, None).await.unwrap());
+        assert!(sender.ccnc_deferred_sync);
+        gear(b'P', 0.0);
+        assert!(sender.write_config(&avcc, None, None).await.unwrap());
+        record(&mut peer, OP_CONFIG).await;
+        gear(b'D', 1.0);
+        let idr = &[0,0,0,1,0x65,0x88];
+        assert!(!sender.send_video_access_unit(idr, 1, FrameOrigin::Live,
+            Some(tokio::time::Instant::now()), None).await.unwrap());
+        assert_eq!(sender.frame_counter, 0);
+        assert!(sender.waiting_idr);
+        sender.last_sync_request = None;
+        sender.retry_deferred_ccnc_sync();
+        assert!(sender.last_sync_request.is_none());
+        gear(b'P', 0.0);
+        sender.retry_deferred_ccnc_sync();
+        assert!(sender.last_sync_request.is_some());
+        assert!(sender.send_video_access_unit(idr, 2, FrameOrigin::Live,
+            Some(tokio::time::Instant::now()), None).await.unwrap());
+        record(&mut peer, OP_FRAME).await;
+        assert_eq!(sender.frame_counter, 1);
+        assert!(sender.ccnc_resume_link.is_none() && !sender.ccnc_deferred_sync);
     }
 
     #[tokio::test]

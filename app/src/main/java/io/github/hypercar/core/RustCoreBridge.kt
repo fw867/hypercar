@@ -67,6 +67,7 @@ object RustCoreBridge {
         fun onReceiverUi(kind: String, payload: String) {}
         /** Consumer media usage, or a CarConsoleKey event when the projected source is the local UI. */
         fun onMediaKey(usage: Int) {}
+        fun prepareBmwPhoneKey(usage: Int, receivedMs: Long): Runnable? = null
         fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? = null
         fun prepareMediaKey(usage: Int): () -> Unit = { onMediaKey(usage) }
         /** Called at native receipt, before the input queue; running the result delivers it later. */
@@ -268,8 +269,9 @@ object RustCoreBridge {
     external fun nativeRequestHostUi(): Boolean
     /** Bounded claim for a new playback action; the core preserves receiver constraints. */
     external fun nativeRequestAudioOwnership(): Boolean
-    external fun nativeNotifyMediaPlayback(playing: Boolean): Boolean
-    external fun nativeNotifyMediaBoundary(): Boolean
+    external fun nativeNotifyMediaPlayback(playing: Boolean, stopped: Boolean, player: Long): Boolean
+    external fun nativeNotifyTrackSkip(dispatchedNanos: Long): Boolean
+    external fun nativeNotifyMediaBoundary(trackChanged: Boolean, player: Long, restart: Boolean): Boolean
 
     /** 投喂一帧 H.264（Annex B，本机 MediaCodec 编码输出）。[ptsUs] 为微秒时间戳。 */
     external fun nativePushVideoFrame(data: ByteArray, ptsUs: Long)

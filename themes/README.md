@@ -131,7 +131,7 @@ python tools/theme_catalog.py --check
 
 ### 设置与全屏应用侧栏
 
-设置、应用列表、关于和全屏应用共用左侧竖栏，右侧内容从侧栏右边缘开始，铺满安全区高度。首页仍使用 `widgets.dock`。未配置侧栏的自定义布局默认沿用首页 Dock 外观，栏宽 88 dp，左、上、下边距各 10 dp。
+设置、应用列表、关于和全屏应用共用左侧竖栏，右侧内容从侧栏右边缘加上 `gap` 的位置开始，铺满安全区高度。首页仍使用 `widgets.dock`。未配置侧栏的自定义布局默认沿用首页 Dock 外观，栏宽 88 dp，左、上、下边距各 10 dp。
 
 在编辑器「添加组件」中选择「侧栏 Dock」，可拖动、缩放或输入位置和尺寸。X、Y 分别控制左、上边距，下边距由 Y 和高度决定。新侧栏复制首页 Dock 的外观，可复用或新建材质。点「返回首页布局」继续编辑首页。
 
@@ -142,6 +142,9 @@ python tools/theme_catalog.py --check
   "sideDock": {
     "box": [8, 20, 72, 960],
     "portraitBox": [12, 12, 170, 976],
+    "gap": 8,
+    "alignment": "center",
+    "iconSpacing": 4,
     "buttonSize": 60,
     "radius": 24,
     "finish": "glass"
@@ -150,6 +153,16 @@ python tools/theme_catalog.py --check
 ```
 
 按钮尺寸 `buttonSize` 为 48–88 dp 的整数，默认 60。侧栏宽度至少 86 dp，且不能小于按钮尺寸，高度至少 200 dp，右侧内容至少保留 240 dp。车机安全区不足时会回退到默认侧栏或宿主布局。侧栏可用 `material` 替代 `finish` 等基础外观字段，支持单独指定圆角。
+
+| 适用组件 | 可选字段 | 效果 |
+| --- | --- | --- |
+| `sideDock` | `gap`、`alignment` | 右侧留白 0–96 dp，默认 0。按钮组支持靠上 `start`、居中 `center`、靠下 `end` 和均匀分布 `evenly`。均匀分布时忽略固定间距 |
+| 两个 Dock 各自设置 | `buttonSize`、`iconSpacing` | 按钮不能超出栏的短边。图标间距 0–36 dp，默认横向 10、纵向 0 |
+| 两个 Dock 各自设置 | `iconFrame`、`iconRadius`、`iconFit` | 玻璃外框默认开启，圆角 0–36 dp。图标默认裁剪铺满 `crop`，也可完整显示 `fit` |
+| 首页横排 `widgets.dock` | `statusWidth` | 状态区宽度 0–320 dp，0 表示自动。空间不足时可滚动，末尾的更多或主页按钮保持可见 |
+| 独立封面 `widgets.music` | `coverSize`、`contentAlign`、`contentVertical` | 封面尺寸 0–160 dp，0 表示自适应。图文可选 `start` 或 `center`。空间不足时封面与文字并排，可选 `top`、`center` 或 `bottom` |
+
+旧版客户端会拒绝未知字段。需要兼容旧版时，先移除新增字段。设置页从侧栏提取静态底色和描边，背景过于透明或文字对比度不足时使用系统配色。
 
 参考 [星轨 · GT 竖屏](builtin/desktops/gt_vertical.json)。在同一个组件内用 `box` 表示横屏布局，用 `portraitBox` 表示竖屏布局。车机安全区高度大于宽度时自动采用竖屏布局，按 540×960 dp 设计基准计算组件密度。手机预览使用示例车速和航向，车机只展示实时读数。
 
@@ -164,6 +177,10 @@ python tools/theme_catalog.py --check
 ## 自定义材质与壁纸（API 2）
 
 主题纯色和渐变填充遵循作者设定的颜色和透明度，不再额外叠加昼夜遮罩。如需与地图底色衔接，可将填充设为完全不透明并直接使用目标色。个人壁纸、图片壁纸及内置背景仍保留昼夜遮罩。
+
+连接后可在手机「设置 → 车机界面 → 保存车机画面到相册」手动保存一张编码前的 PNG 到 `Pictures/HyperCar`。车机解码和屏幕显示可能带来色差。截图可能包含导航位置和个人信息，分享前请先检查。
+
+材质的 `motion: "sweep"` 沿面板长边移动，横栏从左到右，竖栏从上到下。同一材质可用于两个方向。`sweepWidth` 为长边的百分比，取 5–100 的整数，默认 38。`sweepIntensity` 为 0–1 的峰值透明度，默认 0.13。
 
 将根字段 `api` 设为 2，定义 `materials` 或 `wallpaper`，完整示例见[潮汐 · 琉璃](builtin/desktops/lagoon.json)。组件通过 `"material":"ice"` 引用同名材质。允许在组件上单独覆盖圆角，不与 `finish`、`border`、`day`、`night`、`opacity` 混用。每个主题最多 16 种材质，名称以英文字母开头，长度不超过 40，可用字母、数字、短横线和下划线，每种至少被引用一次。
 

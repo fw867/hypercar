@@ -7,6 +7,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Density
@@ -74,6 +75,10 @@ internal fun WallpaperLayer.bitmap(context: Context, pending: Map<String, ByteAr
     width: Int, height: Int, limit: Int): Bitmap {
     require(limit in 1..ThemeImages.MAX_SIDE)
     if (picture != null) return ThemeArchive.decode(pending[picture.name] ?: ThemeArchive.read(context, picture), limit, picture)
+    fill?.opaqueSolid(dark)?.let { color ->
+        // Solid wallpaper needs just one texel for glass sampling.
+        return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply { eraseColor(color.toArgb()) }
+    }
     val factor = minOf(1f, limit.toFloat() / maxOf(width, height).coerceAtLeast(1))
     val w = (width * factor).toInt().coerceAtLeast(1)
     val h = (height * factor).toInt().coerceAtLeast(1)
@@ -85,6 +90,9 @@ internal fun WallpaperLayer.bitmap(context: Context, pending: Map<String, ByteAr
     }
     return bitmap
 }
+
+internal fun ThemeFill.opaqueSolid(dark: Boolean) =
+    (if (dark) night else colors).singleOrNull()?.takeIf { type == "solid" && opacity == 100 && it.alpha == 1f }
 
 @Composable
 internal fun previewWallpaper(layer: WallpaperLayer?, pending: Map<String, ByteArray>, limit: Int = 480): Bitmap? {

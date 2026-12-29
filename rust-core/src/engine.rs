@@ -27,6 +27,8 @@ use crate::screen::ScreenSender;
 use crate::video_format::FrameOrigin;
 use crate::{emit_log, emit_stats, emit_state};
 
+mod track_change;
+
 const RESOURCE_SNAPSHOT_BUDGET_MS: u64 = 250;
 pub(crate) const MEDIA_SHUTDOWN_BUDGET_MS: u64 = crate::aux_audio::Controller::SHUTDOWN_BUDGET_MS
     + AudioPumpThread::STOP_BUDGET_MS + EngineTasks::SHUTDOWN_BUDGET_MS + RESOURCE_SNAPSHOT_BUDGET_MS;
@@ -53,8 +55,9 @@ pub enum SourceEvent {
     CancelSelfAsr(u64),
     StartSelfVoice(u64, u64),
     RequestAudioOwnership(PlaybackIntent, std::time::Instant),
-    PhoneMediaPlayback { playing: bool, at: std::time::Instant },
-    PhoneMediaBoundary { at: std::time::Instant },
+    PhoneMediaPlayback { playing: bool, stopped: bool, player: i64, at: std::time::Instant },
+    PhoneMediaBoundary { track_changed: bool, player: i64, restart: bool, at: std::time::Instant },
+    TrackSkip { at: std::time::Instant },
     MediaBoundary { generation: u64, at: std::time::Instant },
     /// 视频编码器产出一帧（H.264 Annex B，可能含 SPS/PPS/IDR）。
     VideoFrameTagged {
@@ -77,7 +80,7 @@ pub enum SourceEvent {
     AudioStop { tts: bool },
     /// 一包 PCM（16-bit 小端，交错）。
     AudioData { tts: bool, rate: u32, channels: u8, data: Vec<u8>, received_at: std::time::Instant, capture_nanos: Option<u64>, media_lane: Option<MediaArrival> },
-    MediaTransportState { lane: u64, active: bool },
+    MediaTransportState { lane: u64, active: bool, pause: bool },
 }
 
 impl SourceEvent {
@@ -357,7 +360,8 @@ pub(crate) fn route_display_key(
         return;
     }
     if crate::consumer_hid::is_phone_key(key) {
-        if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) { hub.handle_phone_key(key); }
+        if input.has_phone_target() { local_key(input); }
+        else if let Some(hub) = hub.filter(|hub| !hub.is_system_source()) { hub.handle_phone_key(key); }
         else { local_key(input); }
         return;
     }
@@ -505,7 +509,7 @@ pub async fn run_engine(
                             CarLifeEvent::NowPlayingStatus(status) => crate::emit_carlife_status(status),
                             CarLifeEvent::MediaTransportState { lane, active, playback } => {
                                 let resume = user_resume.observe_transport(origin, lane, playback);
-                                let _ = atx.send(SourceEvent::MediaTransportState { lane, active });
+                                let _ = atx.send(SourceEvent::MediaTransportState { lane, active, pause: playback == 2 });
                                 if !resume || corsair { continue; }
                                 let modes = source_pipeline.lock().touch_modes.upgrade();
                                 if let Some(modes) = modes {
@@ -672,6 +676,7 @@ pub async fn run_engine(
         let playback_input = auxiliary_input.clone();
         let microphone_cancel=microphone_probe.clone();
         tasks.spawn(async move {
+            let mut changes = track_change::TrackChanges::default();
             loop {
                 tokio::select! {
                     _ = stop_d.notified() => return,
@@ -703,17 +708,10 @@ pub async fn run_engine(
                                 emit_log(&format!("AUDIO-RESOURCE: claim user=true queue rejected: {error}"));
                             }
                         }
-                        Some(SourceEvent::PhoneMediaPlayback { playing, at }) => {
-                            playback_input.observe_phone_playback(playing, at);
-                            if !playing {
-                                if let Some(generation) = playback_input.playback_boundary(at) {
-                                    let _ = audio_tx.send(SourceEvent::MediaBoundary { generation, at });
-                                }
-                            }
-                        }
-                        Some(SourceEvent::PhoneMediaBoundary { at }) => {
-                            if let Some(generation) = playback_input.playback_boundary(at) {
-                                let _ = audio_tx.send(SourceEvent::MediaBoundary { generation, at });
+                        Some(event @ (SourceEvent::TrackSkip { .. } | SourceEvent::PhoneMediaPlayback { .. }
+                                | SourceEvent::PhoneMediaBoundary { .. })) => {
+                            if let Some(event) = changes.dispatch(&playback_input, event, std::time::Instant::now()) {
+                                if audio_tx.send(event).is_err() { return; }
                             }
                         }
                         Some(ev) => {
@@ -1121,15 +1119,61 @@ fn clear_media_pcm(queue: &mut VecDeque<i16>, resampler: &mut PcmToStereo, trace
     trace.clear();
 }
 
-fn is_current_media_boundary(input: &crate::aux_audio::Input, generation: u64, at: std::time::Instant,
-    local_only_setup_at: Option<std::time::Instant>, initial_output: bool, last_cut: Option<std::time::Instant>) -> bool {
-    if let Some(setup_at) = local_only_setup_at {
-        // The queued cut is still needed locally if playback has already resumed.
-        // The initial sender can inherit music from before SETUP; a replacement starts clean.
-        (initial_output || at >= setup_at) && last_cut.is_none_or(|last| at > last)
-    } else {
-        input.boundary_guard(generation).is_some()
+fn retain_music(queue: &mut VecDeque<i16>, resampler: &mut PcmToStereo,
+    trace: &mut crate::audio_pacing::MediaQueueTrace, since: std::time::Instant, fade: bool) {
+    // A new read can leave only a left channel in the converter. In that
+    // case the last complete FIFO batch still belongs to the previous track.
+    let stale_end = trace.ends_before(since) &&
+        !(trace.fresh_partial_since(since) && resampler.has_fresh_remainder(since));
+    let kept = if fade { trace.begin_track(queue, since) } else { trace.retain_since(queue, since) };
+    if stale_end || (kept == 0 && !resampler.has_fresh_remainder(since)) {
+        resampler.clear();
+        trace.clear_resampler_history();
     }
+}
+
+#[derive(Clone, Copy)]
+struct PendingSkip {
+    sent: std::time::Instant,
+    staged: bool,
+    through: Option<crate::audio_out::MediaPrefix>,
+}
+
+impl PendingSkip {
+    fn confirm(pending: &mut Option<Self>, cut: crate::aux_audio::PlayerCut) -> Option<Self> {
+        let skip = pending.take_if(|skip| skip.sent <= cut.at)?;
+        (skip.staged && skip.sent == cut.since() && cut.kind != crate::aux_audio::CutKind::Normal)
+            .then_some(skip)
+    }
+}
+
+/// True if the sender may still contain only pre-cut music. Once fresh PCM
+/// has reached a retry packet or the AAC worker, a second retirement would
+/// throw away the new head even if we kept every sample in the input FIFO.
+fn cut_media_pcm(queue: &mut VecDeque<i16>, resampler: &mut PcmToStereo,
+    trace: &mut crate::audio_pacing::MediaQueueTrace, cut: crate::aux_audio::PlayerCut,
+    remote: bool, media_since: &mut Option<std::time::Instant>) -> bool {
+    use crate::aux_audio::CutKind;
+    let track = cut.kind != CutKind::Normal;
+    let since = cut.since();
+    if media_since.is_some_and(|last| last >= since) { return false; }
+    *media_since = Some(since);
+    let submitted = trace.mixed_music_since(since);
+    if track || !remote || submitted || trace.has_prompt() {
+        retain_music(queue, resampler, trace, since, track && !submitted);
+    } else {
+        clear_media_pcm(queue, resampler, trace);
+    }
+    if track {
+        emit_log(&format!("TRACK-SKIP: confirmed delay_ms={} kept_frames={} already_mixed={submitted}",
+            cut.at.saturating_duration_since(since).as_millis(), queue.len() / 2));
+    }
+    !submitted
+}
+
+fn cut_belongs_to_sender(at: std::time::Instant, setup: Option<std::time::Instant>, initial_output: bool) -> bool {
+    // The initial sender can inherit music from before SETUP. A replacement starts clean.
+    initial_output || setup.is_none_or(|accepted| at >= accepted)
 }
 
 fn select_audio_clock(window:&mut crate::audio_clock::ClockWindow, output:Option<&AudioOut>,paused:bool,
@@ -1191,6 +1235,7 @@ async fn audio_pump(
     const MAX_TICK_SAMPLES: usize = SPF * 2 * (1 + crate::audio_pacing::MAX_RECOVERY_BLOCKS);
     let mut mixed = [0i16; MAX_TICK_SAMPLES];
     let mut media_splice_gains = [1.0; MAX_TICK_SAMPLES / 2];
+    let mut gateway_prompts = Vec::new();
     let mut pacing = crate::audio_pacing::PacingTrace::new();
     let mut carlink = crate::audio_pacing::CarLinkContinuity::default();
     let mut media_queue_trace = crate::audio_pacing::MediaQueueTrace::default();
@@ -1200,6 +1245,10 @@ async fn audio_pump(
     let mut clock_source_epoch=0u64;
     let mut clock_source_changed_ns = 0;
     let mut media_boundary_at = None;
+    // The publication stamp fences duplicate events. A delayed track callback
+    // can have an earlier PCM cutoff, pinned to the actual key dispatch.
+    let mut media_since = None;
+    let mut pending_skip: Option<PendingSkip> = None;
     let mut navigation_probe: Option<crate::nav_media_diagnostics::MediaProbe> = None;
     let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
     loop {
@@ -1258,27 +1307,59 @@ async fn audio_pump(
         // Phone playback and the external MEDIA socket have independent senders.
         // Apply a published cut before the first new packet or tick, whichever
         // wins. The delayed event then has nothing left to clear.
-        let mut sync_carlink = |sender: Option<&mut AudioOut>, retire_lane: bool| {
-            if sender.as_ref().is_some_and(|s| !s.supports_main_recovery()) { return false; }
-            let cut = auxiliary.pending_carlink_cut(media_boundary_at);
-            if !retire_lane && cut.is_none() { return true; }
-            clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+        enum LaneCut { Keep, Pause, Reset }
+        let mut sync_media = |mut sender: Option<&mut AudioOut>, lane: LaneCut, event: Option<(u64, std::time::Instant)>| {
+            // A transport lane change by itself only retires realtime streams.
+            // A confirmed player cut applies to both realtime and buffered music.
+            let retire_lane = !matches!(lane, LaneCut::Keep) && sender.as_ref().is_none_or(|s| s.supports_main_recovery());
+            let cut = auxiliary.pending_media_cut(media_boundary_at).filter(|(cut, _)| {
+                event.is_none_or(|stamp| stamp == (cut.generation, cut.at)) &&
+                    cut_belongs_to_sender(cut.since(), sender_id.map(|id| id.setup_accepted_at), initial_output)
+            });
+            if !retire_lane && cut.is_none() { return; }
+            let same_lane = !matches!(lane, LaneCut::Reset);
+            let auxiliary_active = !tts_mix.is_empty() || !voice.mix.is_empty() || duck_hold > 0 ||
+                (same_lane && (media_queue_trace.has_prompt() || sender.as_ref().is_some_and(|s| s.aac_prompt_pending())));
+            if retire_lane {
+                if matches!(lane, LaneCut::Pause) && media_queue_trace.has_prompt() {
+                    media_queue_trace.pause_music(&mut media_mix);
+                    media_remain.clear();
+                } else {
+                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                }
+            }
+            let mut retire_sender = false;
+            if let Some((cut, remote)) = cut {
+                media_boundary_at = Some(cut.at);
+                let staged = PendingSkip::confirm(&mut pending_skip, cut);
+                if let Some(skip) = staged {
+                    // The local cut has already run. Do not discard the new
+                    // encoder partial or restart its fade when the title lands.
+                    media_since = Some(skip.sent);
+                    if remote && !auxiliary_active {
+                        if let (Some(sender), Some(prefix)) = (sender.as_deref_mut(), skip.through) {
+                            sender.flush_wire_prefix(&auxiliary, cut.generation, cut.at, Some(prefix));
+                        }
+                    }
+                } else {
+                    retire_sender = cut_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace,
+                        cut, remote, &mut media_since);
+                }
+                if retire_sender || staged.is_some() {
+                    if let Some(state) = &box_media { state.lock().reset(true); }
+                }
+            }
+            if !retire_sender && !retire_lane { return; }
             clock_source_epoch = clock_source_epoch.wrapping_add(1);
             clock_source_changed_ns = cut.map_or_else(crate::timing::monotonic_nanos,
-                |(at, _)| crate::timing::monotonic_at(at));
-            if let Some((at, _)) = cut {
-                media_boundary_at = Some(at);
-                if let Some(state) = &box_media { state.lock().reset(true); }
-            }
+                |(cut, _)| crate::timing::monotonic_at(cut.at));
             if let Some(sender) = sender {
-                let auxiliary_active = !tts_mix.is_empty() || !voice.mix.is_empty() || duck_hold > 0;
                 sender.invalidate_media_diagnostics();
-                if let Some((at, Some(generation))) = cut {
-                    sender.flush_media_boundary(&auxiliary, generation, at, auxiliary_active);
+                if let Some((cut, true)) = cut.filter(|_| retire_sender) {
+                    sender.flush_media_boundary(&auxiliary, cut.generation, cut.at, auxiliary_active);
                 }
-                sender.retire_carlink_media(auxiliary_active);
+                sender.retire_local_media(auxiliary_active);
             }
-            true
         };
         tokio::select! {
             _ = stop_a.notified() => { navigation_levels.select(None); return; },
@@ -1313,6 +1394,7 @@ async fn audio_pump(
                         failed.take().is_some()
                     });
                     if !acknowledged { continue; }
+                    pending_skip = None;
                     paused = true;
                     hold_mixed_voice = hold_voice;
                     clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
@@ -1327,6 +1409,7 @@ async fn audio_pump(
                 Some(MainCommand::InstallCcnc(install)) => {
                     if !ccnc || out.is_some() || paused { continue; }
                     let Some(sender) = install.accept(&auxiliary) else { continue; };
+                    pending_skip = None;
                     ready = None;
                     initial_output = false;
                     realtime_startup_at = None;
@@ -1335,6 +1418,7 @@ async fn audio_pump(
                     out = Some(sender);
                 }
                 Some(MainCommand::Install(next)) => {
+                    pending_skip = None;
                     auxiliary.clear_buffered_failure();
                     ready = None;
                     initial_output = false;
@@ -1419,6 +1503,7 @@ async fn audio_pump(
                     }
                     if matches!(replacement, RealtimeReplacement::Retired { .. }) { pipeline.audio_ready = true; paused = false; }
                     out = Some(output);
+                    pending_skip = None;
                     initial_output = false;
                     if let Some(sender) = &out { sender.set_resend_active(true); }
                     if let Some(reply) = reply_after_install { let _ = reply.send(()); }
@@ -1436,12 +1521,11 @@ async fn audio_pump(
                         // A player cut is published before its mixer event is queued. Apply
                         // an unhandled cut now so a ready tick cannot send inherited PCM.
                         if a.suppresses_buffered_player_flush() {
-                            if let Some(cut) = auxiliary.latest_media_boundary()
-                                .filter(|cut| media_boundary_at.is_none_or(|last| *cut > last)) {
-                                media_boundary_at = Some(cut);
-                                clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
+                            if let Some((cut, remote)) = auxiliary.pending_media_cut(media_boundary_at) {
+                                media_boundary_at = Some(cut.at);
+                                cut_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace, cut, remote, &mut media_since);
                                 clock_source_epoch = clock_source_epoch.wrapping_add(1);
-                                clock_source_changed_ns = crate::timing::monotonic_at(cut);
+                                clock_source_changed_ns = crate::timing::monotonic_at(cut.at);
                             }
                         }
                         pipeline.lock().observe_main_sender(Some(&a));
@@ -1553,25 +1637,19 @@ async fn audio_pump(
                 }
                 Some(SourceEvent::NavigationRouteStarted) => auxiliary.begin_navigation_route(),
                 Some(SourceEvent::NavigationRouteEnded) => auxiliary.end_navigation_route(),
+                Some(SourceEvent::TrackSkip { at }) => {
+                    if paused || media_boundary_at.is_some_and(|last| at <= last) ||
+                        sender_id.is_some_and(|sender| at < sender.setup_accepted_at) ||
+                        !out.as_ref().is_some_and(AudioOut::owns_audio) { continue; }
+                    let faded = media_queue_trace.fade_track_tail(&mut media_mix, at, mix_rate);
+                    pending_skip = Some(PendingSkip { sent: at, staged: false, through: None });
+                    emit_log(&format!("TRACK-SKIP: dispatched old_tail_frames={faded}"));
+                }
                 Some(SourceEvent::MediaBoundary { generation, at }) => {
-                    if carlink.has_lane() && sync_carlink(out.as_mut(), false) { continue; }
-                    let local_only_setup_at = out.as_ref().filter(|sender| sender.suppresses_buffered_player_flush())
-                        .and_then(|sender| sender.pacing_id.map(|id| id.setup_accepted_at));
-                    if !is_current_media_boundary(&auxiliary, generation, at, local_only_setup_at, initial_output, media_boundary_at) { continue; }
-                    media_boundary_at = Some(at);
-                    if let Some(state) = &box_media { state.lock().reset(true); }
-                    clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
-                    clock_source_epoch = clock_source_epoch.wrapping_add(1);
-                    clock_source_changed_ns = crate::timing::monotonic_at(at);
-                    if let Some(sender) = out.as_mut() {
-                        sender.invalidate_media_diagnostics();
-                        sender.clear_pcm_splice_fade();
-                        sender.clear_aac_media_splice();
-                        let auxiliary_active = !tts_mix.is_empty() || !voice.mix.is_empty() || duck_hold > 0;
-                        sender.flush_media_boundary(&auxiliary, generation, at, auxiliary_active);
-                    }
+                    sync_media(out.as_mut(), LaneCut::Keep, Some((generation, at)));
                 }
                 Some(SourceEvent::AudioStop { tts: false }) => {
+                    pending_skip = None;
                     clock_source_epoch=clock_source_epoch.wrapping_add(1);
                     clock_source_changed_ns = crate::timing::monotonic_nanos();
                     if let Some(sender)=out.as_mut() {sender.invalidate_media_diagnostics();}
@@ -1580,7 +1658,7 @@ async fn audio_pump(
                     clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
                     if let Some(sender) = out.as_mut() {
                         if carlink.has_lane() && sender.supports_main_recovery() {
-                            sender.retire_carlink_media(!tts_mix.is_empty() || !voice.mix.is_empty() || duck_hold > 0);
+                            sender.retire_local_media(!tts_mix.is_empty() || !voice.mix.is_empty() || duck_hold > 0);
                         } else {
                             sender.clear_media_recovery_fade();
                             sender.clear_pcm_splice_fade();
@@ -1589,8 +1667,11 @@ async fn audio_pump(
                     }
                     if tts_mix.is_empty() && voice.mix.is_empty() { last_audio_at = None; }
                 }
-                Some(SourceEvent::MediaTransportState { lane, active }) => {
-                    if carlink.set_lane(lane, active) { sync_carlink(out.as_mut(), true); }
+                Some(SourceEvent::MediaTransportState { lane, active, pause }) => {
+                    let pausing = pause && !active && carlink.accepts_lane(lane);
+                    if carlink.set_lane(lane, active) {
+                        sync_media(out.as_mut(), if pausing { LaneCut::Pause } else { LaneCut::Reset }, None);
+                    }
                 }
                 Some(SourceEvent::AudioData { tts, rate, channels, data, received_at, capture_nanos, media_lane }) => {
                     // Measure ingress age and the settle interval on the same
@@ -1611,10 +1692,11 @@ async fn audio_pump(
                         if let Some(packet) = media_lane {
                             if carlink.retired_lane(packet.lane) { continue; }
                             let replaced = carlink.observe_lane(packet.lane, packet.paused);
-                            if sync_carlink(out.as_mut(), replaced) && packet.music &&
-                                media_boundary_at.is_some_and(|cut| packet.started_at < cut) { continue; }
+                            sync_media(out.as_mut(), if replaced { LaneCut::Reset } else { LaneCut::Keep }, None);
                         }
-                        if media_boundary_at.is_some_and(|boundary| received_at < boundary ||
+                        let local_since = pending_skip.filter(|skip| skip.staged).map(|skip| skip.sent).or(media_since);
+                        if media_lane.is_some_and(|packet| packet.stale_music_read(local_since)) { continue; }
+                        if media_lane.is_none_or(|packet| packet.music) && local_since.is_some_and(|boundary| received_at < boundary ||
                             capture_nanos.is_some_and(|stamp| stamp < crate::timing::monotonic_at(boundary))) {
                             continue;
                         }
@@ -1711,10 +1793,17 @@ async fn audio_pump(
                     }
                     let queued_before = mix.len();
                     let mut converted_frames = 0;
+                    // A split read can finish after a skip. Carry its first byte
+                    // time through the resampler as well as the completed batch.
+                    let music_started = match media_lane {
+                        Some(packet) => packet.music.then_some(packet.started_at),
+                        None => Some(received_at),
+                    };
                     if tts {
                         remain.push(&data, fmt.0, fmt.1, mix_rate, mix);
                     } else {
-                        remain.push_timed(&data, fmt.0, fmt.1, mix_rate, mix, received_at, &mut media_source_spans);
+                        remain.push_timed(&data, fmt.0, fmt.1, mix_rate, mix, received_at,
+                            music_started.unwrap_or(received_at), &mut media_source_spans);
                         converted_frames = (mix.len() - queued_before) / 2;
                         // Retain resampler phase across SETUP. Drop any later output that
                         // still depends on a source fragment expired at installation.
@@ -1734,7 +1823,7 @@ async fn audio_pump(
                         }
                     } else {
                         media_queue_trace.observe_timed_push(queued_before / 2, &media_source_spans, converted_frames, overflow,
-                            received_at, capture_nanos, sender_id.map(|id| id.setup_accepted_at), &mut pacing.dropped);
+                            received_at, music_started, capture_nanos, sender_id.map(|id| id.setup_accepted_at), &mut pacing.dropped);
                         let span = crate::audio_pacing::StageSpan::since(intake_ns);
                         pacing.costs.pcm_enqueue.observe(span);
                     }
@@ -1759,19 +1848,45 @@ async fn audio_pump(
                 }
             }
             scheduled = tick.tick(), if !preferred_input => {
-                if carlink.has_lane() { sync_carlink(out.as_mut(), false); }
+                // A phone callback can overtake the mixer event on every source.
+                sync_media(out.as_mut(), LaneCut::Keep, None);
+                if let Some(skip) = pending_skip {
+                    let sent = skip.sent;
+                    let now = tokio::time::Instant::now();
+                    // Only a receiver with wire FLUSH can still retire the old
+                    // backlog on confirmation. Keep local-only playback prompt.
+                    let lookahead = if out.as_ref().is_some_and(|s| s.realtime_flush_enabled ||
+                        (s.stream_type() == 103 && !s.suppresses_buffered_player_flush())) {
+                        SPF.saturating_add(crate::audio_pacing::missed_source_frames(scheduled, now, mix_rate) as usize)
+                    } else { usize::MAX };
+                    if paused || now.into_std().saturating_duration_since(sent) >= track_change::SKIP_TTL ||
+                        media_since.is_some_and(|since| since >= sent) ||
+                        sender_id.is_some_and(|sender| sent < sender.setup_accepted_at) ||
+                        !out.as_ref().is_some_and(AudioOut::owns_audio) {
+                        pending_skip = None;
+                    } else if !skip.staged && media_queue_trace.music_in_next(sent, lookahead) {
+                        // Separate the old AAC partial *before* handing the new
+                        // head to the worker. Never wait for metadata or send
+                        // an unconfirmed receiver FLUSH on a key alone.
+                        let mixed = media_queue_trace.mixed_music_since(sent);
+                        let active = media_queue_trace.has_prompt() || !tts_mix.is_empty() ||
+                            !voice.mix.is_empty() || duck_hold > 0 || out.as_ref().is_some_and(AudioOut::aac_prompt_pending);
+                        let through = if active || mixed { None } else { out.as_ref().and_then(AudioOut::media_prefix) };
+                        pending_skip = Some(PendingSkip { staged: true, through, ..skip });
+                        retain_music(&mut media_mix, &mut media_remain, &mut media_queue_trace, sent, !mixed);
+                        if !mixed {
+                            clock_source_epoch = clock_source_epoch.wrapping_add(1);
+                            clock_source_changed_ns = crate::timing::monotonic_at(sent);
+                            if let Some(sender) = out.as_mut() {
+                                sender.invalidate_media_diagnostics();
+                                sender.retire_local_media(active);
+                            }
+                        }
+                        emit_log(&format!("TRACK-SKIP: pcm_first already_mixed={mixed} kept_frames={}", media_mix.len() / 2));
+                    }
+                }
                 if let Some(sender) = out.as_mut().filter(|sender|
                     initial_output && sender.suppresses_buffered_player_flush() && sender.packets_sent() == 0) {
-                    // A cut can arrive after sender installation, while the mixer event
-                    // is still queued behind the first encode or send tick.
-                    if let Some(cut) = auxiliary.latest_media_boundary()
-                        .filter(|cut| media_boundary_at.is_none_or(|last| *cut > last)) {
-                        media_boundary_at = Some(cut);
-                        clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
-                        clock_source_epoch = clock_source_epoch.wrapping_add(1);
-                        clock_source_changed_ns = crate::timing::monotonic_at(cut);
-                        sender.retire_queued_media_aac();
-                    }
                     sender.guard_first_buffered_record(&auxiliary, media_boundary_at);
                 }
                 let ownership = refresh_main_pcm_ownership(out.as_ref(), &auxiliary,
@@ -1899,13 +2014,17 @@ async fn audio_pump(
                     });
                 let mixed = &mut mixed[..(SPF + recovered) * 2];
                 let splice_gains = &mut media_splice_gains[..ready_media.min(SPF + recovered)];
-                media_queue_trace.take_splice_gains(splice_gains, mix_rate);
+                gateway_prompts.clear();
+                let gateway_prompt = media_queue_trace.take_mix_gains(splice_gains, mix_rate,
+                    out.as_ref().is_some_and(|a| a.uses_buffered_aac_worker() || a.uses_realtime_aac_worker())
+                        .then_some((&media_mix, &mut gateway_prompts)));
                 let defer_media_mix = main_owned && out.as_ref().is_some_and(AudioOut::supports_main_recovery);
                 let mut media_fade = out.as_mut().and_then(|sender| {
                     sender.observe_media_tick(rtp_generation, missed != 0, dropped_media);
                     if defer_media_mix { None } else { sender.media_recovery_fade() }
                 });
                 let measure_navigation_gain = navigation_levels.active() && main_owned;
+                let mut buffered_prompt = gateway_prompt;
                 for i in 0..mixed.len() / 2 {
                     // 混音队列里是**交错立体声**（每帧含 L、R 两个样本）。
                     // 之前每帧只取一个样本再左右都填它——只消费了一半数据、还把立体声
@@ -1933,6 +2052,7 @@ async fn audio_pump(
                         let (vl, vr) = if defer_voice { (0, 0) } else {
                             (take_or_zero(&mut voice.mix), take_or_zero(&mut voice.mix))
                         };
+                        buffered_prompt |= (tl | tr | vl | vr) != 0;
                         mixed[i * 2] = mix_audio_sample(ml,tl,vl,media_gain);
                         mixed[i * 2 + 1] = mix_audio_sample(mr,tr,vr,media_gain);
                     }
@@ -1956,6 +2076,7 @@ async fn audio_pump(
                     }
                     a.main_pcm_capture_nanos = media_clock.and_then(|clock| clock.1);
                     a.main_aac_probe = aac_probe;
+                    a.main_buffered_prompt = buffered_prompt;
                     // 静音时也发包：保持 RTP 时钟连续（车机按包排播）
                     let before = a.packets_sent();
                     let send_started = std::time::Instant::now();
@@ -1967,6 +2088,7 @@ async fn audio_pump(
                             navigation: &mut tts_mix, speech: (!defer_voice).then_some(&mut voice.mix),
                             media_gain: gain,
                             media_splice_gains: splice_gains,
+                            gateway_prompts: &gateway_prompts,
                             navigation_levels: measure_navigation_gain.then_some((&mut navigation_levels, ready_media)),
                         });
                         a.send_main_tick_with_recovery(mixed, generation, recovery_deadline, current_due, rtp_generation, aux_mix).await
@@ -3453,6 +3575,14 @@ pub struct MediaArrival {
     pub music: bool,
 }
 
+impl MediaArrival {
+    // The reader can span a switch even when decoding and delivery finish
+    // after it. This is a property of the source, independent of type 100/102/103.
+    fn stale_music_read(self, since: Option<std::time::Instant>) -> bool {
+        self.music && since.is_some_and(|cut| self.started_at < cut)
+    }
+}
+
 // Consume only media and navigation PCM. A reset also retires video and voice,
 // so it must continue through the normal source path after both lanes are flushed.
 fn route_corsair_audio(event: &CarLifeEvent, pipeline: &Mutex<crate::pipeline::Pipeline>,
@@ -3754,7 +3884,124 @@ mod audio_intent_tests {
     }
 
     #[test]
-    fn id9_local_boundary_survives_resume_but_not_sender_replacement() {
+    fn new_half_frame_survives_a_title_even_with_old_music_in_the_fifo() {
+        use crate::audio_pacing::{DroppedFrames, MediaQueueTrace};
+        let key = std::time::Instant::now() + Duration::from_millis(20);
+        let old = key - Duration::from_millis(20);
+        for (read, capture, keep) in [(key, None, true), (old, None, false), (key, Some(1), false)] {
+            let mut trace = MediaQueueTrace::default();
+            let mut drops = DroppedFrames::default();
+            let mut queue = VecDeque::from([-1i16, -2]);
+            trace.observe_push(0, 1, 0, old, None, &mut drops);
+            let mut converter = PcmToStereo::default();
+            let mut spans = Vec::new();
+            converter.push_timed(&123i16.to_le_bytes(), 48_000, 2, 48_000, &mut queue, key, read, &mut spans);
+            trace.observe_timed_push(1, &spans, 0, 0, key, Some(read), capture, None, &mut drops);
+            retain_music(&mut queue, &mut converter, &mut trace, key, true);
+            assert!(queue.is_empty());
+            if keep {
+                converter.push_timed(&456i16.to_le_bytes(), 48_000, 2, 48_000, &mut queue, key, key, &mut spans);
+                assert_eq!(queue, [123, 456]);
+            } else {
+                converter.push_timed(&789i16.to_le_bytes().repeat(2), 48_000, 2, 48_000, &mut queue, key, key, &mut spans);
+                assert_eq!(queue, [789, 789]);
+            }
+        }
+    }
+
+    #[test]
+    fn title_between_halves_of_the_first_stereo_frame_preserves_its_left_channel() {
+        use crate::audio_pacing::{DroppedFrames, MediaQueueTrace};
+        let mut trace = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let mut queue = VecDeque::new();
+        let mut spans = Vec::new();
+        let mut converter = PcmToStereo::default();
+        let key = std::time::Instant::now();
+        converter.push_timed(&123i16.to_le_bytes(), 48_000, 2, 48_000, &mut queue, key, key, &mut spans);
+        trace.observe_timed_push(0, &spans, 0, 0, key, Some(key), None, None, &mut drops);
+        retain_music(&mut queue, &mut converter, &mut trace, key, true);
+        let now = key + Duration::from_millis(5);
+        converter.push_timed(&456i16.to_le_bytes(), 48_000, 2, 48_000, &mut queue, now, now, &mut spans);
+        assert_eq!(queue, [123, 456]);
+    }
+
+    #[test]
+    fn late_gateway_music_is_fenced_before_buffered_or_realtime_encoding() {
+        let started_at = std::time::Instant::now();
+        let cut = started_at + Duration::from_millis(10);
+        let packet = MediaArrival { lane: 1, started_at, at: cut + Duration::from_millis(10),
+            paused: false, music: true };
+        assert!(!packet.stale_music_read(None));
+        assert!(packet.stale_music_read(Some(cut)));
+        assert!(!MediaArrival { started_at: cut, ..packet }.stale_music_read(Some(cut)));
+        assert!(!MediaArrival { music: false, ..packet }.stale_music_read(Some(cut)));
+    }
+
+    #[test]
+    fn queued_music_after_key_is_not_a_confirmation_and_only_one_wire_cut_is_due() {
+        use crate::audio_pacing::{DroppedFrames, MediaQueueTrace};
+        let input = crate::aux_audio::Input::default();
+        let mut changes = track_change::TrackChanges::default();
+        let mut trace = MediaQueueTrace::default();
+        let mut drops = DroppedFrames::default();
+        let old = std::time::Instant::now();
+        let sent = old + Duration::from_millis(10);
+        changes.dispatch(&input, SourceEvent::TrackSkip { at: sent }, sent);
+        trace.observe_push(0, SPF, 0, old, None, &mut drops);
+        trace.observe_push(SPF, SPF, 0, sent + Duration::from_millis(7), None, &mut drops);
+        assert!(!trace.music_in_next(sent, SPF));
+        trace.take_splice_gains(&mut [1.0; SPF], 48_000);
+        assert!(trace.music_in_next(sent, SPF));
+        let mut pending = Some(PendingSkip { sent, staged: true, through: None });
+        trace.take_splice_gains(&mut [1.0; SPF], 48_000);
+        assert!(trace.mixed_music_since(sent));
+        assert!(input.pending_media_cut(None).is_none());
+        let at = sent + Duration::from_millis(150);
+        changes.dispatch(&input, SourceEvent::PhoneMediaBoundary {
+            track_changed: true, player: 1, restart: false, at,
+        }, at);
+        let (cut, remote) = input.pending_media_cut(None).unwrap();
+        assert!(remote && PendingSkip::confirm(&mut pending, cut).is_some());
+        assert!(PendingSkip::confirm(&mut pending, cut).is_none());
+        assert!(input.pending_media_cut(Some(at)).is_none());
+    }
+
+    #[test]
+    fn a_followup_stop_cannot_replace_the_original_track_floor_or_retire_fresh_output() {
+        use crate::aux_audio::{CutKind, PlayerCut};
+        let key = std::time::Instant::now();
+        let track = key + Duration::from_millis(50);
+        let stop = PlayerCut { at: key + Duration::from_millis(90), generation: 3,
+            kind: CutKind::FollowupStop { track, since: key } };
+        for first_applied in [false, true] {
+            let mut trace = crate::audio_pacing::MediaQueueTrace::default();
+            let mut drops = crate::audio_pacing::DroppedFrames::default();
+            let mut since = None;
+            let mut queue = VecDeque::from([11i16, 11]);
+            queue.extend([22, 22].repeat(960));
+            let mut resampler = PcmToStereo::default();
+            trace.observe_push(0, 1, 0, key - Duration::from_millis(5), None, &mut drops);
+            trace.observe_push(1, 960, 0, key, None, &mut drops);
+            if first_applied {
+                let cut = PlayerCut { at: track, generation: 1, kind: CutKind::Track { since: key } };
+                assert!(cut_media_pcm(&mut queue, &mut resampler, &mut trace, cut, true, &mut since));
+                let mut head = [0.0; 480];
+                trace.take_splice_gains(&mut head, 48_000);
+                queue.drain(..960);
+            }
+            assert_eq!(cut_media_pcm(&mut queue, &mut resampler, &mut trace, stop, false, &mut since), !first_applied);
+            assert_eq!(since, Some(key));
+            assert_eq!(queue.len(), if first_applied { 960 } else { 1920 });
+            assert!(queue.iter().all(|&s| s == 22));
+            let mut gain = [0.0];
+            trace.take_splice_gains(&mut gain, 48_000);
+            assert_eq!(gain[0], if first_applied { 0.5 } else { 0.0 });
+        }
+    }
+
+    #[test]
+    fn local_boundary_survives_resume_but_not_sender_replacement_even_on_id9() {
         let input = crate::aux_audio::Input::default();
         let setup = std::time::Instant::now();
         let pause = setup + Duration::from_millis(1);
@@ -3763,12 +4010,25 @@ mod audio_intent_tests {
         let cut = input.playback_boundary(pause).unwrap();
         input.observe_phone_playback(true, resume);
 
-        assert!(!is_current_media_boundary(&input, cut, pause, None, false, None));
-        assert!(is_current_media_boundary(&input, cut, pause, Some(setup), false, None));
-        assert!(!is_current_media_boundary(&input, cut, pause, Some(setup), false, Some(pause)));
-        assert!(!is_current_media_boundary(&input, cut, pause, Some(resume), false, None));
-        assert!(is_current_media_boundary(&input, cut, pause, Some(resume), true, None));
-        assert!(!is_current_media_boundary(&input, cut, pause, Some(resume), true, Some(pause)));
+        let (local, remote) = input.pending_media_cut(None).unwrap();
+        assert_eq!(local.generation, cut);
+        assert!(!remote && input.boundary_guard(cut).is_none());
+        assert!(cut_belongs_to_sender(local.at, None, false));
+        assert!(cut_belongs_to_sender(local.at, Some(setup), false));
+        assert!(!cut_belongs_to_sender(local.at, Some(resume), false));
+        assert!(cut_belongs_to_sender(local.at, Some(resume), true));
+        assert!(input.pending_media_cut(Some(pause)).is_none());
+
+        let mut trace = crate::audio_pacing::MediaQueueTrace::default();
+        let mut drops = crate::audio_pacing::DroppedFrames::default();
+        let mut queue = VecDeque::from([11, 11, 22, 22]);
+        trace.observe_push(0, 1, 0, setup, None, &mut drops);
+        trace.observe_push(1, 1, 0, resume, None, &mut drops);
+        assert!(cut_media_pcm(&mut queue, &mut PcmToStereo::default(), &mut trace, local, remote, &mut None));
+        assert_eq!(queue, [22, 22]);
+        let mut gain = [0.0];
+        trace.take_splice_gains(&mut gain, 48_000);
+        assert_eq!(gain, [1.0]);
     }
 
     fn receiver_take() -> Value {
@@ -4380,7 +4640,7 @@ mod main_audio_command_tests {
     }
 
     #[derive(Clone, Copy, Debug)]
-    enum MusicChange { PauseResume, Reopen, FirstPacket, PhoneResume, LateDecode, LateCut, RepeatInit }
+    enum MusicChange { PauseResume, Reopen, FirstPacket, PhoneResume, LateDecode, LateCut, RepeatInit, TrackSkip, LateTitle }
 
     async fn check_carlink_change(change: MusicChange) {
         let (sender, peer, _) = output().await;
@@ -4394,9 +4654,14 @@ mod main_audio_command_tests {
             input.clone(), test_pipeline()));
         let mut wire = [0; 4096];
         peer.recv(&mut wire).await.unwrap();
-        let first_ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+        let decode = |packet: &[u8]| {
+            let n = packet.len();
+            let nonce = u64::from_le_bytes(packet[n-8..n].try_into().unwrap());
+            crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                &packet[12..n-8], &packet[4..12]).unwrap()
+        };
         let send = |event| events.send(event).unwrap();
-        let signal = |lane, active| send(SourceEvent::MediaTransportState { lane, active });
+        let signal = |lane, active| send(SourceEvent::MediaTransportState { lane, active, pause: !active });
         let pcm = |lane, at, sample: i16| send(SourceEvent::AudioData {
             tts: false, rate: 48_000, channels: 2, data: sample.to_le_bytes().repeat(SPF * 8),
             received_at: tokio::time::Instant::now().into_std(), capture_nanos: None,
@@ -4405,9 +4670,20 @@ mod main_audio_command_tests {
         let old = tokio::time::Instant::now().into_std();
         signal(5, true);
         pcm(5, old, 1100);
-        peer.recv(&mut wire).await.unwrap();
+        // Anchor to actual music. A real UDP socket can become readable
+        // after the paused Tokio clock has already advanced a silent tick.
+        let old_ts = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let n = peer.recv(&mut wire).await.unwrap();
+                let samples = decode(&wire[..n]);
+                if i16::from_be_bytes([samples[0], samples[1]]) == 1100 {
+                    break u32::from_be_bytes(wire[4..8].try_into().unwrap());
+                }
+            }
+        }).await.unwrap();
         let cut = tokio::time::Instant::now().into_std();
         let mut lane = 5;
+        let mut changes = track_change::TrackChanges::default();
         match change {
             MusicChange::PauseResume => { signal(5, false); signal(5, true); }
             MusicChange::Reopen => { lane = 6; signal(6, true); }
@@ -4417,10 +4693,27 @@ mod main_audio_command_tests {
                 send(SourceEvent::audio_init(false, 48_000, 2));
             }
             MusicChange::PhoneResume => {
-                input.observe_phone_playback(false, cut);
-                let generation = input.playback_boundary(cut).unwrap();
-                input.observe_phone_playback(true, cut + Duration::from_micros(1));
-                send(SourceEvent::MediaBoundary { generation, at: cut });
+                let pause = changes.dispatch(&input, SourceEvent::PhoneMediaPlayback {
+                    playing: false, stopped: false, player: 4, at: cut,
+                }, cut).unwrap();
+                let resume = cut + Duration::from_micros(1);
+                assert!(changes.dispatch(&input, SourceEvent::PhoneMediaPlayback {
+                    playing: true, stopped: false, player: 4, at: resume,
+                }, resume).is_none());
+                send(pause);
+            }
+            MusicChange::TrackSkip | MusicChange::LateTitle => {
+                send(changes.dispatch(&input, SourceEvent::TrackSkip { at: cut }, cut).unwrap());
+                // The MEDIA packet beats the metadata callback and its mixer event.
+                // The preceding late read still belongs to the old track.
+                pcm(5, old, 2100);
+                pcm(5, cut, 3200);
+                if matches!(change, MusicChange::TrackSkip) {
+                    let at = cut + Duration::from_millis(30);
+                    send(changes.dispatch(&input, SourceEvent::PhoneMediaBoundary {
+                        track_changed: true, restart: false, player: 4, at,
+                    }, at).unwrap());
+                }
             }
             MusicChange::LateDecode | MusicChange::LateCut => {
                 let generation = input.playback_boundary(cut).unwrap();
@@ -4431,19 +4724,107 @@ mod main_audio_command_tests {
                 if matches!(change, MusicChange::LateDecode) { pcm(5, old, 2100); }
             }
         }
-        if !matches!(change, MusicChange::LateCut) { pcm(lane, cut, 3200); }
+        if !matches!(change, MusicChange::LateCut | MusicChange::TrackSkip | MusicChange::LateTitle) {
+            pcm(lane, cut, 3200);
+        }
         signal(lane, true); // Redundant RESUME is not a new stream.
         if lane == 6 { signal(5, false); pcm(5, cut, 4100); }
         let n = peer.recv(&mut wire).await.unwrap();
         let ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
-        assert_eq!(ts.wrapping_sub(first_ts), 704, "{change:?}");
-        let nonce = u64::from_le_bytes(wire[n-8..n].try_into().unwrap());
-        let decoded = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
-            &wire[12..n-8], &wire[4..12]).unwrap();
-        let expected = if matches!(change, MusicChange::RepeatInit) { 1100 } else { 3200 };
-        assert_eq!(i16::from_be_bytes([decoded[0], decoded[1]]), expected, "{change:?}");
+        assert_eq!(ts.wrapping_sub(old_ts), SPF as u32, "{change:?}");
+        let decoded = decode(&wire[..n]);
+        if matches!(change, MusicChange::TrackSkip | MusicChange::LateTitle) {
+            let sample = |i: usize| i16::from_be_bytes([decoded[i * 4], decoded[i * 4 + 1]]);
+            assert_eq!(sample(0), 0);
+            assert_eq!(sample(240), 500); // 3200 * smoothstep(5ms / 20ms)
+            assert!(sample(351) > 500);
+            if matches!(change, MusicChange::LateTitle) {
+                // The first packet is already on the wire. Neither its position
+                // reset nor a delayed title may restart the 20ms envelope.
+                let at = cut + Duration::from_millis(30);
+                send(changes.dispatch(&input, SourceEvent::PhoneMediaBoundary {
+                    track_changed: false, restart: true, player: 4, at,
+                }, at).unwrap());
+                let at = cut + Duration::from_millis(760);
+                assert!(changes.dispatch(&input, SourceEvent::PhoneMediaBoundary {
+                    track_changed: true, restart: false, player: 4, at,
+                }, at).is_none());
+                let n = peer.recv(&mut wire).await.unwrap();
+                let next = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+                assert_eq!(next.wrapping_sub(ts), SPF as u32);
+                let pcm = decode(&wire[..n]);
+                let offset = (480 - SPF) * 4;
+                assert_eq!(i16::from_be_bytes([pcm[offset], pcm[offset+1]]), 1600);
+            }
+        } else {
+            let expected = if matches!(change, MusicChange::RepeatInit) { 1100 } else { 3200 };
+            assert_eq!(i16::from_be_bytes([decoded[0], decoded[1]]), expected, "{change:?}");
+        }
         task.abort();
         let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_title_after_continuous_pcm_flushes_once_at_the_saved_wire_position() {
+        let (mut sender, peer, _) = output().await;
+        let owner = crate::buffered_ownership::BufferedOwnership::default();
+        owner.publish(true);
+        sender.observe_main_stream(1, 2, 0, tokio::time::Instant::now().into_std(), &owner, None);
+        sender.realtime_flush_enabled = true;
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let (events, audio) = mpsc::unbounded_channel();
+        let (_commands, cmd) = mpsc::unbounded_channel();
+        let (claims, _claimed) = mpsc::channel(4);
+        let input = Arc::new(crate::aux_audio::Input::default());
+        let mut flush = input.realtime_flush.subscribe();
+        assert!(ready.send(sender).is_ok());
+        let task = tokio::spawn(audio_pump(Arc::default(), Arc::default(), claims, rx, audio, cmd,
+            input.clone(), test_pipeline()));
+        let mut wire = [0; 4096];
+        peer.recv(&mut wire).await.unwrap();
+        let mut changes = track_change::TrackChanges::default();
+        let sent = tokio::time::Instant::now().into_std();
+        events.send(changes.dispatch(&input, SourceEvent::TrackSkip { at: sent }, sent).unwrap()).unwrap();
+        events.send(SourceEvent::AudioData {
+            tts: false, rate: 48_000, channels: 2, data: 3200i16.to_le_bytes().repeat(SPF * 16),
+            received_at: sent, capture_nanos: None, media_lane: None,
+        }).unwrap();
+        // Ignore silent ticks already queued by the UDP socket before dispatch.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let n = peer.recv(&mut wire).await.unwrap();
+                let nonce = u64::from_le_bytes(wire[n-8..n].try_into().unwrap());
+                let pcm = crate::crypto::chacha_open(&[7; 32], &crate::crypto::nonce64(nonce),
+                    &wire[12..n-8], &wire[4..12]).unwrap();
+                if pcm.iter().any(|&byte| byte != 0) { break; }
+            }
+        }).await.unwrap();
+        let seq = u16::from_be_bytes(wire[2..4].try_into().unwrap());
+        let ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+        for _ in 0..4 { peer.recv(&mut wire).await.unwrap(); }
+        assert!(!flush.has_changed().unwrap());
+        let at = tokio::time::Instant::now().into_std();
+        events.send(changes.dispatch(&input, SourceEvent::PhoneMediaBoundary {
+            track_changed: true, restart: false, player: 1, at,
+        }, at).unwrap()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), flush.changed()).await.unwrap().unwrap();
+        let cut = (*flush.borrow_and_update()).unwrap();
+        assert_eq!((cut.seq, cut.ts), (seq, ts));
+        assert!(cut.playback_boundary);
+        let follow = at + Duration::from_millis(1);
+        assert!(changes.dispatch(&input, SourceEvent::PhoneMediaBoundary {
+            track_changed: false, restart: true, player: 1, at: follow,
+        }, follow).is_none());
+        peer.recv(&mut wire).await.unwrap();
+        assert!(!flush.has_changed().unwrap());
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_skip_keeps_first_new_music_and_rtp_clock_when_metadata_is_late() {
+        check_carlink_change(MusicChange::TrackSkip).await;
+        check_carlink_change(MusicChange::LateTitle).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -4481,6 +4862,11 @@ mod main_audio_command_tests {
             let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
             ownership.publish_with_gate(&gate, true);
             sender.set_ownership(gate);
+            // Each sender records SETUP on the system clock. Don't let CPU time
+            // spent in the previous case age this case's synthetic PCM before
+            // the pump starts. Keep the clock paused throughout the burst.
+            let lag = std::time::Instant::now().saturating_duration_since(tokio::time::Instant::now().into_std());
+            tokio::time::advance(lag).await;
             let clock = tokio::time::Instant::now().into_std();
             sender.observe_main_stream(19, 51, 0, clock - Duration::from_secs(4), &ownership, None);
             let (ready, rx) = tokio::sync::oneshot::channel();
@@ -4493,7 +4879,16 @@ mod main_audio_command_tests {
                 Arc::default(), test_pipeline()));
             let mut wire = [0; 4096];
             peer.recv(&mut wire).await.unwrap();
-            let initial_ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+            // While the real UDP socket becomes readable Tokio's paused clock
+            // can advance another silent tick. Finish startup before injecting
+            // the burst. Every packet after the send remains part of the test.
+            let mut initial_ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+            tokio::task::yield_now().await;
+            while peer.try_recv(&mut wire).is_ok() {
+                let ts = u32::from_be_bytes(wire[4..8].try_into().unwrap());
+                assert_eq!(ts.wrapping_sub(initial_ts), SPF as u32);
+                initial_ts = ts;
+            }
             // All sources overflow the same 500 ms FIFO. Only actual external
             // music has the socket evidence needed to splice the remaining tail.
             let received_at = tokio::time::Instant::now().into_std();
@@ -4518,7 +4913,7 @@ mod main_audio_command_tests {
                 let sample = |i: usize| i16::from_be_bytes([pcm[4*i], pcm[4*i+1]]);
                 let block = [sample(0), sample(120), sample(240)];
                 if !spliced && block[0] == 0 {
-                    assert_eq!(block, [0, 4000, 8000]);
+                    assert_eq!(block, [0, 4000, 8000], "music={music:?} tick={tick}");
                     spliced = true;
                 } else {
                     assert_eq!(block, [if spliced { 8000 } else { 2000 }; 3]);

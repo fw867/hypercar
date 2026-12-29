@@ -290,6 +290,20 @@ class CarWithMapDisplaySelectionTest {
         assertTrue(state.isCurrent(back))
     }
 
+    @Test fun carPlusHiddenHostIsDiagnosedWithoutAcceptingTheMapUntilItReturns() {
+        for ((window, expected) in listOf(
+            colorOsCarWindow.replace("mHasSurface=true", "mHasSurface=false") to "carplus_surface_unready",
+            colorOsCarWindow.replace("isVisible=true", "isVisible=false") to "carplus_host_hidden",
+            colorOsCarWindow.replace("isOnScreen=true", "isOnScreen=false") to "carplus_host_offscreen",
+            (colorOsCarWindow + "\n  mObscured=true") to "carplus_host_obscured",
+        )) {
+            var reason = ""
+            assertNull(colorOsSelect(car = window) { reason = it })
+            assertEquals(expected, reason)
+            assertEquals(10248, colorOsSelect()?.id)
+        }
+    }
+
     @Test fun colorOsRequiresACarPlusWindowOnTheExactDisplayAndTheOwnerOfTheExactMapToken() {
         val bound = colorOsMap.copy(windowToken = "abc10248", carPlusHostToken = "1234")
         assertEquals(bound, colorOsSelect())
@@ -298,8 +312,7 @@ class CarWithMapDisplaySelectionTest {
         assertNull(colorOsSelect(map = colorOsUcar(10247) + "\n" + colorOsUcar(10248)))
         for (car in listOf("", colorOsCarWindow.replace("10248", "0"), colorOsCarWindow.replace("10248", "10247"),
             colorOsCarWindow.replace("10124", "10125"), colorOsCarWindow.replace("u0 ", "u1 "),
-            colorOsCarWindow.replace("com.oplus.ocar", "com.oplus.ocar.other"),
-            colorOsCarWindow.replace("isVisible=true", "isVisible=false"), colorOsCarWindow + "\n  mObscured=true")) {
+            colorOsCarWindow.replace("com.oplus.ocar", "com.oplus.ocar.other"))) {
             var reason = ""
             assertNull(colorOsSelect(car = car) { reason = it })
             assertEquals("no_same_display_carplus_window", reason)

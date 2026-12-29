@@ -20,10 +20,12 @@ class AirplayServiceProbe(
 ) {
     data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?,
         val targetHost: String = "", val addresses: List<String> = listOf(host), val directResponder: String? = null,
-        val dualStackAddresses: List<String> = emptyList(), val srvResponder: String? = null)
+        val dualStackAddresses: List<String> = emptyList(), val srvResponder: String? = null,
+        val proofExpiresAtMs: Long = Long.MAX_VALUE)
 
     private fun AirplayDnsRecords.Endpoint.toEndpoint() =
-        Endpoint(host, port, instance, model, targetHost, addresses, directResponder, dualStackAddresses, srvResponder)
+        Endpoint(host, port, instance, model, targetHost, addresses, directResponder, dualStackAddresses, srvResponder,
+            proofExpiresAtMs)
 
     suspend fun browse(network: Network?, timeoutMillis: Long = 3_000, strictNetwork: Boolean = false,
         startQuery: () -> Boolean = { true },

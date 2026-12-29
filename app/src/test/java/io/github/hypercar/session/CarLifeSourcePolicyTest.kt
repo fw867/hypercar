@@ -7,6 +7,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun carPlusWechatRequiresOptInAndBmwKeysRequireTheRealProfile() {
+        val oppo = CarWithSourceProvider.Oppo
+        val id = HeadUnitProfiles.BMW_ID85.id
+        for (source in listOf("carwith", "car_ui", "system_carlife")) {
+            for (provider in listOf(oppo, CarWithSourceProvider.Xiaomi, null)) {
+                val carPlus = source == "carwith" && provider == oppo
+                assertEquals(carPlus, CarLifeSourcePolicy.carPlusWechat(source, provider, 36, true, true, true))
+                assertEquals(carPlus, CarLifeSourcePolicy.bmwPhoneKeys(source, provider, id, true))
+            }
+        }
+        assertTrue(CarLifeSourcePolicy.carPlusWechat("carwith", oppo, 37, true, true, true))
+        assertFalse(CarLifeSourcePolicy.carPlusWechat("carwith", oppo, 35, true, true, true))
+        assertFalse(CarLifeSourcePolicy.carPlusWechat("carwith", oppo, 36, false, true, true))
+        assertFalse(CarLifeSourcePolicy.carPlusWechat("carwith", oppo, 36, true, false, true))
+        assertFalse(CarLifeSourcePolicy.carPlusWechat("carwith", oppo, 36, true, true, false))
+        assertFalse(CarLifeSourcePolicy.bmwPhoneKeys("carwith", oppo, id, false))
+        for (profile in listOf(HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID9, HeadUnitProfiles.MOTORCYCLE))
+            assertFalse(CarLifeSourcePolicy.bmwPhoneKeys("carwith", oppo, profile.id, true))
+    }
+
     @Test fun roundedHudTripRequiresActualId85AndSystemCarLife() {
         assertTrue(CarLifeSourcePolicy.roundedHudTrip("system_carlife", HeadUnitProfiles.BMW_ID85))
         for (profile in listOf(HeadUnitProfiles.MOTORCYCLE, HeadUnitProfiles.BMW_ID6, HeadUnitProfiles.BMW_ID9))

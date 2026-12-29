@@ -6,6 +6,7 @@ import io.github.hypercar.navigation.NavigationLane
 import io.github.hypercar.navigation.ProjectedHudSource
 import io.github.hypercar.navigation.UpcomingNavigationManeuver
 import java.math.BigDecimal
+import java.math.RoundingMode
 import java.util.BitSet
 
 /** One AirPlay session, including iAP2 reauthentication and component resubscriptions. */
@@ -106,6 +107,11 @@ internal class RouteGuidanceSession(
         this.laneGuidanceSupported = laneGuidanceSupported
         this.maneuverSupported = maneuverSupported
         this.maneuverTextLimits = maneuverTextLimits
+        if (ccnc) {
+            for ((id, limits) in maneuverTextLimits.entries.take(8)) {
+                log("HUD: ccNC component=$id instruction_limit=${limits.instruction} next_road_limit=${limits.nextRoad} current_road_limit=${roadLimits[id]}")
+            }
+        }
         log("HUD: 0x1d01 receive_52xx=${supported?.toString() ?: "unknown"} receive_5204=$laneGuidanceSupported")
     }
 
@@ -248,8 +254,12 @@ internal class RouteGuidanceSession(
     private fun distanceFields(first: Int, meters: Long): List<ByteArray> {
         // MGU22 display units are separate from the text: 0 = kilometers, 2 = meters.
         val kilometers = meters >= 1000
-        val text = if (kilometers) BigDecimal.valueOf(meters, 3).stripTrailingZeros().toPlainString()
-            else meters.toString()
+        // ccNC can display 4.8 km but renders a three-decimal value as 47xx km
+        // (#607). Keep the binary distance exact, including for the next maneuver.
+        val text = if (kilometers) {
+            val km = BigDecimal.valueOf(meters, 3)
+            (if (ccnc) km.setScale(1, RoundingMode.HALF_UP) else km).stripTrailingZeros().toPlainString()
+        } else meters.toString()
         return listOf(Iap2Csm.u32(first, meters), Iap2Csm.string(first + 1, text),
             Iap2Csm.u8(first + 2, if (kilometers) 0 else 2))
     }

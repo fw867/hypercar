@@ -8432,7 +8432,10 @@ mod tests {
         assert_eq!(header[4], 1);
         let mut config = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
         old_peer.read_exact(&mut config).await.unwrap();
-        timeout(Duration::from_secs(2), old_peer.read_exact(&mut header)).await.unwrap().unwrap();
+        // Allow the normal first-frame window to seal the 1 MiB fixture.
+        // The backpressure interval starts when we receive its header.
+        timeout(GENERIC_FIRST_IDR_WINDOW, old_peer.read_exact(&mut header)).await
+            .expect("missing first IDR header before applying backpressure").unwrap();
         assert_eq!(header[4], 0);
         CARD.store(2, Ordering::Release);
         // Sustain real TCP backpressure past the former 750 ms whole-record deadline.

@@ -1,5 +1,7 @@
 package io.github.hypercar.carui
 
+import androidx.compose.ui.graphics.Color
+
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.ZipEntry
@@ -31,6 +33,42 @@ class ThemeMaterialTest {
         assertEquals(theme, ThemeTransfer.fromLink(ThemeTransfer.link(theme)))
     }
 
+    @Test fun sharedSweepRespectsPanelAxisAndSidebarGapIsInDp() {
+        val json = JSONObject(theme.json)
+        json.put("sideDock", JSONObject("""{"box":[8,20,72,960],"gap":8,"buttonSize":72,"alignment":"center","material":"tide"}"""))
+        json.getJSONObject("widgets").getJSONObject("dock").put("statusWidth", 120).put("iconFrame", false)
+        json.getJSONObject("widgets").getJSONObject("music").put("coverSize", 96).put("contentAlign", "center")
+        json.getJSONObject("materials").getJSONObject("tide").put("sweepWidth", 50).put("sweepIntensity", .25)
+        val pack = ThemeTransfer.fromFile(json.toString().toByteArray()).pack
+        val side = requireNotNull(pack.sideDockLayout(2736, 800, 1.66f))
+        assertEquals(side.rail.right + 13, side.page.x)
+        assertEquals(2736, side.page.right)
+        assertEquals("center", side.appearance.dockOptions.alignment)
+        val dock = pack.widgets.getValue(DesktopSlot.DOCK)
+        assertFalse(dock.dockOptions.iconFrame)
+        assertEquals(120, dock.dockOptions.statusWidth)
+        assertEquals(CoverLayout(96, "center"), pack.widgets.getValue(DesktopSlot.MUSIC).coverLayout)
+        val material = requireNotNull(dock.material)
+        assertSame(material, side.appearance.material)
+        assertEquals(.25f, material.sweepIntensity, 0f)
+        val vertical = sweepAxis(100f, 600f, material.sweepWidth)
+        assertTrue(vertical.vertical)
+        assertFalse(sweepAxis(600f, 100f, 50).vertical)
+        assertEquals(-300f, vertical.offset(0f), 0f)
+        assertEquals(600f, vertical.offset(1f), 0f)
+    }
+
+    @Test fun flatWallpaperUsesExactOpaqueDayAndNightColorsOnly() {
+        val json = JSONObject(theme.json)
+        json.put("wallpaper", JSONObject("""{"day":{"color":"#D6E4F1"},"night":{"color":"#1C202C"}}"""))
+        val wall = requireNotNull(ThemeTransfer.fromFile(json.toString().toByteArray()).pack.wallpaper)
+        val day = requireNotNull(wall.day.fill)
+        assertEquals(Color(0xFFD6E4F1), day.opaqueSolid(false))
+        assertEquals(Color(0xFF1C202C), wall.night.fill?.opaqueSolid(true))
+        assertNull(day.copy(opacity = 99).opaqueSolid(false))
+        assertNull(theme.pack.wallpaper?.day?.fill?.opaqueSolid(false))
+    }
+
     @Test fun refusesAmbiguousUnboundedOrExecutableEffects() {
         fun reject(change: JSONObject.() -> Unit) {
             val item = JSONObject(theme.json).apply(change)
@@ -41,6 +79,10 @@ class ThemeMaterialTest {
         reject { tide().put("shader", "source") }
         reject { tide().put("refraction", 1.1) }
         reject { tide().put("blur", 33) }
+        reject { tide().put("sweepWidth", 101) }
+        reject { tide().put("sweepIntensity", -0.1) }
+        reject { getJSONObject("widgets").getJSONObject("dock").put("gap", 12) }
+        reject { getJSONObject("widgets").getJSONObject("music").put("contentVertical", "left") }
         reject { tide().getJSONObject("border").put("width", -1) }
         reject { tide().getJSONObject("background").getJSONArray("colors").put("#FFFFFF") }
         reject { getJSONObject("widgets").getJSONObject("dock").put("material", "missing") }

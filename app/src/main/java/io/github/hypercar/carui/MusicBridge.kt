@@ -43,19 +43,87 @@ internal const val APPLE_MUSIC_PACKAGE = "com.apple.android.music"
 
 // Only two explicit rejections allow a transport fallback. A lost reply
 // cannot tell us whether the player already processed that edge.
-internal fun sendPlayerKey(pkg: String, send: (Int) -> Boolean): Boolean {
-    if (pkg != APPLE_MUSIC_PACKAGE) return false
+private enum class KeyReply { ACCEPTED, REJECTED, UNKNOWN }
+
+private fun sendKeyEdges(send: (Int) -> Boolean): KeyReply {
     val down = runCatching { send(KeyEvent.ACTION_DOWN) }.getOrNull()
     val up = runCatching { send(KeyEvent.ACTION_UP) }.getOrNull()
-    return down != false || up != false
+    return when {
+        down == true || up == true -> KeyReply.ACCEPTED
+        down == false && up == false -> KeyReply.REJECTED
+        else -> KeyReply.UNKNOWN
+    }
 }
 
-private fun MediaController.sendCardKey(code: Int): Boolean {
+internal fun sendPlayerKey(pkg: String, accepted: (() -> Unit)? = null, send: (Int) -> Boolean): Boolean {
+    if (pkg != APPLE_MUSIC_PACKAGE) return false
+    val reply = sendKeyEdges(send)
+    if (reply == KeyReply.ACCEPTED) accepted?.invoke()
+    return reply != KeyReply.REJECTED
+}
+
+// Only for discrete next/previous presses. Publish outside dispatch's session
+// callback so a failed audio notification can never cause a second key.
+internal fun dispatchTrackSkip(usage: Int, session: (Int, Int) -> Boolean, system: (Int) -> Unit,
+                               accepted: (() -> Unit)?): String {
+    if (usage != 0xB5 && usage != 0xB6) return "unsupported"
+    var uncertain = false
+    val route = CarMediaKeys.dispatch(usage, session = { code ->
+        val reply = sendKeyEdges { action -> session(code, action) }
+        uncertain = reply == KeyReply.UNKNOWN
+        reply != KeyReply.REJECTED
+    }, system = system)
+    if (uncertain) return "selected-session-unconfirmed"
+    accepted?.invoke()
+    return route
+}
+
+private fun MediaController.sendCardKey(code: Int, accepted: (() -> Unit)?): Boolean {
     val now = SystemClock.uptimeMillis()
-    return sendPlayerKey(packageName) { action ->
+    return sendPlayerKey(packageName, accepted) { action ->
         dispatchMediaButtonEvent(KeyEvent(now, now, action, code, 0))
     }
 }
+
+// Stamp before the Binder call so a player callback arriving during dispatch
+// can supersede the command. Only a completed dispatch may publish the stamp.
+internal fun trackSkipNotice(code: Int, key: CarMediaKeys.Receipt, current: () -> CarMediaKeys.Receipt?,
+                             publish: (Long, Long) -> Unit): (() -> Unit)? {
+    if (key.engine == 0L || key.video != null ||
+        (code != KeyEvent.KEYCODE_MEDIA_NEXT && code != KeyEvent.KEYCODE_MEDIA_PREVIOUS)) return null
+    val dispatchedNs = System.nanoTime()
+    return {
+        val live = current()
+        if (live != null && key.engine == live.engine && key.matches(live.generation, live.selection)) {
+            publish(key.engine, dispatchedNs)
+        }
+    }
+}
+
+// One registration owns one identity. A player can clear metadata between two
+// songs, and a same-token refresh can discover the next song before its callback.
+internal class PlayerTrackBoundary {
+    private var id: String? = null
+    private var text: MusicTrackText? = null
+
+    fun observe(mediaId: String?, track: MusicTrackText?): Boolean {
+        val newId = mediaId?.takeIf(String::isNotBlank)
+        val newText = track?.takeIf { it.title.isNotBlank() }
+        val previous = text
+        // A title and its artist can arrive in separate updates. A missing
+        // artist conveys no change and must not erase a known one.
+        val changed = if (id != null && newId != null) id != newId
+            else previous != null && newText != null && (previous.title != newText.title ||
+                previous.artist.isNotBlank() && newText.artist.isNotBlank() && previous.artist != newText.artist)
+        if (changed || newId != null) id = newId
+        if (changed || newText != null && (previous?.title != newText.title || newText.artist.isNotBlank())) text = newText
+        return changed
+    }
+}
+
+private fun PlayerTrackBoundary.observeMetadata(pkg: String, value: MediaMetadata?): Boolean =
+    value != null && observe(playbackMediaId(pkg, value.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)),
+        musicTrackText(value::getString))
 
 // A home can outlive its receiver session, and a player can outlive both.
 internal data class MusicCardOwner(val home: Long, val session: Long) {
@@ -154,11 +222,27 @@ internal fun <T : Any, K> shortVideoPauseTargets(
 internal fun supersedesMusicResume(selected: String, pending: String?, autoPlayPending: Boolean) =
     autoPlayPending || pending != null && pending != selected
 
+internal data class ConnectMedia(val pkg: String, val projection: Boolean)
+
+// Only the card host can launch a projected app. A former music session must
+// never be the fallback for an unavailable projection or an empty follow target.
+internal fun connectMedia(mode: MusicCardMode, fixed: String, current: String?,
+    defaultPlayer: String, preferred: String?, saved: String?): ConnectMedia? {
+    val projected = mode == MusicCardMode.PROJECTION
+    val target = if (projected) fixed.ifBlank { current.orEmpty() }
+        else defaultPlayer.ifBlank { preferred ?: saved ?: current.orEmpty() }
+    return target.takeIf { it.isNotBlank() }?.let { ConnectMedia(it, projected) }
+}
+
+internal fun needsConnectPlay(state: Int?) = state != PlaybackState.STATE_PLAYING &&
+    state != PlaybackState.STATE_BUFFERING && state != PlaybackState.STATE_CONNECTING
+
 /** Capture the selection before queuing work. A user transport command supersedes autoplay. */
 internal class MusicLaunchRequest(
     private val owner: Long, private val selection: Long, private val browser: Any?,
     private val autoCommand: Long? = null,
 ) {
+    val automatic get() = autoCommand != null
     fun matches(engine: Long, revision: Long, scope: Any?, command: Long, taken: Boolean): Boolean =
         owner == engine && selection == revision && browser === scope &&
             (autoCommand == null || owner != 0L && !taken && autoCommand == command)
@@ -266,6 +350,42 @@ data class MediaPlaybackPositionAnchor(val positionMs: Long, val updatedAtMs: Lo
     internal fun hasDiscontinuity(next: MediaPlaybackPositionAnchor): Boolean =
         next.updatedAtMs > updatedAtMs &&
             kotlin.math.abs(next.positionMs.toDouble() - positionAt(next.updatedAtMs, 0)) > 1_500
+
+    internal inline fun reportDiscontinuity(next: MediaPlaybackPositionAnchor, report: (restart: Boolean) -> Unit) {
+        if (hasDiscontinuity(next)) report(next.positionMs in 0L..1_500L)
+    }
+}
+
+/** PlaybackState and metadata callbacks have independent delivery times on the same token. */
+internal class PlayerPlaybackBoundary(initialUpdateMs: Long?, initial: MediaPlaybackPositionAnchor?, nowMs: Long) {
+    private var latestMs = initialUpdateMs?.takeIf { it in 1..nowMs } ?: 0L
+    private var trackSinceMs = 0L
+    private var anchor = initial?.takeIf { it.updatedAtMs in 1..nowMs }
+
+    fun trackChanged(nowMs: Long) {
+        trackSinceMs = nowMs
+        anchor = null
+    }
+
+    fun accept(state: Int?, updatedMs: Long?, receivedMs: Long, position: MediaPlaybackPositionAnchor?,
+               report: (restart: Boolean) -> Unit): Boolean {
+        // Position timestamps may be equal across PAUSED and PLAYING, or omitted.
+        if (updatedMs != null && updatedMs in 1..receivedMs) {
+            if (updatedMs < latestMs) return false
+            latestMs = updatedMs
+        }
+        // Pre-change positions can still carry a valid state transition, but
+        // they cannot establish the new song's first position.
+        if (position != null && position.updatedAtMs in trackSinceMs..receivedMs) {
+            anchor?.reportDiscontinuity(position, report)
+            anchor = position
+        } else when (state) {
+            PlaybackState.STATE_BUFFERING, PlaybackState.STATE_CONNECTING, PlaybackState.STATE_SKIPPING_TO_NEXT,
+            PlaybackState.STATE_SKIPPING_TO_PREVIOUS, PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM -> Unit
+            else -> anchor = null
+        }
+        return true
+    }
 }
 
 data class MediaPlaybackDetails(
@@ -906,7 +1026,7 @@ object MusicBridge {
     private val snapshotEpoch = MusicSnapshotEpoch()
     private val trackEpoch = MediaTrackEpoch()
     private var lastRefreshAt = 0L
-    private var callback: MediaController.Callback? = null
+    private var callback: PlayerCallback? = null
     private var callbackController: MediaController? = null
     private var callbackRegistered = false
     @Volatile internal var audioListenerSnapshot = "listener=false callback=false target=none state=null"
@@ -1005,7 +1125,8 @@ object MusicBridge {
     }
     private val playbackCommand = java.util.concurrent.atomic.AtomicLong()
     private var autoPlayPending = false
-    private var autoPlayDeadline = 0L
+    private data class PendingPlay(val media: ConnectMedia, val deadline: Long)
+    private var pendingPlay: PendingPlay? = null
     @Volatile private var receiverAudioTake: (() -> Boolean)? = null
 
     /** A permanent receiver Take cancels pending connect autoplay, including a late audio-ready callback. */
@@ -1018,7 +1139,7 @@ object MusicBridge {
             if (!current()) return@onMusicThread
             receiverAudioTake = current
             autoPlayPending = false
-            autoPlayDeadline = 0L
+            pendingPlay = null
             resumePackage = null
             context.getSharedPreferences("car_playback", Context.MODE_PRIVATE).edit().remove("resume_package").apply()
             if (locked == null || observedPlaying !== locked || locked.switchRevision != packageSwitchRevision.get()) {
@@ -1100,7 +1221,9 @@ object MusicBridge {
                 // from the player without interpreting its initial state as a play action.
                 playback = runCatching { player.playbackState }.getOrNull()
                 snapshotEpoch.playbackChanged()
-                registerPlayerCallback(player)
+                // Keep the first skip after reconnect observable even if the
+                // player only sends metadata when the next song starts.
+                registerPlayerCallback(player, seed = runCatching { player.metadata }.getOrNull())
             }
         }
         if (_state.value.available && _state.value.title.isNotBlank()) {
@@ -1118,7 +1241,7 @@ object MusicBridge {
         mediaDiagnosticCount = 0
         carAudioReady = false
         autoPlayPending = CarUiSettings.autoPlayOnConnect && receiverAudioTake?.invoke() != true
-        autoPlayDeadline = 0L
+        pendingPlay = null
         val pending = pendingResume
         pendingResume = null
         pending?.run()
@@ -1170,18 +1293,18 @@ object MusicBridge {
         HyperCarRepo.log("MUSIC: 音频就绪检查 carConnected=$carConnected pending=$autoPlayPending autoPlayCfg=${CarUiSettings.autoPlayOnConnect} defaultPkg=${CarUiSettings.defaultMusicPackage} resume=$resumePackage")
         if (carConnected) {
             carAudioReady = true
-            // **去掉 `resumePackage == null` 这个门槛**（2026-10-31 实测）：
-            // 上次断连时会把当时的播放器写进 resume_package 并在 attach() 时读回，
-            // 于是冷启动时 resumePackage 一开始就非空 → 自动播放整段被跳过，
-            // 而 resumeAfterReconnect() 又因为没有会话直接 return，结果永远不拉。
-            // 现在只要「开了自动播放」就执行；resumePackage 只作为 pkg 的兜底来源。
             if (autoPlayPending && CarUiSettings.autoPlayOnConnect) {
                 val command = playbackCommand.get()
-                val pkg = CarUiSettings.defaultMusicPackage.takeIf { it.isNotBlank() }
-                    ?: preferredPackage ?: resumePackage ?: controller?.packageName
-                if (pkg != null) {
-                    resumePackage = pkg
-                    autoPlayDeadline = SystemClock.elapsedRealtime() + 15_000
+                val media = connectMedia(CarUiSettings.musicCardMode, CarUiSettings.musicCardProjectionPackage,
+                    controller?.packageName, CarUiSettings.defaultMusicPackage, preferredPackage, resumePackage)
+                pendingPlay = media?.let { PendingPlay(it, SystemClock.elapsedRealtime() + 15_000) }
+                resumePackage = media?.pkg
+                if (media == null || media.projection) {
+                    // An existing projection starts itself. Only resume its own paused
+                    // session after the host has confirmed the new viewport.
+                    playbackPrefs?.edit()?.remove("resume_package")?.apply()
+                } else {
+                    val pkg = media.pkg
                     val ctx = service
                     if (ctx != null && controller?.packageName != pkg) {
                         selectPackage(ctx, pkg, launchOnPhone = false, automatic = true)
@@ -1272,7 +1395,9 @@ object MusicBridge {
 
     private fun launchCurrent(request: MusicLaunchRequest, pkg: String) =
         request.matches(playbackEngine, packageSwitchRevision.get(), browserScope, playbackCommand.get(),
-            receiverAudioTake?.invoke() == true) && !MediaCardProjection.ownsPlayer(pkg)
+            receiverAudioTake?.invoke() == true) && !MediaCardProjection.ownsPlayer(pkg) &&
+            (!request.automatic || CarUiSettings.autoPlayOnConnect && CarUiSettings.musicCardMode == MusicCardMode.INFO &&
+                CarUiSettings.defaultMusicPackage.let { it.isBlank() || it == pkg })
 
     private suspend fun launchMusicApp(ctx: Context, pkg: String, request: MusicLaunchRequest): String {
         val grant = ShizukuTools.currentGrant
@@ -1379,7 +1504,7 @@ object MusicBridge {
         main.removeCallbacks(progressTicker)
         carAudioReady = false
         autoPlayPending = false
-        autoPlayDeadline = 0L
+        pendingPlay = null
         // 不要只信 controller：切 App 后它可能还指向旧的会话。断连时把所有
         // 正在播放的 MediaSession 都暂停，避免手机外放/后台继续响。
         val s = service
@@ -1419,12 +1544,20 @@ object MusicBridge {
 
     private fun resumeAfterReconnect() {
         if (!carConnected || !carAudioReady || receiverAudioTake?.invoke() == true) return
-        if (autoPlayDeadline > 0 && SystemClock.elapsedRealtime() > autoPlayDeadline) {
-            resumePackage = null
-            autoPlayDeadline = 0L
-            HyperCarRepo.log("MUSIC: 自动播放等待媒体会话超时")
-        }
         val pkg = resumePackage ?: return
+        pendingPlay?.let { pending ->
+            val selected = connectMedia(CarUiSettings.musicCardMode, CarUiSettings.musicCardProjectionPackage,
+                controller?.packageName, CarUiSettings.defaultMusicPackage, preferredPackage, pkg)
+            if (SystemClock.elapsedRealtime() > pending.deadline || !CarUiSettings.autoPlayOnConnect ||
+                pending.media != selected || pending.media.pkg != pkg) {
+                cancelAutoPlay()
+                return
+            }
+        }
+        if (CarUiSettings.autoPlayOnConnect && CarUiSettings.musicCardMode == MusicCardMode.PROJECTION) {
+            val target = CarUiSettings.musicCardProjectionPackage.ifBlank { controller?.packageName.orEmpty() }
+            if (target != pkg || !MediaCardProjection.automaticReady(pkg)) return
+        }
         val s = service ?: return
         val sessions = runCatching {
             s.getSystemService(MediaSessionManager::class.java)?.getActiveSessions(
@@ -1432,18 +1565,21 @@ object MusicBridge {
             )
         }.getOrNull().orEmpty()
         val target = sessions.firstOrNull { it.packageName == pkg } ?: return
-        runCatching { target.transportControls.play() }.onSuccess {
+        runCatching {
+            if (needsConnectPlay(target.playbackState?.state)) target.transportControls.play()
+        }.onSuccess {
             resumePackage = null
-            autoPlayDeadline = 0L
+            pendingPlay = null
             playbackPrefs?.edit()?.remove("resume_package")?.apply()
             HyperCarRepo.log("MUSIC: 车机音频已就绪，恢复 $pkg")
         }.onFailure { HyperCarRepo.log("MUSIC: 恢复播放失败 ${it.message}") }
     }
 
-    private fun registerPlayerCallback(player: MediaController) {
+    private fun registerPlayerCallback(player: MediaController, seed: MediaMetadata? = metadata) {
         unregisterPlayerCallback()
         val context = sessionContext ?: return
-        val listener = sessionCallback(playbackEngine)
+        snapshotEpoch.metadataChanged()
+        val listener = PlayerCallback(playbackEngine, player.packageName, seed)
         callback = listener
         // Each registration gets its own Binder callback endpoint even when the token is reused.
         callbackRegistered = runCatching {
@@ -1461,19 +1597,27 @@ object MusicBridge {
         callbackRegistered = false
     }
 
-    private fun sessionCallback(owner: Long) = object : MediaController.Callback() {
-        private var lastPlayingAnchor = playingAnchor(playback)
+    private class PlayerCallback(private val owner: Long, private val pkg: String, seed: MediaMetadata?) :
+        MediaController.Callback() {
+        // PlaybackAudioResume can synchronously report a player already playing during construction.
+        private val playerGeneration = sessionGeneration
+        private val tracks = PlayerTrackBoundary().also { it.observeMetadata(pkg, seed) }
+        private val positions = PlayerPlaybackBoundary(playback?.lastPositionUpdateTime, playingAnchor(playback),
+            SystemClock.elapsedRealtime())
         private val audioResume = PlaybackAudioResume(playback?.state,
-            onPlaying = { HyperCarRepo.notifyMediaPlayback(owner, true) },
-            onPause = { HyperCarRepo.notifyMediaPlayback(owner, false) },
+            onPlaying = { HyperCarRepo.notifyMediaPlayback(owner, playing = true, stopped = false, player = playerGeneration) },
+            onPause = { HyperCarRepo.notifyMediaPlayback(owner, playing = false, stopped = it, player = playerGeneration) },
         )
+        fun observeTrack(value: MediaMetadata?) {
+            if (callback !== this || owner != playbackEngine || playerGeneration != sessionGeneration) return
+            if (tracks.observeMetadata(pkg, value)) {
+                positions.trackChanged(SystemClock.elapsedRealtime())
+                HyperCarRepo.notifyMediaBoundary(owner, trackChanged = true, player = playerGeneration, restart = false)
+            }
+        }
         override fun onMetadataChanged(value: MediaMetadata?) {
             if (callback !== this) return
-            val previous = metadata
-            if (previous != null && value != null && mediaTrackChanged(previous, value)) {
-                lastPlayingAnchor = null
-                HyperCarRepo.notifyMediaBoundary(owner)
-            }
+            observeTrack(value)
             snapshotEpoch.metadataChanged()
             metadata = value
             publish()
@@ -1481,21 +1625,14 @@ object MusicBridge {
         override fun onPlaybackStateChanged(value: PlaybackState?) {
             if (callback !== this) return
             val receivedAtBootMs = SystemClock.elapsedRealtime()
+            val accepted = positions.accept(value?.state, value?.lastPositionUpdateTime, receivedAtBootMs,
+                playingAnchor(value)) { restart ->
+                HyperCarRepo.notifyMediaBoundary(owner, trackChanged = false, player = playerGeneration, restart = restart)
+            }
+            if (!accepted) return
             val callbackQueueId = value?.knownActiveQueueId()
             queueEvidence.observeCallback(callbackQueueId)
             snapshotEpoch.playbackChanged()
-            val position = playingAnchor(value)
-            if (position != null) {
-                val previousPosition = lastPlayingAnchor
-                if (previousPosition?.hasDiscontinuity(position) == true) {
-                    HyperCarRepo.notifyMediaBoundary(owner)
-                }
-                if (previousPosition == null || position.updatedAtMs >= previousPosition.updatedAtMs) {
-                    lastPlayingAnchor = position
-                }
-            } else if (value?.state != PlaybackState.STATE_BUFFERING && value?.state != PlaybackState.STATE_CONNECTING) {
-                lastPlayingAnchor = null
-            }
             val resumed = audioResume.onState(value?.state)
             playback = value
             recordAudioListener("stateCallback resumeIntent=$resumed", force = resumed)
@@ -1531,17 +1668,6 @@ object MusicBridge {
         state?.takeIf { it.state == PlaybackState.STATE_PLAYING && it.position >= 0 &&
             it.lastPositionUpdateTime > 0 && it.playbackSpeed.isFinite() && it.playbackSpeed > 0f }
             ?.let { MediaPlaybackPositionAnchor(it.position, it.lastPositionUpdateTime, it.playbackSpeed) }
-
-    private fun mediaTrackChanged(previous: MediaMetadata, current: MediaMetadata): Boolean {
-        val pkg = controller?.packageName
-        val previousId = playbackMediaId(pkg, previous.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))
-        val currentId = playbackMediaId(pkg, current.getString(MediaMetadata.METADATA_KEY_MEDIA_ID))
-        if (!previousId.isNullOrBlank() && !currentId.isNullOrBlank()) return previousId != currentId
-        val before = musicTrackText(previous::getString)
-        val after = musicTrackText(current::getString)
-        return before.title.isNotBlank() && after.title.isNotBlank() &&
-            (before.title != after.title || before.artist != after.artist)
-    }
 
     private fun clearController() {
         stopDisplayObserver()
@@ -1861,7 +1987,7 @@ object MusicBridge {
         sessionContext = context
         playbackPrefs = context.getSharedPreferences("car_playback", Context.MODE_PRIVATE)
         val browser = browserScope
-        if (browser == null && !handoff) resumePackage = playbackPrefs?.getString("resume_package", null)
+        if (browser == null && !handoff && pendingPlay == null) resumePackage = playbackPrefs?.getString("resume_package", null)
         preferredPackage = musicSessionPreference(handoff, preferredPackage, browser?.chosen,
             CarUiSettings.defaultMusicPackage, playbackPrefs?.getString("preferred_package", null))
         permissionDenied = false
@@ -1999,7 +2125,10 @@ object MusicBridge {
             } else if (target != null) {
                 // Notifications/refresh can repair a missing player callback, but a delayed
                 // discovery snapshot must not replace newer metadata or playback callbacks.
-                if (snapshotEpoch.acceptsMetadata(epoch)) metadata = snapshot.metadata
+                if (snapshotEpoch.acceptsMetadata(epoch)) {
+                    callback?.observeTrack(snapshot.metadata)
+                    metadata = snapshot.metadata
+                }
                 if (snapshotEpoch.acceptsPlayback(epoch)) playback = snapshot.playback
                 if (snapshotEpoch.acceptsQueue(epoch)) updateQueue(snapshot.queue)
                 ratingType = snapshot.ratingType
@@ -2196,7 +2325,7 @@ object MusicBridge {
         val command = playbackCommand.incrementAndGet()
         pendingResume = null
         autoPlayPending = false
-        autoPlayDeadline = 0L
+        pendingPlay = null
         // Browser controls must not erase the saved CarPlay resume request.
         if (browserScope != null) return command
         // Explicit user playback controls supersede the saved automatic-resume request.
@@ -2277,6 +2406,11 @@ object MusicBridge {
         CarUiCaster.running && owner.matches(CarReceiverUi.state.value.session, sessionGeneration) &&
             observedSelectionRevision == packageSwitchRevision.get()
 
+    private fun skipNotice(code: Int, player: MediaController?, key: CarMediaKeys.Receipt = keyReceipt()) =
+        trackSkipNotice(code, key, { if (controller === player) keyReceipt() else null }) { owner, at ->
+            HyperCarRepo.notifyTrackSkip(owner, at)
+        }
+
     internal fun cardKey(owner: MusicCardOwner, code: Int) = onMusicThread(wait = false) {
         if (!ownsCard(owner)) return@onMusicThread
         val target = controller ?: return@onMusicThread
@@ -2299,7 +2433,8 @@ object MusicBridge {
         }
         runCatching {
             if (target !== controller || !ownsCard(owner)) return@runCatching
-            if (target.sendCardKey(code) || target !== controller || !ownsCard(owner)) return@runCatching
+            val sent = skipNotice(code, target)
+            if (target.sendCardKey(code, sent) || target !== controller || !ownsCard(owner)) return@runCatching
             val controls = target.transportControls
             when (code) {
                 KeyEvent.KEYCODE_MEDIA_PLAY -> controls.play()
@@ -2308,6 +2443,7 @@ object MusicBridge {
                 KeyEvent.KEYCODE_MEDIA_PREVIOUS -> controls.skipToPrevious()
                 else -> Unit
             }
+            sent?.invoke()
         }.onFailure {
             HyperCarRepo.log("MUSIC: card key=$code failed=${it.javaClass.simpleName}")
         }
@@ -2356,9 +2492,19 @@ object MusicBridge {
         c.transportControls.pause()
     }
 
-    fun next() {
+    fun next() = voiceSkip(KeyEvent.KEYCODE_MEDIA_NEXT)
+    fun previous() = voiceSkip(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+
+    private fun voiceSkip(code: Int) {
         appleCardSeeks.advance()
-        controller?.transportControls?.skipToNext()
+        val key = keyReceipt()
+        val player = controller ?: return
+        val controls = player.transportControls
+        if (player !== controller || key.engine != playbackEngine ||
+            !key.matches(sessionGeneration, packageSwitchRevision.get())) return
+        val sent = skipNotice(code, player, key)
+        if (code == KeyEvent.KEYCODE_MEDIA_NEXT) controls.skipToNext() else controls.skipToPrevious()
+        sent?.invoke()
     }
 
     fun playFromSearch(query: String): Boolean {
@@ -2430,7 +2576,9 @@ object MusicBridge {
                     val controls = player.transportControls
                     val before = _state.value.mediaDetails
                     if (!consume(false) || !valid()) return@runCatching "stale"
+                    val dispatchedNs = System.nanoTime()
                     if (usage == 0xb5) controls.skipToNext() else controls.skipToPrevious()
+                    if (samePlayer() && current()) HyperCarRepo.notifyTrackSkip(owner, dispatchedNs)
                     // Observation only. A missing metadata update must never retry a skip.
                     launch observe@{
                         kotlinx.coroutines.delay(1200)
@@ -2679,7 +2827,17 @@ object MusicBridge {
             val generation = sessionGeneration
             val now = SystemClock.uptimeMillis()
             fun event(code: Int, action: Int) = android.view.KeyEvent(now, now, action, code, 0)
-            val route = CarMediaKeys.dispatch(resolved, session = { code ->
+            fun systemKey(code: Int) {
+                val audio = context.getSystemService(android.media.AudioManager::class.java) ?: error("AudioManager unavailable")
+                audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_DOWN))
+                audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_UP))
+            }
+            val route = if (resolved == 0xB5 || resolved == 0xB6) {
+                val sent = skipNotice(CarMediaKeys.keyCode(resolved), target, receipt)
+                dispatchTrackSkip(resolved, { code, action ->
+                    target?.dispatchMediaButtonEvent(event(code, action)) ?: false
+                }, ::systemKey, sent)
+            } else CarMediaKeys.dispatch(resolved, session = { code ->
                 if (target == null) false else if (resolved != usage && (resolved == 0xB0 || resolved == 0xB1)) {
                     val pause = resolved == 0xB1
                     if (pause) target.transportControls.pause() else target.transportControls.play()
@@ -2692,11 +2850,7 @@ object MusicBridge {
                     if (trace) HyperCarRepo.log("MEDIA-KEY: dispatch=$diagnosticId downAccepted=$down upAccepted=$up")
                     down || up
                 }
-            }, system = { code ->
-                val audio = context.getSystemService(android.media.AudioManager::class.java) ?: error("AudioManager unavailable")
-                audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_DOWN))
-                audio.dispatchMediaKeyEvent(event(code, android.view.KeyEvent.ACTION_UP))
-            }, selectedOnly = deferred || ((CarMediaKeys.isToggle(usage) || resolved != usage) && target != null))
+            }, system = ::systemKey, selectedOnly = deferred || ((CarMediaKeys.isToggle(usage) || resolved != usage) && target != null))
             val owner = playbackEngine
             if (trace) main.postDelayed({
                 if (carConnected && playbackEngine == owner && mediaDiagnosticId == diagnosticId) {
@@ -2705,11 +2859,6 @@ object MusicBridge {
             }, 1000)
             HyperCarRepo.log("MEDIA-KEY: id=$diagnosticId source=$source usage=0x${usage.toString(16)} resolved=0x${resolved.toString(16)} before=$beforeState key=${CarMediaKeys.keyCode(resolved)} route=$route target=${target?.packageName ?: "system"}（派发不代表播放器已执行）")
         }.onFailure { HyperCarRepo.log("MEDIA-KEY: 派发失败 usage=0x${usage.toString(16)}: ${it.message}") }
-    }
-
-    fun previous() {
-        appleCardSeeks.advance()
-        controller?.transportControls?.skipToPrevious()
     }
 
     private val appleCardSeeks = AppleCardSeeks()

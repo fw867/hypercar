@@ -16,6 +16,7 @@ pub(super) struct BufferedTransport {
     endpoint: Option<(TcpStream, BufferedControl)>,
     encoder_generation: u64,
     sequence: u32,
+    last_record: Option<(u64, u32, u32)>,
     buffer_bytes: u32,
     priming_bytes: u32,
     pub(super) written: u64,
@@ -34,10 +35,14 @@ impl BufferedTransport {
         self.endpoint.as_ref().is_some_and(|(_, control)| control.suppresses_player_flush())
     }
 
+    pub(super) fn last_record(&self, grant: u64) -> Option<(u32, u32)> {
+        self.last_record.filter(|last| last.0 == grant).map(|(_, seq, ts)| (seq, ts))
+    }
+
     pub(super) fn flush_media_boundary(&self, input: &std::sync::Arc<crate::aux_audio::Input>,
-        playback: u64, grant: u64, at: std::time::Instant) -> bool {
+        playback: u64, grant: u64, at: std::time::Instant, through: Option<(u32, u32)>) -> bool {
         self.endpoint.as_ref().is_some_and(|(_, control)| control.request_media_boundary(
-            crate::buffered_control::MediaBoundary { input: input.clone(), playback, grant, at }))
+            crate::buffered_control::MediaBoundary { input: input.clone(), playback, grant, at, through }))
     }
 
     pub(super) fn media_boundary_pending(&self) -> bool {
@@ -50,6 +55,7 @@ impl BufferedTransport {
             endpoint: Some((data, control)),
             encoder_generation,
             sequence: 103 << 16,
+            last_record: None,
             buffer_bytes,
             written: 0,
             payload_bytes: 0,
@@ -136,6 +142,7 @@ impl BufferedTransport {
                 raw.len(), packet.len(), now/1000, now.saturating_sub(start)/1000));
         }
         control.packet_written(wire_seq, timestamp).await?;
+        self.last_record = Some((expected_generation, wire_seq, timestamp));
         self.sequence = (self.sequence + 1) & SEQUENCE_MASK;
         self.endpoint = Some((data, control));
         Ok(true)

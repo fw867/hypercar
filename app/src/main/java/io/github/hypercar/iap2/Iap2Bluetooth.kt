@@ -1023,7 +1023,7 @@ class Iap2Bluetooth internal constructor(
         var failure: String? = null
         var queued = "none"
         fun withdraw(server: BluetoothServerSocket, primary: Boolean) {
-            if (!sameListener() || busy() || inbound() || probe.finished) return
+            if (!sameListener() || busy() || probe.finished || sessionInFlight()) return
             // No accept worker has ever owned this server. Bound the last read
             // to the rollback path, outside all monitors, never on a live listener.
             val socket = runCatching { server.accept(10) }.getOrNull() ?: return
@@ -1033,9 +1033,11 @@ class Iap2Bluetooth internal constructor(
                 val arrival = captureRfcommStamp(SystemClock.uptimeMillis())
                 val remote = safeAddress(socket.remoteDevice)
                 synchronized(this) {
-                    val stamp = probe.stagedArrival(arrival, selection, peer, remote)
-                    if (stamp != null && bmwProbe === probe &&
-                        matchesArrivalSelection(stamp, peer) && sameListener() && !busy() && !sessionInFlight() && !inbound()) {
+                    // Any accept can interrupt publication, including a rejected
+                    // peer. Only an admitted car can supersede a queued socket.
+                    if (bmwProbe !== probe || !sameListener() || busy() || sessionInFlight()) return@synchronized
+                    val stamp = probe.stagedArrival(arrival, selection, peer, remote, lastInboundAdmission.get())
+                    if (stamp != null && matchesArrivalSelection(stamp, peer)) {
                         acceptSocket(socket, worker, entry, stamp)
                         handedOff = true
                     }

@@ -643,6 +643,25 @@ private fun ProjectionControlSwitches(source: String, connected: Boolean, shizuk
         },
         enabled = state.enabled,
     )
+    if (carPlus && state.checked && profile != null && android.os.Build.VERSION.SDK_INT >= 36) {
+        var wechat by remember(profile) { mutableStateOf(SettingsStore.carPlusWechat(profile)) }
+        SwitchRow(
+            title = stringResource(R.string.phone_carplus_wechat),
+            subtitle = stringResource(R.string.phone_carplus_wechat_hint),
+            checked = wechat,
+            enabled = state.enabled,
+            onCheckedChange = { value ->
+                scope.launch {
+                    if (state.canChange(ShizukuTools.verifyReady(), connectedNow || HyperCarRepo.hasCurrentSession,
+                            source == SettingsStore.carSource) && profile == HeadUnitProfiles.selection().profile?.id &&
+                        SettingsStore.carPlusCallAudio(profile)) {
+                        SettingsStore.setCarPlusWechat(profile, value)
+                        wechat = value
+                    }
+                }
+            },
+        )
+    }
 }
 
 @Composable

@@ -338,6 +338,7 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
     }
     var focusedToken: String? = null
     var mapVerified = !anonymous
+    var hostFailure = "no_same_display_carplus_window"
     val hosts = mutableSetOf<String>()
     val headers = windows.indices.filter { windows[it].trimStart().startsWith("Window #") }
     for ((index, start) in headers.withIndex()) {
@@ -357,15 +358,23 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
             continue
         }
         if (owner[2] != CarWithSourceProvider.Oppo.packageName || owner[1].toIntOrNull() != carUid) continue
-        if (fields.any { it.trimStart().startsWith("mHasSurface=true isReadyForDisplay()=true") } &&
-            fields.any { it.trim() == "isVisible=true" } && fields.any { it.trim() == "isOnScreen=true" } &&
-            (!anonymous || fields.none { "mObscured=true" in it })) {
-            hosts.add(identity[1])
-            if (focused) focusedToken = identity[1]
+        // #609: distinguish a hidden host from a missing host without a second dump.
+        val failure = when {
+            fields.none { it.trimStart().startsWith("mHasSurface=true isReadyForDisplay()=true") } -> "carplus_surface_unready"
+            fields.none { it.trim() == "isVisible=true" } -> "carplus_host_hidden"
+            fields.none { it.trim() == "isOnScreen=true" } -> "carplus_host_offscreen"
+            anonymous && fields.any { "mObscured=true" in it } -> "carplus_host_obscured"
+            else -> null
         }
+        if (failure != null) {
+            hostFailure = failure
+            continue
+        }
+        hosts.add(identity[1])
+        if (focused) focusedToken = identity[1]
     }
     if (!mapVerified) return denied("unverified_amap_owner")
-    if (hosts.isEmpty()) return denied("no_same_display_carplus_window")
+    if (hosts.isEmpty()) return denied(hostFailure)
     if (!anonymous) return source to map
 
     // The two dumps can straddle a card/fullscreen transition. For an unfocused

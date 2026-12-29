@@ -13,7 +13,7 @@ internal class AirplayDnsRecords(
 ) {
     data class Endpoint(val host: String, val port: Int, val instance: String, val model: String?, val targetHost: String = "",
         val addresses: List<String> = listOf(host), val directResponder: String? = null, val dualStackAddresses: List<String> = emptyList(),
-        val srvResponder: String? = null)
+        val srvResponder: String? = null, val proofExpiresAtMs: Long = Long.MAX_VALUE)
     data class Question(val labels: List<String>, val type: Int) {
         constructor(name: String, type: Int) : this(name.trimEnd('.').split('.'), type)
     }
@@ -22,15 +22,22 @@ internal class AirplayDnsRecords(
         val expires: Long, val flush: Boolean, val received: Long, val goodbye: Boolean, val peer: String?,
         val priorFamily: Record? = null,
     ) {
-        fun directSource(time: Long, ipv6: Boolean): String? =
-            peer?.takeIf { (':' in it) == ipv6 } ?:
-                priorFamily?.takeIf { it.expires > time && it.peer?.contains(':') == ipv6 }?.peer
+        fun observation(time: Long, ipv6: Boolean): Record? =
+            if (peer?.contains(':') == ipv6) this
+            else priorFamily?.takeIf { it.expires > time && it.peer?.contains(':') == ipv6 }
+
+        fun directSource(time: Long, ipv6: Boolean): String? = observation(time, ipv6)?.peer
 
         fun matches(other: Record): Boolean =
             owner == other.owner && type == other.type && value == other.value && target == other.target
     }
     private val cache = mutableListOf<Record>()
     private val browsedInstances = mutableSetOf<List<String>>()
+    // H3 collects both families, preferring a directly verified IPv4 hotspot.
+    // An older SRV still inside the cache-flush grace period must not resurface
+    // when its replacement expires or is withdrawn.
+    private val strictHotspot = preserveDirectIpv4 && verifyByFamily
+    private val latestSrv = mutableMapOf<List<String>, Record>()
 
     fun accept(data: ByteArray, length: Int, scopeId: Int = 0, peer: String? = null) {
         if (length !in 12..data.size) return
@@ -156,6 +163,7 @@ internal class AirplayDnsRecords(
                     }
                     if (!matched && record.type == 12) cache += record.copy(expires = time + 1000)
                 } else {
+                    if (strictHotspot && record.type == 33) latestSrv[record.owner] = record
                     // A duplicate on the other family cannot extend the original sender's TTL.
                     // Retain at most one opposite-family observation, never a chain.
                     val ipv6 = record.peer?.contains(':')
@@ -213,6 +221,7 @@ internal class AirplayDnsRecords(
         val listed = cache.filter { it.type == 12 && !it.goodbye }.mapNotNull { it.target }.toSet()
         cache.filter { it.type == 33 && (!verifyByFamily || !it.goodbye) && (it.owner !in browsedInstances || it.owner in listed) }
             .groupBy { it.owner }.values.map { it.last() }.forEach { service ->
+            if (strictHotspot && latestSrv[service.owner]?.matches(service) != true) return@forEach
             val port = service.value.toInt()
             val host = requireNotNull(service.target)
             val model = cache.lastOrNull { it.owner == service.owner && it.type == 16 }?.value?.ifEmpty { null }
@@ -223,9 +232,14 @@ internal class AirplayDnsRecords(
             // unambiguous PTR/SRV and both address records from the advertised receiver itself.
             val peer = service.peer
             val uniqueService = cache.none { it.type == 33 && it.owner == service.owner && it !== service && !it.goodbye }
-            val dualStack = if (peer != null && !service.goodbye && uniqueService &&
-                cache.any { it.type == 12 && it.target == service.owner && !it.goodbye && it.peer == peer }) {
-                records.filter { !it.goodbye && it.peer == peer }.map { it.value }.takeIf { addresses ->
+            // Interleaved PTR/A/AAAA packets can replace the latest sender of
+            // an identical record. Use that sender's own unexpired observation.
+            fun fromPeer(record: Record): Record? = if (strictHotspot && peer != null)
+                record.observation(time, ':' in peer)?.takeIf { it.peer == peer }
+            else record.takeIf { it.peer == peer }
+            val listing = cache.firstOrNull { it.type == 12 && it.target == service.owner && !it.goodbye }
+            val dualStack = if (peer != null && !service.goodbye && uniqueService && listing?.let(::fromPeer) != null) {
+                records.filter { !it.goodbye && fromPeer(it) != null }.map { it.value }.takeIf { addresses ->
                     addresses.any { ':' in it } && addresses.count { ':' !in it } == 1 &&
                         addresses.any { EndpointScope.sameAddressOnNetwork(it, peer) }
                 }.orEmpty()
@@ -246,6 +260,20 @@ internal class AirplayDnsRecords(
             }
             val directV4 = directAddress(false)
             val directV6 = if (verifyByFamily) directAddress(true) else null
+            fun proofExpiry(address: Record): Long {
+                val ipv6 = address.type == 28
+                val ptr = checkNotNull(listing)
+                var until = minOf(checkNotNull(ptr.observation(time, ipv6)).expires,
+                    checkNotNull(service.observation(time, ipv6)).expires,
+                    checkNotNull(address.observation(time, ipv6)).expires)
+                if (dualStack.isNotEmpty()) {
+                    until = minOf(until, service.expires, checkNotNull(fromPeer(ptr)).expires)
+                    for (rr in records) if (rr.value in dualStack) {
+                        fromPeer(rr)?.let { until = minOf(until, it.expires) }
+                    }
+                }
+                return until
+            }
             // A box can list its gateway before its own A record.
             val ordered = if (preserveDirectIpv4 && directV4 != null && records.first() !== directV4)
                 listOf(directV4) + records.filterNot { it === directV4 } else records
@@ -253,7 +281,8 @@ internal class AirplayDnsRecords(
                 val direct = address.value.takeIf { address === directV4 || address === directV6 }
                 val endpoint = Endpoint(address.value, port, service.owner.joinToString("."), model, host.joinToString("."),
                     listOf(address.value) + candidates.filter { it != address.value }, direct, dualStack,
-                    peer.takeIf { preserveDirectIpv4 || verifyByFamily })
+                    peer.takeIf { preserveDirectIpv4 || verifyByFamily },
+                    if (strictHotspot && direct != null) proofExpiry(address) else Long.MAX_VALUE)
                 if (accept(endpoint)) return endpoint
             }
         }

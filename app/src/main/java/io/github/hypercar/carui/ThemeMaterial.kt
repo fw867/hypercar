@@ -13,6 +13,7 @@ internal data class PanelMaterial(
     val blur: Int, val refraction: Float, val angle: Int, val highlight: Float,
     val glow: Color?, val glowRadius: Int, val shadow: Int, val texture: String,
     val motion: String?, val speed: Int,
+    val sweepWidth: Int = 38, val sweepIntensity: Float = .13f,
 )
 
 internal data class ThemePicture(val name: String, val sha256: String, val bytes: Int)
@@ -86,7 +87,7 @@ internal object MaterialFormat {
             require(id.matches(name))
             val item = o.getJSONObject(name)
             item.only("background", "radius", "border", "blur", "refraction", "highlight", "innerGlow",
-                "shadow", "texture", "motion", "speed")
+                "shadow", "texture", "motion", "speed", "sweepWidth", "sweepIntensity")
             val rim = if (item.has("border")) item.getJSONObject("border") else null
             val shine = if (item.has("highlight")) item.getJSONObject("highlight") else null
             shine?.only("angle", "intensity")
@@ -101,7 +102,8 @@ internal object MaterialFormat {
                 item.num("blur", 0..32, 0), item.scalar("refraction", 1.0, 0f),
                 shine?.num("angle", 0..360, 90) ?: 90, shine?.scalar("intensity", 1.0, .25f) ?: 0f,
                 glow?.let { color(it.get("color") as String) }, glow?.num("radius", 1..24, 8) ?: 0,
-                item.num("shadow", 0..16, 0), texture, motion, item.num("speed", 1..4, 1))
+                item.num("shadow", 0..16, 0), texture, motion, item.num("speed", 1..4, 1),
+                item.num("sweepWidth", 5..100, 38), item.scalar("sweepIntensity", 1.0, .13f))
         }
     }
 }

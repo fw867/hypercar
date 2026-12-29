@@ -4294,6 +4294,8 @@ async fn navigation_retries_only_declared_formats_then_reuses_pcm_and_restores_m
             fixture_audio_formats(info)[1] = Value::dict(vec![
                 ("type", Value::int(101)), ("audioType", Value::str("default")), ("audioOutputFormats", Value::int(mask))]);
         }, Input::for_session(true, false)).await;
+        f.peer.set_nodelay(true).unwrap();
+        let _clock = stepped_audio_clock();
         let mut ids = std::collections::HashSet::new();
         for turn in 0..2 {
             let kind = Kind::Navigation;
@@ -4339,10 +4341,14 @@ async fn navigation_pcm_reuses_the_stream_and_sends_no_silent_rtp_between_prompt
             fixture_audio_formats(info)[1] = Value::dict(vec![
                 ("type",Value::int(101)), ("audioType",Value::str("default")), ("audioOutputFormats",Value::int(mask))]);
         }, Input::for_session(true, false)).await;
+        // Each 5 ms prompt fits in one RTP packet. A single late real tick
+        // could retire the entire prompt before this test observes it.
+        f.peer.set_nodelay(true).unwrap();
+        let _clock = stepped_audio_clock();
         let kind = Kind::Navigation;
         f.input.init(kind, 48_000, 1);
         assert_eq!(f.input.push(kind, 48_000, 1, &[0; 480]), super::Route::Drop);
-        let mut first = None;
+        let mut first: Option<(u16, u32, u32)> = None;
         for value in [10_000i16, -4000i16] {
             assert_eq!(f.input.push(kind, 48_000, 1, &value.to_le_bytes().repeat(240)), super::Route::Independent);
             if first.is_none() {
@@ -4356,7 +4362,7 @@ async fn navigation_pcm_reuses_the_stream_and_sends_no_silent_rtp_between_prompt
             f.ack(&duck, None).await;
             let packet = retained_navigation_rtp(&f).await;
             if let Some((seq, ts, _)) = first {
-                assert_eq!(packet.0, seq + 1);
+                assert_eq!(packet.0, seq.wrapping_add(1));
                 assert!(packet.1.wrapping_sub(ts) > 352);
                 assert_eq!(packet.1.wrapping_sub(ts) % 352, 0);
             }

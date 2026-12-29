@@ -15,6 +15,9 @@ pub(crate) struct MediaBoundary {
     pub(crate) playback: u64,
     pub(crate) grant: u64,
     pub(crate) at: Instant,
+    // A delayed title may arrive after the first new record. In that case
+    // never extend the FLUSHBUFFERED range to the current writer position.
+    pub(crate) through: Option<(u32, u32)>,
 }
 
 struct Playback {
@@ -57,6 +60,7 @@ struct Stream {
     failure: OnceLock<String>,
     mode: OnceLock<Mode>,
     playing_generation: parking_lot::Mutex<Option<u64>>,
+    last_player_flush: parking_lot::Mutex<Option<(u64, u32, u32)>>,
 }
 
 impl Stream {
@@ -173,9 +177,14 @@ impl Stream {
 
     async fn flush_media_boundary(&self, state: &Mutex<Playback>, boundary: &MediaBoundary) {
         let deadline = boundary.deadline();
-        let Ok(locked) = tokio::time::timeout_at(deadline.into(), state.lock()).await else { return; };
-        let cutoff = locked.last_written.filter(|_| locked.losses == boundary.grant);
-        drop(locked);
+        // A saved prefix was captured after packet_written. It does not need
+        // to contend with the next song's TCP reservation or stop its writer.
+        let cutoff = if let Some(point) = boundary.through {
+            Some(point)
+        } else {
+            let Ok(locked) = tokio::time::timeout_at(deadline.into(), state.lock()).await else { return; };
+            locked.last_written.filter(|_| locked.losses == boundary.grant)
+        };
         let Some((seq, ts)) = cutoff else { return; };
         let Ok(_ordered) = tokio::time::timeout_at(deadline.into(), self.channel.buffered_commands.lock()).await else { return; };
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { return; };
@@ -185,7 +194,7 @@ impl Stream {
                 !owner.owned || owner.losses != boundary.grant ||
                 Instant::now() >= deadline { return None; }
             let _playback = boundary.input.boundary_guard(boundary.playback)?;
-            Some(write())
+            crate::realtime_flush::write_prefix_once(&self.last_player_flush, (boundary.grant, seq, ts), write)
         };
         let last_sample = ts.wrapping_add(self.samples_per_packet.saturating_sub(1));
         let result = self.request_while("FLUSHBUFFERED", Value::dict(vec![
@@ -287,7 +296,8 @@ impl BufferedControl {
         let (boundaries, mut pending) = watch::channel::<Option<MediaBoundary>>(None);
         let boundary_state = boundaries.clone();
         let stream = Arc::new(Stream { channel, uri, anchor_uri, sample_rate, samples_per_packet,
-            ownership: changes.clone(), retired: retired.clone(), failure: OnceLock::new(), mode: OnceLock::new(), playing_generation: Default::default() });
+            ownership: changes.clone(), retired: retired.clone(), failure: OnceLock::new(), mode: OnceLock::new(),
+            playing_generation: Default::default(), last_player_flush: Default::default() });
         let state = Arc::new(Mutex::new(Playback { losses, last_written: None, start_requested: false }));
         let observer = stream.clone();
         let playback = state.clone();
@@ -340,7 +350,8 @@ impl BufferedControl {
     }
 
     pub(crate) fn media_boundary_pending(&self) -> bool {
-        self.boundaries.borrow().as_ref().is_some_and(|boundary| Instant::now() < boundary.deadline())
+        self.boundaries.borrow().as_ref().is_some_and(|boundary|
+            boundary.through.is_none() && Instant::now() < boundary.deadline())
     }
 
     pub(crate) fn suppresses_player_flush(&self) -> bool { self.suppress_player_flush }
@@ -539,6 +550,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_title_flush_stops_before_the_already_written_new_record() {
+        let (mut control, _, mut peer) = pair().await;
+        let grant = control.loss_generation();
+        assert!(control.prepare_packet(7, u32::MAX - 31, grant).await.unwrap());
+        control.packet_written(7, u32::MAX - 31).await.unwrap();
+        anchor(&mut peer, i64::from(u32::MAX - 31), 42).await;
+        timeout(Duration::from_secs(1), async {
+            while !control.prepare_packet(8, 992, grant).await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        control.packet_written(8, 992).await.unwrap();
+        let input = Arc::new(crate::aux_audio::Input::default());
+        let at = Instant::now();
+        let playback = input.playback_boundary(at).unwrap();
+        assert!(control.request_media_boundary(MediaBoundary {
+            input, playback, grant, at, through: Some((7, u32::MAX - 31)),
+        }));
+        // Keep the next AU reserved while the control writer sends FLUSH.
+        assert!(control.prepare_packet(9, 2016, grant).await.unwrap());
+        let (flush, body) = request(&mut peer, "FLUSHBUFFERED").await;
+        assert_eq!(body.get("flushUntilSeq"), Some(&Value::int(7)));
+        assert_eq!(body.get("flushUntilTS"), Some(&Value::int(991)));
+        control.packet_written(9, 2016).await.unwrap();
+        reply(&mut peer, &flush, 200, None).await;
+    }
+
+    #[tokio::test]
     async fn playback_boundary_flushes_written_prefix_without_pausing_the_stream() {
         let (mut control, _, mut peer) = pair().await;
         let grant = control.loss_generation();
@@ -548,7 +587,7 @@ mod tests {
         let input = Arc::new(crate::aux_audio::Input::default());
         let at = Instant::now();
         let playback = input.playback_boundary(at).unwrap();
-        assert!(control.request_media_boundary(MediaBoundary { input, playback, grant, at }));
+        assert!(control.request_media_boundary(MediaBoundary { input, playback, grant, at, through: None }));
         assert!(!control.prepare_packet(8, 992, grant).await.unwrap());
         let (flush, body) = request(&mut peer, "FLUSHBUFFERED").await;
         assert_eq!(body.get("flushUntilSeq"), Some(&Value::int(7)));
@@ -574,7 +613,7 @@ mod tests {
         let input = Arc::new(crate::aux_audio::Input::default());
         let at = Instant::now();
         let playback = input.playback_boundary(at).unwrap();
-        assert!(control.request_media_boundary(MediaBoundary { input: input.clone(), playback, grant, at }));
+        assert!(control.request_media_boundary(MediaBoundary { input: input.clone(), playback, grant, at, through: None }));
         input.playback_boundary(at);
         drop(ordered);
         let mut data = [0; 64];
@@ -593,7 +632,7 @@ mod tests {
         let input = Arc::new(crate::aux_audio::Input::default());
         let at = Instant::now();
         let playback = input.playback_boundary(at).unwrap();
-        let boundary = MediaBoundary { input, playback, grant, at };
+        let boundary = MediaBoundary { input, playback, grant, at, through: None };
         let deadline = boundary.deadline();
         assert!(control.request_media_boundary(boundary));
         assert!(!control.prepare_packet(6, 1124, grant).await.unwrap());
@@ -776,7 +815,7 @@ mod tests {
         let input = Arc::new(crate::aux_audio::Input::default());
         let at = Instant::now();
         let playback = input.playback_boundary(at).unwrap();
-        assert!(!control.request_media_boundary(MediaBoundary { input, playback, grant: generation, at }));
+        assert!(!control.request_media_boundary(MediaBoundary { input, playback, grant: generation, at, through: None }));
         assert!(!control.media_boundary_pending());
         assert!(timeout(Duration::from_millis(30), peer.peek(&mut byte)).await.is_err());
         assert!(control.prepare_packet(8, ts + 1024, generation).await.unwrap());

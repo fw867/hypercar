@@ -334,6 +334,7 @@ struct SessionEnd {
     probe_setup_replies: Mutex<VecDeque<(u64, i32)>>,
     cluster_ingress: Arc<crate::cluster_screen::Ingress>,
     aibox_startup: std::sync::OnceLock<()>,
+    ccnc_parking: std::sync::OnceLock<()>,
     // SETUP and the first control changeModes can share a TCP read, before
     // the event connection has installed its business reply callback.
     aibox_setup: std::sync::OnceLock<tokio::sync::Notify>,
@@ -535,6 +536,7 @@ struct ResourceChange {
 #[derive(Default)]
 struct PendingModeChanges {
     aibox_screen_seen: bool,
+    ccnc_screen_claims: usize,
     all: usize,
     navigation_updates: usize,
     navigation_takes: usize,
@@ -579,12 +581,14 @@ struct PendingModeChange<'a> {
     change: Option<Arc<ResourceChange>>,
     navigation: bool,
     takes: bool,
+    ccnc_claim: bool,
 }
 
 impl Drop for PendingModeChange<'_> {
     fn drop(&mut self) {
         let mut pending = self.session.pending_mode_changes.lock();
         pending.all -= 1;
+        pending.ccnc_screen_claims -= usize::from(self.ccnc_claim);
         pending.navigation_updates -= usize::from(self.navigation);
         pending.navigation_takes -= usize::from(self.takes);
         if let Some(change) = self.change.take() {
@@ -665,6 +669,19 @@ impl SessionEnd {
         if kind == "requestUI" && self.aibox_startup.get().is_some() {
             self.pending_mode_changes.lock().aibox_screen_seen = true;
         }
+        let ccnc = self.ccnc_parking.get().is_some();
+        // ccNC also reports the receiver as current owner via an event
+        // snapshot. Leave its normal empty acknowledgement and audio path alone.
+        if ccnc && event && kind == "modesChanged" {
+            let rows = command.get("params")?.get("resources")?.as_array()?;
+            if !rows.iter().take(8).any(|r| r.get("resourceID").and_then(|v| v.as_int()) == Some(1)
+                && matches!(r.get("entity").and_then(|v| v.as_int()), Some(0 | 2))) { return None; }
+            let mut pending = self.pending_mode_changes.lock();
+            pending.all += 1;
+            pending.ccnc_screen_claims += 1;
+            return Some(PendingModeChange { session: self, control_reply: None, change: None,
+                navigation: false, takes: false, ccnc_claim: true });
+        }
         if kind != "changeModes" { return None; }
         let params = command.get("params")?;
         let apps = params.get("appStates").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or_default();
@@ -676,7 +693,8 @@ impl SessionEnd {
             (app.get("appStateID")?.as_int()? == 3).then_some(app.get("state")?.as_bool()?)
         });
         let standalone = control_audio_change(command);
-        let screen = self.aibox_startup.get().is_some() && control_screen_change(command);
+        let aibox_screen = self.aibox_startup.get().is_some() && control_screen_change(command);
+        let screen = aibox_screen || ccnc && control_ccnc_screen_change(command);
         let control_reply = if !event && (standalone || screen) {
             self.control_resource_reply.get().and_then(std::sync::Weak::upgrade)
         } else { None };
@@ -685,16 +703,24 @@ impl SessionEnd {
         let navigation = first.is_some();
         let takes = first.is_some_and(|active| active || states.any(|state| state));
         let mut pending = self.pending_mode_changes.lock();
-        if screen && routed {
+        if aibox_screen && routed {
             pending.aibox_screen_seen = true;
         }
+        // Fence the timer at parse time, including a Borrow queued behind a
+        // slow ACK. An Unborrow, audio transfer or app change alone is not a claim.
+        let ccnc_claim = ccnc && routed && resources.is_some_and(|rows| rows.iter().take(8).any(|r|
+            r.get("resourceID").and_then(|v| v.as_int()) == Some(1) &&
+            matches!(r.get("transferType").and_then(|v| v.as_int()), Some(1 | 3))));
+        pending.ccnc_screen_claims += usize::from(ccnc_claim);
         pending.all += 1;
         pending.navigation_updates += usize::from(navigation);
         pending.navigation_takes += usize::from(takes);
         let change = resources.filter(|_| routed).and_then(|entries| {
             let is_audio = |r: &crate::bplist::Value| r.get("resourceID").and_then(|v| v.as_int()) == Some(2);
             let audio = entries.iter().take(8).any(is_audio);
-            if !screen && !audio { return None; }
+            // Mixed ccNC events still separate two otherwise identical holds
+            // on opposite sockets. Order them without treating them as mirrors.
+            if !screen && !audio && !(ccnc && event && control_screen_change(command)) { return None; }
             let audio_untake = (standalone || screen) && entries.iter().take(8)
                 .any(|r| is_audio(r) && r.get("transferType").and_then(|v| v.as_int()) == Some(2));
             // Preserve a combined command atomically. Never identify it by a
@@ -709,7 +735,7 @@ impl SessionEnd {
             } else { screen.then(|| params.clone()) };
             Some(pending.register_resource(event, resource, audio, audio_untake))
         });
-        Some(PendingModeChange { session: self, control_reply, change, navigation, takes })
+        Some(PendingModeChange { session: self, control_reply, change, navigation, takes, ccnc_claim })
     }
 
     fn matches_teardown(&self, msg: &RtspMessage) -> bool {
@@ -1079,6 +1105,19 @@ impl RtspChannel {
     }
     pub(crate) fn watch_aibox_startup(&self) {
         let _ = self.session_end.aibox_startup.set(());
+    }
+    pub(crate) fn watch_ccnc_parking(&self) {
+        let _ = self.session_end.ccnc_parking.set(());
+    }
+
+    pub(crate) fn without_pending_ccnc_claim<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        let pending = self.session_end.pending_mode_changes.lock();
+        (pending.ccnc_screen_claims == 0).then(run)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_ccnc_claim_for_test(&self, command: &crate::bplist::Value) -> impl Drop + '_ {
+        self.session_end.register_mode_change(command, true).unwrap()
     }
     pub(crate) fn aibox_screen_seen(&self) -> bool {
         self.session_end.pending_mode_changes.lock().aibox_screen_seen
@@ -2282,13 +2321,24 @@ impl Drop for RtspChannel {
 type CommandHandler = dyn Fn(&mut RtspMessage) -> Option<Vec<u8>> + Send + Sync;
 pub type CommandReply = Arc<CommandHandler>;
 
-// Only called behind the AIBox profile gate. The normal Modes handler validates
+// Only called behind a receiver profile gate. The normal Modes handler validates
 // the entire request before committing any of it, including parking holds.
 pub(crate) fn control_screen_change(command: &crate::bplist::Value) -> bool {
     use crate::bplist::Value;
     command.get("type").and_then(Value::as_str) == Some("changeModes") &&
         command.get("params").and_then(|p| p.get("resources")).and_then(Value::as_array)
             .is_some_and(|rows| rows.len() <= 8 && rows.iter().any(|r| r.get("resourceID").and_then(Value::as_int) == Some(1)))
+}
+
+// ccNC control may mirror the event socket. Do not extend its audio/app
+// policies to mixed requests. A multi-row screen-only change is atomic.
+pub(crate) fn control_ccnc_screen_change(command: &crate::bplist::Value) -> bool {
+    use crate::bplist::Value;
+    if !control_screen_change(command) { return false; }
+    let Some(params) = command.get("params") else { return false; };
+    params.get("appStates").is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)) &&
+        params.get("resources").and_then(Value::as_array).is_some_and(|rows|
+            rows.iter().all(|r| r.get("resourceID").and_then(Value::as_int) == Some(1)))
 }
 
 // Only route a standalone main-audio transfer on the control connection.
@@ -3916,6 +3966,36 @@ mod cancellation_tests {
             assert_eq!(setup.await.unwrap().unwrap().status(), 200);
             drop(event);
         }
+    }
+
+    #[tokio::test]
+    async fn ccnc_claim_fences_both_sockets_until_the_last_mirror_drains() {
+        use crate::bplist::Value;
+        let (control, _peer) = pair().await;
+        let session = &control.session_end;
+        let handler: CommandReply = Arc::new(|_| None);
+        assert!(session.control_resource_reply.set(Arc::downgrade(&handler)).is_ok());
+        let change = |kind, field, value| Value::dict(vec![("type", Value::str(kind)), ("params", Value::dict(vec![
+            ("resources", Value::array(vec![Value::dict(vec![("resourceID", Value::int(1)),
+                (field, Value::int(value))])])),
+        ]))]);
+        let borrow = change("changeModes", "transferType", 3);
+        assert!(session.register_mode_change(&borrow, false).unwrap().change.is_none());
+        control.watch_ccnc_parking();
+        let first = session.register_mode_change(&borrow, false).unwrap();
+        let echo = session.register_mode_change(&borrow, true).unwrap();
+        assert!(control.without_pending_ccnc_claim(|| ()).is_none());
+        assert_eq!(session.apply_resource_change(first.change.as_ref().unwrap(), || (vec![1], None)).await, (vec![1], false));
+        drop(first);
+        assert_eq!(session.apply_resource_change(echo.change.as_ref().unwrap(), || panic!("duplicate borrow")).await, (vec![1], true));
+        assert!(control.without_pending_ccnc_claim(|| ()).is_none());
+        drop(echo);
+        let _release = session.register_mode_change(&change("changeModes", "transferType", 4), true).unwrap();
+        assert_eq!(control.without_pending_ccnc_claim(|| 1), Some(1));
+        let snapshot = session.register_mode_change(&change("modesChanged", "entity", 2), true).unwrap();
+        assert!(control.without_pending_ccnc_claim(|| ()).is_none());
+        drop(snapshot);
+        assert_eq!(control.without_pending_ccnc_claim(|| 1), Some(1));
     }
 
     #[tokio::test]

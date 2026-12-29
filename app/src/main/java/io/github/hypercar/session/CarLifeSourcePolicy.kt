@@ -45,6 +45,13 @@ internal object CarLifeSourcePolicy {
         } ||
             source == "system_carlife" && systemCallAudio && shizukuReady
 
+    fun carPlusWechat(source: String, provider: CarWithSourceProvider?, sdk: Int, calls: Boolean,
+                      shizuku: Boolean, optedIn: Boolean) =
+        source == "carwith" && provider == CarWithSourceProvider.Oppo && sdk >= 36 && calls && shizuku && optedIn
+
+    fun bmwPhoneKeys(source: String, provider: CarWithSourceProvider?, profile: String?, calls: Boolean) =
+        source == "carwith" && provider == CarWithSourceProvider.Oppo && profile == HeadUnitProfiles.BMW_ID85.id && calls
+
     fun carPlusCallKey(profileId: String) = "carplus_call_audio_$profileId"
     fun xiaomiCallKey(profileId: String) = "xiaomi_call_audio_$profileId"
 

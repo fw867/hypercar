@@ -423,7 +423,8 @@ internal object CarHotspotReconnect {
 
         /** A cache handoff reads the latest report ahead of the FIFO. Retire only that batch. */
         fun consumeCacheReports(used: CarPlayEndpoint, route: AirplayTarget,
-                                latest: AtomicReference<CarPlayEndpoint?>) = synchronized(lock) {
+                                latest: AtomicReference<CarPlayEndpoint?>,
+                                matchesPeer: ((String) -> Boolean)? = null) = synchronized(lock) {
             if (closed || used.sourceGeneration == null || used.sourceGeneration !== route.sourceGeneration ||
                 used.hostMatchingAirplayRoute(route) == null) return@synchronized
             latest.compareAndSet(used, null)
@@ -434,8 +435,12 @@ internal object CarHotspotReconnect {
             for (i in last downTo 0) {
                 val arrival = pending[i]
                 val e = arrival.endpoint
-                if (e.sourceGeneration !== used.sourceGeneration || e.airPlayPort !in 1..65535 ||
-                    e.hostMatchingAirplayRoute(route.copy(port = e.airPlayPort)) == null) continue
+                if (e.sourceGeneration !== used.sourceGeneration || e.airPlayPort !in 1..65535) continue
+                // An earlier H3 report in this same FIFO batch can name the
+                // opposite family. Do not let it reopen the retired port.
+                if (e.hostMatchingAirplayRoute(route.copy(port = e.airPlayPort)) == null &&
+                    (matchesPeer == null || e.verifiedAirplayNetworkHandle?.let { !route.allowsNetwork(it) } == true ||
+                        e.ipAddresses.none(matchesPeer))) continue
                 if (arrival.freshAtEnqueue) pending[i] = Arrival(credentialsOnly(e), arrival.enqueuedAt, true)
                 else pending.removeAt(i)
             }

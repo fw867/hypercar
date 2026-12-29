@@ -18,7 +18,7 @@ import java.net.URL
  * （[io.github.hypercar.headunit.RemoteProfiles.refresh]）和「检查更新」
  * （[io.github.hypercar.update.UpdateChecker]）都会这样踩坑（2026-10-25 验证）。
  *
- * 做法：挑一个带 `NET_CAPABILITY_INTERNET` 的网络（**优先 VALIDATED**，其次蜂窝），
+ * 做法：优先用已验证的系统默认网络，再尝试其他已验证网络和蜂窝网络，
  * 用 `Network.openConnection(URL)` 建连接——它走该网络的 socket factory，**不受进程级绑定影响**。
  * 找不到合适网络时回退普通 `URL.openConnection()`（保持原行为，不让更新功能整体不可用）。
  */
@@ -47,30 +47,31 @@ object InternetRoute {
         return conn
     }
 
-    /**
-     * 选一个能上外网的网络：VALIDATED 优先（真正通过联网校验），其次任何带 INTERNET
-     * 能力且**不是**车机热点（无 VALIDATED）的网络。都没有返回 null。
-     */
+    internal data class Candidate<N : Any>(val network: N, val validated: Boolean, val cellular: Boolean)
+
+    // allNetworks 的顺序不代表系统优先级。双网同时通过验证时，蜂窝可能排在默认 Wi-Fi 前面。
+    internal fun <N : Any> choose(active: N?, candidates: List<Candidate<N>>): N? =
+        candidates.firstOrNull { it.network == active && it.validated }?.network
+            ?: candidates.firstOrNull { it.validated }?.network
+            ?: candidates.firstOrNull { it.cellular }?.network
+
     private fun pickInternetNetwork(cm: ConnectivityManager?): Network? {
         if (cm == null) return null
+        val active = runCatching { cm.activeNetwork }.getOrNull()
         val candidates =
             runCatching { cm.allNetworks.toList() }
                 .getOrElse { return null }
                 .mapNotNull { network ->
-                    val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
+                    val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return@mapNotNull null
                     if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                         return@mapNotNull null
                     }
                     if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
                         return@mapNotNull null // 需要网页认证的网络，连 GitHub 也是失败
                     }
-                    val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    network to validated
+                    Candidate(network, caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
                 }
-        return candidates.firstOrNull { it.second }?.first
-            ?: candidates.firstOrNull { (network, _) ->
-                cm.getNetworkCapabilities(network)
-                    ?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
-            }?.first
+        return choose(active, candidates)
     }
 }

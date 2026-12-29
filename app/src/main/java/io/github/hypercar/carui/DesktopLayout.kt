@@ -1,6 +1,7 @@
 package io.github.hypercar.carui
 
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 internal data class SideDockLayout(val rail: DisplayRect, val page: DisplayRect, val appearance: WidgetBox)
 
@@ -8,15 +9,19 @@ internal data class SideDockLayout(val rail: DisplayRect, val page: DisplayRect,
 // unsuitable sidebar on a different aspect ratio obscure the page or its controls.
 internal fun DesktopPack.sideDockLayout(width: Int, height: Int, density: Float): SideDockLayout? {
     val home = widgets[DesktopSlot.DOCK] ?: return null
+    val gap = ((sideDock?.dockOptions?.gap ?: 0) * density).roundToInt()
     val custom = sideDock?.rect(width, height)?.takeIf {
         it.width >= maxOf(86, sideDock.buttonSize) * density && it.height >= 200 * density &&
-            width - it.right >= 240 * density
+            width - it.right - gap >= 240 * density
     }
     val margin = ceil(10 * density).toInt()
     val rail = custom ?: DisplayRect(margin, margin, ceil(88 * density).toInt(), height - margin * 2)
     if (rail.height <= 0 || width - rail.right < 240 * density) return null
-    val page = DisplayRect(rail.right, 0, width - rail.right, height)
-    return SideDockLayout(rail, page, if (custom != null) requireNotNull(sideDock) else home)
+    val left = rail.right + if (custom != null) gap else 0
+    val page = DisplayRect(left, 0, width - left, height)
+    return SideDockLayout(rail, page, if (custom != null) requireNotNull(sideDock)
+        else if (home.buttonSize == 60 && home.dockOptions == DockOptions()) home
+        else home.copy(buttonSize = 60, dockOptions = DockOptions()))
 }
 
 /**

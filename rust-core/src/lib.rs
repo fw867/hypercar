@@ -380,6 +380,18 @@ fn prepare_samsung_track(usage: u32, received: std::time::Instant) -> Option<(u6
     prepared.map(|action| (id, action))
 }
 
+fn prepare_bmw_phone_key(usage: u32, received: std::time::Instant) -> Option<GlobalRef> {
+    let mut prepared = None;
+    let at = timing::monotonic_nanos().saturating_sub(received.elapsed().as_nanos() as u64) / 1_000_000;
+    call_listener("prepareBmwPhoneKey", |env, obj| env.with_local_frame(2, |env| {
+        let action = env.call_method(obj, "prepareBmwPhoneKey", "(IJ)Ljava/lang/Runnable;",
+            &[(usage as jint).into(), (at as jlong).into()])?.l()?;
+        if !action.is_null() { prepared = Some(env.new_global_ref(action)?); }
+        Ok(())
+    }));
+    prepared
+}
+
 fn prepare_media_key(usage: u32) -> Option<GlobalRef> {
     let mut prepared = None;
     call_listener("prepareMediaKeyInput", |env, obj| env.with_local_frame(2, |env| {
@@ -1577,7 +1589,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSetCarR
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyMediaPlayback(
-    _env: JNIEnv, _class: JClass, playing: jboolean,
+    _env: JNIEnv, _class: JClass, playing: jboolean, stopped: jboolean, player: jlong,
 ) -> jboolean {
     ENGINE.lock().as_ref().is_some_and(|h| {
         if h.shutdown.requested() { return false; }
@@ -1585,16 +1597,35 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyM
         let playing = playing == JNI_TRUE;
         // Do not wait for the video/PCM dispatcher before invalidating an in-flight claim.
         if !playing { h.playback_fence.pause(at); }
-        h.source_tx.send(engine::SourceEvent::PhoneMediaPlayback { playing, at }).is_ok()
+        h.source_tx.send(engine::SourceEvent::PhoneMediaPlayback { playing, stopped: stopped == JNI_TRUE, player, at }).is_ok()
     }) as jboolean
+}
+
+// The gateway writer can survive an AirPlay reconnect. Only its original engine
+// may see the successful write. A notification never dispatches another key.
+fn notify_gateway_track_skip(owner: &Arc<shutdown::EngineShutdown>, at: std::time::Instant) -> bool {
+    ENGINE.lock().as_ref().is_some_and(|h| Arc::ptr_eq(owner, &h.shutdown) && h.carwith_source &&
+        owner.accepts_key(at) && h.source_tx.send(engine::SourceEvent::TrackSkip { at }).is_ok())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyTrackSkip(
+    _env: JNIEnv, _class: JClass, dispatched_nanos: jlong,
+) -> jboolean {
+    let Some(at) = media_key::skip::receipt(dispatched_nanos as u64, timing::monotonic_nanos(), std::time::Instant::now())
+        else { return JNI_FALSE; };
+    ENGINE.lock().as_ref().is_some_and(|h| h.shutdown.accepts_key(at) &&
+        h.source_tx.send(engine::SourceEvent::TrackSkip { at }).is_ok()) as jboolean
 }
 
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeNotifyMediaBoundary(
-    _env: JNIEnv, _class: JClass,
+    _env: JNIEnv, _class: JClass, track_changed: jboolean, player: jlong, restart: jboolean,
 ) -> jboolean {
     ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested()
-        && h.source_tx.send(engine::SourceEvent::PhoneMediaBoundary { at: std::time::Instant::now() }).is_ok()) as jboolean
+        && h.source_tx.send(engine::SourceEvent::PhoneMediaBoundary {
+            at: std::time::Instant::now(), track_changed: track_changed == JNI_TRUE, player, restart: restart == JNI_TRUE,
+        }).is_ok()) as jboolean
 }
 
 #[no_mangle]

@@ -182,11 +182,38 @@ pub struct Input {
     pub(crate) realtime_flush: watch::Sender<Option<crate::realtime_flush::Cut>>,
     pub(crate) realtime_flush_ack: watch::Sender<Option<crate::realtime_flush::Cut>>,
 }
+// Publish the local cut and its wire policy atomically. The external MEDIA
+// socket can observe this before the dispatcher delivers the matching event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CutKind {
+    Normal,
+    Track { since: Instant },
+    FollowupStop { track: Instant, since: Instant },
+}
+
+pub(crate) enum TrackStop { Unpaired, Published, Repeated }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlayerCut {
+    pub at: Instant,
+    pub generation: u64,
+    pub kind: CutKind,
+}
+
+impl PlayerCut {
+    pub(crate) fn since(self) -> Instant {
+        match self.kind {
+            CutKind::Track { since } | CutKind::FollowupStop { since, .. } => since,
+            CutKind::Normal => self.at,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RealtimePlayback {
     generation: u64,
     flush_generation: u64,
-    media_boundary: Option<(Instant, u64)>,
+    media_boundary: Option<PlayerCut>,
     stopped: bool,
     at: Option<std::time::Instant>,
 }
@@ -532,32 +559,61 @@ impl Input {
     pub(crate) fn observe_phone_playback(&self, playing: bool, at: std::time::Instant) {
         self.update_realtime_playback(at, !playing, false, false);
     }
+    #[cfg(test)]
     pub(crate) fn playback_boundary(&self, at: Instant) -> Option<u64> {
+        self.publish_cut(at, CutKind::Normal)
+    }
+    pub(crate) fn publish_cut(&self, at: Instant, kind: CutKind) -> Option<u64> {
         let mut generation = None;
         self.realtime_playback.send_if_modified(|state| {
             if state.at.is_some_and(|previous| at < previous) { return false; }
             state.at = Some(at);
             state.flush_generation = state.flush_generation.wrapping_add(1);
-            state.media_boundary = Some((at, state.flush_generation));
+            state.media_boundary = Some(PlayerCut { at, generation: state.flush_generation, kind });
             generation = Some(state.flush_generation);
             true
         });
         generation
     }
     pub(crate) fn latest_media_boundary(&self) -> Option<Instant> {
-        self.realtime_playback.borrow().media_boundary.map(|(at, _)| at)
+        self.realtime_playback.borrow().media_boundary.map(|cut| cut.at)
+    }
+    /// Stop playback claims without revoking a queued FLUSH for this same
+    /// track. A resume, new cut or MEDIA_INIT still invalidates the grant.
+    pub(crate) fn stop_after_track(&self, at: Instant, track: Instant, since: Instant, generation: u64) -> TrackStop {
+        let mut result = TrackStop::Unpaired;
+        self.realtime_playback.send_if_modified(|state| {
+            if state.flush_generation != generation || state.at.is_some_and(|last| at < last) {
+                return false;
+            }
+            state.at = Some(at);
+            if state.media_boundary.is_some_and(|cut| matches!(cut.kind, CutKind::FollowupStop { .. })) {
+                result = TrackStop::Repeated;
+                return false;
+            }
+            if !state.stopped { state.generation = state.generation.wrapping_add(1); }
+            state.stopped = true;
+            state.media_boundary = Some(PlayerCut { at, generation, kind: CutKind::FollowupStop { track, since } });
+            result = TrackStop::Published;
+            true
+        });
+        result
     }
     /// RESUME can overtake the queued pause notification. The local cut is
     /// still valid, but a remote FLUSH requires its original playback generation.
-    pub(crate) fn pending_carlink_cut(&self, applied: Option<Instant>) -> Option<(Instant, Option<u64>)> {
+    pub(crate) fn pending_media_cut(&self, applied: Option<Instant>) -> Option<(PlayerCut, bool)> {
         let state = self.realtime_playback.borrow();
-        let (at, generation) = state.media_boundary?;
-        if applied.is_some_and(|last| at <= last) { return None; }
-        Some((at, (generation == state.flush_generation).then_some(generation)))
+        let cut = state.media_boundary?;
+        if applied.is_some_and(|last| cut.at <= last) { return None; }
+        // If STOPPED overtook the track event in the mixer, it still owes the
+        // first flush. Only suppress a follow-up to an already applied cut.
+        let duplicate = matches!(cut.kind, CutKind::FollowupStop { track, .. } if applied == Some(track));
+        let remote = !duplicate && cut.generation == state.flush_generation;
+        Some((cut, remote))
     }
     pub(crate) fn media_boundary_guard(&self, applied: Option<Instant>) -> Option<watch::Ref<'_, RealtimePlayback>> {
         let state = self.realtime_playback.borrow();
-        (state.media_boundary.map(|(at, _)| at) == applied).then_some(state)
+        (state.media_boundary.map(|cut| cut.at) == applied).then_some(state)
     }
     pub(crate) fn boundary_guard(&self, generation: u64) -> Option<watch::Ref<'_, RealtimePlayback>> {
         let state = self.realtime_playback.borrow();
@@ -900,6 +956,7 @@ impl Controller {
                 let mut requests = input.realtime_flush.subscribe();
                 let ownership = session.control.buffered_ownership.subscribe();
                 let mut last_confirmed: Option<(StreamId, Instant)> = None;
+                let last_prefix = parking_lot::Mutex::new(None);
                 loop {
                     tokio::select! {
                         biased;
@@ -928,7 +985,13 @@ impl Controller {
                         if !current { return None; }
                         let _playback = if cut.playback_boundary { input.boundary_guard(cut.playback_generation) }
                             else { input.flush_playback_guard(cut.playback_generation) }?;
-                        input.without_aux_audio(&allocated, write)
+                        if cut.playback_boundary {
+                            let point = (cut.stream, cut.grant, cut.seq, cut.ts);
+                            input.without_aux_audio(&allocated, ||
+                                crate::realtime_flush::write_prefix_once(&last_prefix, point, write))?
+                        } else {
+                            input.without_aux_audio(&allocated, write)
+                        }
                     };
                     let result = session.control.flush_realtime_audio(cut, &check).await;
                     drop(transition);

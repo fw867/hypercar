@@ -104,6 +104,74 @@ class AirplayDnsRecordsTest {
         assertNull(box.first()?.directResponder)
     }
 
+    @Test fun cheryIpv6RepeatDoesNotExtendTheIpv4Proof() {
+        var now = 0L
+        val records = AirplayDnsRecords(preserveDirectIpv4 = true, verifyByFamily = true) { now }
+        val v4 = "192.168.1.2"
+        val ip = java.net.InetAddress.getByName("fe80::1")
+        val v6 = ip.hostAddress + "%9"
+        fun announce(peer: String, ttl: Int) {
+            val bytes = packet(listOf(pointer(ttl), srv(7000, ttl), address(ttl), rr("car.local", 28, ttl, ip.address)))
+            records.accept(bytes, bytes.size, scopeId = 9, peer = peer)
+        }
+        announce(v4, 1)
+        now = 20
+        announce(v6, 120)
+        val selected = checkNotNull(records.first())
+        assertEquals(v4, selected.directResponder)
+        assertEquals(v6, selected.srvResponder)
+        assertEquals(setOf(v4, v6), selected.dualStackAddresses.toSet())
+        assertEquals(1_000L, selected.proofExpiresAtMs)
+        now = 1001
+        assertNull(records.first { it.directResponder == v4 })
+    }
+
+    @Test fun cheryInterleavedFamiliesKeepTheDirectHotspotAndTheShortestProofLifetime() {
+        val v4 = "192.168.1.2"
+        val ip = java.net.InetAddress.getByName("fe80::1")
+        val v6 = ip.hostAddress + "%9"
+        for (last in listOf(v4, v6)) {
+            val records = AirplayDnsRecords(preserveDirectIpv4 = true, verifyByFamily = true) { 50L }
+            val other = if (last == v4) v6 else v4
+            val aaaa = rr("car.local", 28, 120, ip.address)
+            fun send(peer: String, vararg answers: ByteArray) {
+                val data = packet(answers.toList())
+                records.accept(data, data.size, scopeId = 9, peer = peer)
+            }
+            send(last, pointer(), address(), aaaa)
+            send(other, pointer(), srv(7000), address(), aaaa)
+            send(last, srv(7000, 2))
+            val selected = checkNotNull(records.first())
+            assertEquals(v4, selected.host)
+            assertEquals(v4, selected.directResponder)
+            assertEquals(last, selected.srvResponder)
+            assertEquals(setOf(v4, v6), selected.dualStackAddresses.toSet())
+            assertEquals(2_050L, selected.proofExpiresAtMs)
+        }
+    }
+
+    @Test fun cheryWithdrawnOrExpiredReplacementCannotReviveAnEarlierPort() {
+        for (withdraw in listOf(true, false)) {
+            var now = 0L
+            val records = AirplayDnsRecords(preserveDirectIpv4 = true, verifyByFamily = true) { now }
+            val v4 = "192.168.1.2"
+            val ip = java.net.InetAddress.getByName("fe80::1")
+            val v6 = ip.hostAddress + "%9"
+            fun send(peer: String, port: Int, ttl: Int) {
+                val data = packet(listOf(pointer(), srv(port, ttl), address(), rr("car.local", 28, 120, ip.address)))
+                records.accept(data, data.size, scopeId = 9, peer = peer)
+            }
+            send(v4, 7000, 120)
+            now = 10
+            send(v6, 7100, 1)
+            assertNull(records.first { it.directResponder != null })
+            if (withdraw) send(v6, 7100, 0) else now = 1_011
+            assertNull(records.first { it.directResponder != null })
+            send(v4, 7000, 120)
+            assertEquals(7000, records.first { it.directResponder == v4 }?.port)
+        }
+    }
+
     @Test fun legacyCarPlayProofFrom527RequiresCompleteAnswersEvenWhenSplit() {
         val carPlay = "CarPlay._airplay._tcp.local"
         val peer = "172.16.222.97"

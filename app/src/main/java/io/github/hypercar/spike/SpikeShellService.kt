@@ -145,7 +145,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private fun retireIfIdle() {
         val checkStarted = SystemClock.elapsedRealtime()
         val displayInUse = synchronized(lock) { displays.isNotEmpty() || physicalScreenOff }
-        if (displayInUse || playbackAudio.hasActiveCapture() || splitPlaybackAudio.hasActiveCapture() ||
+        if (displayInUse || carPlusWatcher != null || playbackAudio.hasActiveCapture() || splitPlaybackAudio.hasActiveCapture() ||
             wifiSelection.hasActiveLease() || bluetoothDiscovery.hasActiveLease() ||
             (callAudio.isInitialized() && callAudio.value.hasActiveResources())) {
             idle.noteBusy(SystemClock.elapsedRealtime())
@@ -170,6 +170,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         }, "hypercar-shell-wifi-cleanup").apply { isDaemon = true; start() }
         Thread({
             if (callAudio.isInitialized()) callAudio.value.stopForServiceExit()
+            runCatching { carPlusWatcher?.second?.close() }
             runCatching { stopAudioCapture() }
             runCatching { releaseDisplay() }
             runCatching { bluetoothDiscovery.stopActive() }
@@ -356,6 +357,73 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             appContext?.let { context ->
                 if (splitCaptureRequested) splitPlaybackAudio.start(context, owner, navigationUid, timedMedia = true)
                 else playbackAudio.start(context, owner, timedMedia = true)?.let { arrayOf(it) }
+            }
+        } finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    @Volatile private var carPlusWatcher: Pair<IBinder, WechatCallAudio>? = null
+    private val watcherLock = Any()
+
+    override fun watchCarPlusWechat(owner: IBinder, token: Long, offer: IWechatAudioOffer): Boolean {
+        val context = appContext ?: return false
+        if (android.os.Binder.getCallingUid() != context.applicationInfo.uid || !acceptsCallAudio() ||
+            Build.VERSION.SDK_INT < 36 || Process.myUid() != 2000 || token <= 0) return false
+        val identity = android.os.Binder.clearCallingIdentity()
+        try {
+            val uid = context.packageManager.getApplicationInfo("com.tencent.mm", 0).uid
+            if (uid < 10000 || offer.currentToken() != token) return false
+            val call = WechatCallAudio(context, uid, offer, ::acceptsCallAudio, token)
+            synchronized(watcherLock) {
+                // A stale registration must never displace a newer projection.
+                if (carPlusWatcher != null || !acceptsCallAudio()) return false
+                carPlusWatcher = owner to call
+            }
+            var installed = false
+            try {
+                call.listen()
+                installed = acceptsCallAudio() && offer.currentToken() == token && carPlusWatcher?.second === call
+                return installed
+            } finally {
+                if (!installed) retireWechatWatcher(owner)
+            }
+        } finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    private fun retireWechatWatcher(owner: IBinder) {
+        val call = synchronized(watcherLock) {
+            val active = carPlusWatcher?.takeIf { it.first == owner } ?: return
+            carPlusWatcher = null
+            active.second
+        }
+        call.close()
+    }
+
+    override fun stopCarPlusWechat(owner: IBinder) {
+        if (android.os.Binder.getCallingUid() != appContext?.applicationInfo?.uid) return
+        val identity = android.os.Binder.clearCallingIdentity()
+        try { retireWechatWatcher(owner) } finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    override fun matchesCarPlusWechat(token: Long, attempt: Long): Boolean {
+        if (Binder.getCallingUid() != appContext?.applicationInfo?.uid ||
+            !acceptsCallAudio() || Process.myUid() != 2000) return false
+        val watcher = carPlusWatcher?.second ?: return false
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            watcher.matchesCall(token, attempt) && carPlusWatcher?.second === watcher
+        } finally { Binder.restoreCallingIdentity(identity) }
+    }
+
+    override fun endCarPlusWechat(token: Long, attempt: Long, guard: IWechatClickGuard): Boolean {
+        if (android.os.Binder.getCallingUid() != appContext?.applicationInfo?.uid ||
+            !acceptsCallAudio() || Process.myUid() != 2000) return false
+        val watcher = carPlusWatcher?.second ?: return false
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            inspection.wechat {
+                WechatVoiceWindow.hangup {
+                    carPlusWatcher?.second === watcher && guard.isCurrent() && watcher.matchesCall(token, attempt)
+                }
             }
         } finally { android.os.Binder.restoreCallingIdentity(identity) }
     }

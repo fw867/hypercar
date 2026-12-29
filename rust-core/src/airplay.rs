@@ -795,6 +795,7 @@ async fn negotiate_connection(
         .ok_or_else(|| format!("事件通道连接失败 {}:{event_port}", p.car_ip))?;
     let (ev_r, ev_w) = event_stream.into_split();
     let mut initial_modes = if ccnc {
+        channel.watch_ccnc_parking();
         channel.enable_ccnc_keep_alive_diagnostics();
         emit_log(&format!("HYUNDAI-CCNC: RTSP#{} type=110 keepAlive opcode=2 body=0B first_delay_ms={} period_ms={} receiver_stats={:?} forced_stats={} experiment=497",
             channel.trace_id(), crate::screen::CCNC_FIRST_KEEPALIVE_MS, crate::screen::KEEPALIVE_INTERVAL_MS,
@@ -1023,8 +1024,13 @@ async fn negotiate_connection(
         session_info.bmw_map_context && !desktop, &mut keepalive.0);
     let (control_ui_tx, control_ui_rx) = mpsc::unbounded_channel();
     let current = screen_session.clone();
+    let screen_change: Option<fn(&Value) -> bool> = if p.is_zhiduojing_aibox() {
+        Some(crate::rtsp::control_screen_change)
+    } else if ccnc {
+        Some(crate::rtsp::control_ccnc_screen_change)
+    } else { None };
     keepalive.0.push(crate::wifi_iap2::spawn_control_ingress(control_inbound, wifi_iap_id, stop.clone(), session_info.setup_accepted_at,
-        p.is_zhiduojing_aibox(), move || current.session_is_live(), control_ui_tx));
+        screen_change, move || current.session_is_live(), control_ui_tx));
     keepalive.0.push(spawn_event_dispatcher(
         event_rx,
         control_ui_rx,
@@ -8836,7 +8842,8 @@ fn spawn_event_dispatcher(
                         }) {
                             for usage in keys {
                                 crate::emit_hid_log(&format!("HID-KEY: device={uuid:?} input=0x{usage:x} pressed={}",usage!=crate::voice_key::HID_UP));
-                                let key = crate::media_key::QueuedKey::receive(usage, local_phone, crate::prepare_media_key);
+                                let key = crate::media_key::QueuedKey::receive(usage, local_phone, crate::prepare_media_key)
+                                    .with_phone_target(|key| crate::prepare_bmw_phone_key(key, msg.received_at));
                                 let _ = key_tx.send(key.at(msg.received_at));
                             }
                             continue;

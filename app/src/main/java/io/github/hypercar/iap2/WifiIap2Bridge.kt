@@ -237,8 +237,13 @@ object WifiIap2Bridge {
                     val liveSession = { !closed && current() }
                     if (command is Iap2CallCommand.Dtmf) {
                         Iap2InCallService.dispatchDtmf(context, command, startedAtMillis, liveSession)
-                    } else if (!Iap2InCallService.dispatch(context, command, liveSession)) {
-                        HyperCarRepo.onIap2CallCommandFallback(context, command, liveSession)
+                    } else {
+                        val claimed = HyperCarRepo.handleBmwCallCommand(command, startedAtMillis) {
+                            isCurrent(id) && liveSession()
+                        }
+                        if (!claimed && !Iap2InCallService.dispatch(context, command, liveSession)) {
+                            HyperCarRepo.onIap2CallCommandFallback(context, command, liveSession)
+                        }
                     }
                 }
             })

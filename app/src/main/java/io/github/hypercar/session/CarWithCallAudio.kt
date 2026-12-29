@@ -7,6 +7,7 @@ import android.os.Binder
 import android.os.SystemClock
 import io.github.hypercar.bluetooth.CarHfpAudio
 import io.github.hypercar.core.RustCoreBridge
+import io.github.hypercar.shizuku.ShizukuAuthorization
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.CallAudioOfferEnd
 import io.github.hypercar.spike.ICallAudioRoute
@@ -16,6 +17,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -42,7 +45,8 @@ internal object CarWithCallAudio {
     }
 
     suspend fun monitor(context: Context, token: Long, rate: Int, current: () -> Boolean,
-                        receiver: String?, muteCompat: Boolean, onOfferLink: (Long, Long, Boolean?) -> Unit = { _, _, _ -> },
+                        receiver: String?, muteCompat: Boolean, watchWechat: Boolean = false,
+                        onOfferLink: (Long, Long, Boolean?) -> Unit = { _, _, _ -> },
                         log: (String) -> Unit) {
         fun armed() = current() && RustCoreBridge.nativeCallAudioArmed(token)
         withArmedMonitor(::armed) {
@@ -57,12 +61,34 @@ internal object CarWithCallAudio {
                         }
                     }
                 }
+                val watcher = if (watchWechat) launch(Dispatchers.IO) {
+                    if (!io.github.hypercar.iap2.Iap2InCallService.hasPhoneStatePermission(context)) {
+                        log("WECHAT-AUDIO: Car+ skipped, phone state unavailable")
+                        return@launch
+                    }
+                    watchWechatGrants(ShizukuTools.grantFlow, ::armed) { live ->
+                        SpikeShell.watchCarPlusWechat(context, token, live, log) {
+                            io.github.hypercar.carui.CarCellularCall.readPhoneState(context) ==
+                                android.telephony.TelephonyManager.CALL_STATE_IDLE
+                        }
+                    }
+                } else null
                 try {
                     monitorCall(context, token, rate, ::armed, receiver, hfp, shellOffer, muteCompat, onOfferLink, log)
                 } finally {
+                    watcher?.cancel()
                     hfp?.close()
                 }
             }
+        }
+    }
+
+    // The engine can stay armed while Shizuku restarts. Join the old watcher's
+    // finally block before registering a new one, including a direct grant swap.
+    internal suspend fun watchWechatGrants(grants: StateFlow<ShizukuAuthorization.Grant?>,
+                                           armed: () -> Boolean, watch: suspend (() -> Boolean) -> Unit) {
+        grants.collectLatest { grant ->
+            if (grant != null && armed()) watch { grants.value === grant && armed() }
         }
     }
 

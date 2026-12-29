@@ -80,6 +80,7 @@ pub(super) struct MediaMix {
 #[derive(Clone, Copy, Default)]
 pub(super) struct MediaFrame {
     pub gain: Option<f32>,
+    pub ingress_fade: Option<f32>,
     pub auxiliary: [i32; CHANNELS],
     pub splice: bool,
 }
@@ -97,6 +98,8 @@ pub(super) enum AuxiliaryPcm {
     None,
     Mixed,
     Only,
+    // Buffered type 103 has already combined music with navigation or speech.
+    Premixed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,7 +144,11 @@ impl AacTiming {
         }
         if self.rtp_generation != next.rtp_generation { self.rtp_generation = None; }
         if self.playback_generation != next.playback_generation { self.playback_generation = None; }
-        if self.auxiliary != next.auxiliary { self.auxiliary = AuxiliaryPcm::Mixed; }
+        if self.auxiliary != next.auxiliary {
+            self.auxiliary = if self.auxiliary == AuxiliaryPcm::Premixed || next.auxiliary == AuxiliaryPcm::Premixed {
+                AuxiliaryPcm::Premixed
+            } else { AuxiliaryPcm::Mixed };
+        }
         if let Some(at) = next.recover_until {
             self.recover_until = Some(self.recover_until.map_or(at, |old| old.min(at)));
         }
@@ -221,6 +228,33 @@ impl AacInput {
         self.timing = None;
     }
 
+    fn retire_partial_media(&mut self, floor: Option<u32>) {
+        // A hard floor always wins, including a second cut before the next input.
+        let Some(timing) = self.timing.filter(|t| t.auxiliary != AuxiliaryPcm::None &&
+            floor.is_none_or(|floor| (t.ts.wrapping_sub(floor) as i32) >= 0)) else {
+            self.clear_partial();
+            return;
+        };
+        if timing.auxiliary == AuxiliaryPcm::Premixed {
+            // Retain the prompt at its own RTP position. Other mixer blocks in
+            // this partial AU can still be known to contain only old music.
+            let mut start = 0;
+            for piece in &self.partial_pieces {
+                if piece.timing.auxiliary != AuxiliaryPcm::Premixed {
+                    self.partial[start..piece.end].fill(0);
+                }
+                start = piece.end;
+            }
+        } else {
+            self.partial.fill(0);
+            for frame in &mut self.partial_mix {
+                let auxiliary = frame.media.auxiliary;
+                *frame = PartialMediaFrame::default();
+                frame.media.auxiliary = auxiliary;
+            }
+        }
+    }
+
     fn trim_partial_recovery(&mut self, now: Instant) -> usize {
         let mut expired = 0;
         let mut begin = 0;
@@ -283,7 +317,7 @@ impl AacInput {
         if gap == 0 { return self.partial.len(); }
         // Preserve the auxiliary tail's original slots through a media gap.
         // A navigation/assistant-only tail can also straddle a media restart.
-        let preserve = trimmed_recovery || start.auxiliary != AuxiliaryPcm::None;
+        let preserve = trimmed_recovery || matches!(start.auxiliary, AuxiliaryPcm::Mixed | AuxiliaryPcm::Only);
         if preserve && gap > 0 && start.rtp_generation == timing.rtp_generation &&
             (start.playback_generation == timing.playback_generation || start.auxiliary == AuxiliaryPcm::Only) {
             let padding = (gap as usize).min((AU_SAMPLES - self.partial.len()) / CHANNELS) * CHANNELS;
@@ -318,18 +352,24 @@ impl AacInput {
             recovered_blocks(pcm.len()).max(1) * BLOCK_SAMPLES
         } else { 0 };
         while !pcm.is_empty() {
-            let piece_timing = if recovered_samples > 0 {
-                AacTiming { auxiliary: AuxiliaryPcm::None, ..timing }
-            } else { timing };
             let mut take = pcm.len().min(AU_SAMPLES - self.partial.len());
             if recovered_samples > 0 {
                 let until_next = (recovered_samples - 1) % BLOCK_SAMPLES + 1;
                 take = take.min(until_next);
             }
-            if timing.deadline().is_some() && self.partial_pieces.is_empty() && !self.partial.is_empty() {
+            // Gateway speech may be in a recovered MEDIA block or straddle
+            // two AUs. Attribute it only to the samples kept in this piece.
+            let piece_timing = if !mix.is_empty() && timing.auxiliary != AuxiliaryPcm::None {
+                let audible = mix[..take / CHANNELS].iter().any(|frame| frame.auxiliary != [0; CHANNELS]);
+                if audible { timing } else { AacTiming { auxiliary: AuxiliaryPcm::None, ..timing } }
+            } else if recovered_samples > 0 {
+                AacTiming { auxiliary: AuxiliaryPcm::None, ..timing }
+            } else { timing };
+            let track_pieces = timing.deadline().is_some() || timing.auxiliary == AuxiliaryPcm::Premixed;
+            if track_pieces && self.partial_pieces.is_empty() && !self.partial.is_empty() {
                 self.partial_pieces.push(PartialPiece { end: self.partial.len(), timing: self.timing.unwrap(), retired: false });
             }
-            if timing.deadline().is_some() || !self.partial_pieces.is_empty() {
+            if track_pieces || !self.partial_pieces.is_empty() {
                 self.partial_pieces.push(PartialPiece { end: self.partial.len() + take, timing: piece_timing, retired: false });
             }
             let start = self.timing.get_or_insert(piece_timing);
@@ -373,12 +413,15 @@ impl AacInput {
                     self.fade_position = self.fade_frames;
                 }
                 if frame.splice().is_some() { self.fade_position = 0; }
-                let mut gain = frame.media.gain.unwrap_or(1.0);
+                // A track fade belongs to the surviving PCM, even across AU boundaries.
+                // Recovery can further cap that envelope without applying it twice.
+                let mut fade = frame.media.ingress_fade.unwrap_or(1.0);
                 if frame.media.gain.is_some() && self.fade_position < self.fade_frames {
-                    gain *= crate::audio_pacing::media_fade_gain(self.fade_position, self.fade_frames);
+                    fade = fade.min(crate::audio_pacing::media_fade_gain(self.fade_position, self.fade_frames));
                     self.fade_position += 1;
                     timing.media_fade = self.fade_tag;
                 }
+                let gain = frame.media.gain.unwrap_or(1.0) * fade;
                 for (sample, auxiliary) in samples.iter_mut().zip(frame.media.auxiliary) {
                     *sample = super::mix_media_sample(*sample, auxiliary, gain);
                 }
@@ -548,19 +591,7 @@ impl AacWorker {
                     // A true transport cut, not a repeated INIT. Do this in FIFO order
                     // so even a delayed job can't join old music to the next track.
                     media_cut = job.media_cut.epoch;
-                    // A partial below the hard floor would discard the new song's
-                    // first samples along with the old AU, even after a second cut.
-                    if pcm.timing.is_some_and(|t| t.auxiliary != AuxiliaryPcm::None &&
-                        job.media_cut.floor.is_none_or(|floor| (t.ts.wrapping_sub(floor) as i32) >= 0)) {
-                        pcm.partial.fill(0);
-                        for frame in &mut pcm.partial_mix {
-                            let auxiliary = frame.media.auxiliary;
-                            *frame = PartialMediaFrame::default();
-                            frame.media.auxiliary = auxiliary;
-                        }
-                    } else {
-                        pcm.clear_partial();
-                    }
+                    pcm.retire_partial_media(job.media_cut.floor);
                 }
                 // Accepted PCM keeps its original splice across a source transition.
                 // A lost splice may only be retried within the same source and grant.
@@ -759,7 +790,8 @@ impl AacWorker {
     pub fn clear_splice(&self) { self.fade_epoch.fetch_add(1, Ordering::AcqRel); }
 
     pub fn retire_partial_media(&mut self, floor: Option<u32>) {
-        self.media_cut = MediaCut { epoch: self.fade_epoch(), floor };
+        // Buffered audio is pre-mixed and has no worker fade epoch changes.
+        self.media_cut = MediaCut { epoch: self.media_cut.epoch.wrapping_add(1), floor };
     }
 
     pub fn retry_splice(&self, tag: FadeTag, playback_generation: Option<u64>) {
@@ -800,6 +832,52 @@ impl AacWorker {
 mod tests {
     use super::*;
     use crate::buffered_ownership::BufferedOwnership;
+
+    #[test]
+    fn buffered_cut_keeps_only_the_premixed_piece_in_its_original_slot() {
+        let timing = |ts, auxiliary| AacTiming { ts, recover_until: None, live_until: None, schedule: None,
+            rtp_generation: Some(0), playback_generation: Some(2), auxiliary, media_fade: None };
+        let mut input = AacInput::default();
+        let mut ready = Vec::new();
+        let quarter = crate::aac::FRAMES / 4;
+        for (i, sample) in [111, 777, 222].into_iter().enumerate() {
+            let kind = if i == 1 { AuxiliaryPcm::Premixed } else { AuxiliaryPcm::None };
+            input.prepare(&vec![sample; quarter * CHANNELS], timing((i * quarter) as u32, kind), &mut ready);
+        }
+        input.retire_partial_media(None);
+        input.retire_partial_media(None);
+        input.prepare(&vec![333; quarter * CHANNELS], timing((3 * quarter) as u32, AuxiliaryPcm::None), &mut ready);
+        assert_eq!(ready.len(), AU_SAMPLES);
+        for (chunk, sample) in ready.chunks_exact(quarter * CHANNELS).zip([0, 777, 0, 333]) {
+            assert!(chunk.iter().all(|&x| x == sample));
+        }
+        let submitted = input.submitted.pop_front().unwrap();
+        assert_eq!(submitted.ts, 0);
+        assert_eq!(submitted.auxiliary, AuxiliaryPcm::Premixed);
+    }
+
+    #[test]
+    fn media_envelope_survives_au_split_without_attenuating_auxiliary_samples() {
+        let step = crate::audio_pacing::period(48_000);
+        let mut input = AacInput { fade_frames: 240, ..AacInput::default() };
+        let mut ready = Vec::new();
+        let timing = |ts| AacTiming { ts, recover_until: None, live_until: None, schedule: None,
+            rtp_generation: Some(0), playback_generation: Some(2), auxiliary: AuxiliaryPcm::Mixed, media_fade: None };
+        let scope = FadeTag { epoch: 4, ownership_generation: 0, playback_generation: Some(2) };
+        let start = crate::aac::FRAMES - 120;
+        input.prepare(&vec![0; start * CHANNELS], timing(0), &mut ready);
+        let mut mix = vec![MediaFrame { gain: Some(0.5), ingress_fade: Some(0.75),
+            auxiliary: [700, 77], splice: false }; 120 + crate::aac::FRAMES];
+        mix[0].splice = true;
+        input.prepare_after_trim(&vec![2000; mix.len() * CHANNELS], &mix, Some(scope), timing(start as u32),
+            &mut ready, step, false);
+        assert_eq!(ready.len(), 2 * AU_SAMPLES);
+        let frame = |i: usize| &ready[i * CHANNELS..(i + 1) * CHANNELS];
+        assert_eq!(frame(start), &[700, 77]);
+        assert_eq!(frame(start + 120), &[1200, 577]);
+        assert_eq!(frame(start + 240), &[1450, 827]);
+        assert_eq!(input.submitted[1].ts, crate::aac::FRAMES as u32);
+    }
 
     #[test]
     fn audio_init_keeps_a_splice_on_already_accepted_pcm_but_cancels_its_replay() {

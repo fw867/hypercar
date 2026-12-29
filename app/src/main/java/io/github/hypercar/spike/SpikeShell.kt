@@ -17,6 +17,7 @@ import io.github.hypercar.carui.MapPresentation
 import io.github.hypercar.carui.WechatCalls
 import io.github.hypercar.core.CarWithMapIdentity
 import io.github.hypercar.core.RustCoreBridge
+import io.github.hypercar.session.WechatCallOffers
 import io.github.hypercar.shizuku.ShizukuTools
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -63,8 +64,8 @@ object SpikeShell {
     private var service: ISpikeShell? = null
     @Volatile private var serviceBroker: IBinder? = null
 
-    private var binding: UserServiceBinding? = null
-    private var serviceDeath: Pair<IBinder, IBinder.DeathRecipient>? = null
+    @Volatile private var binding: UserServiceBinding? = null
+    @Volatile private var serviceDeath: Pair<IBinder, IBinder.DeathRecipient>? = null
     private var outputJournalDelivery: OutputJournalDelivery? = null
     private val outputJournalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bindMutex = Mutex()
@@ -131,6 +132,70 @@ object SpikeShell {
         service?.startSplitAudioCapture(owner, navigationUid)
     fun startTimedAudioCapture(owner: IBinder, navigationUid: Int): Array<android.os.ParcelFileDescriptor>? =
         service?.startTimedAudioCapture(owner, navigationUid)
+    // Keep watch registration off the cellular monitor thread. The broker may only
+    // acknowledge attachCallAudioBroker after connect() has returned.
+    // A rebind may reuse both Binder proxies. Pin this registration as well as the
+    // binding ticket. The callback runs under the route lock and must not take bindingState.
+    private fun carPlusWechatBinding(): Pair<ISpikeShell, () -> Boolean>? = synchronized(bindingState) {
+        val snapshot = currentBinding() ?: return null
+        val registration = serviceDeath ?: return null
+        val grant = ShizukuTools.currentGrant?.takeIf { it.binder === snapshot.broker } ?: return null
+        outputJournalDelivery?.request()
+        snapshot.service to {
+            binding === snapshot.ticket && service === snapshot.service && serviceBroker === snapshot.broker &&
+                registration.first.isBinderAlive && ShizukuTools.currentGrant === grant &&
+                serviceDeath === registration
+        }
+    }
+
+    internal suspend fun watchCarPlusWechat(context: Context, token: Long, current: () -> Boolean,
+                                           log: (String) -> Unit, phoneIdle: () -> Boolean) {
+        if (runCatching { context.packageManager.getApplicationInfo(WechatCalls.PACKAGE, 0) }.isFailure) {
+            log("WECHAT-AUDIO: Car+ package unavailable")
+            return
+        }
+        var failures = 0
+        while (current() && ShizukuTools.isReady) {
+            try {
+                if (!isConnected()) connect(context, reuseConnected = true, current = current)
+                if (!current()) return
+                val connection = carPlusWechatBinding()
+                val offer = connection?.let { WechatCallOffers.carPlusOffer(token, it.second, phoneIdle) }
+                if (connection != null && offer != null) {
+                    val (bound, registered) = connection
+                    val owner = Binder()
+                    try {
+                        if (bound.watchCarPlusWechat(owner, token, offer)) {
+                            failures = 0
+                            log("WECHAT-AUDIO: Car+ listener ready")
+                            while (current() && registered() && ShizukuTools.isReady) delay(1000)
+                            log("WECHAT-AUDIO: Car+ listener retired")
+                        }
+                    } finally {
+                        offer.close()
+                        runCatching { bound.stopCarPlusWechat(owner) }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (failures == 0) log("WECHAT-AUDIO: Car+ listener failed ${e.javaClass.simpleName}")
+            }
+            if (!current()) break
+            if (++failures >= 4) {
+                log("WECHAT-AUDIO: Car+ listener unavailable, keep handset audio")
+                break
+            }
+            delay(500L * failures)
+        }
+    }
+
+    internal fun matchesCarPlusWechat(token: Long, attempt: Long) =
+        currentBinding()?.service?.matchesCarPlusWechat(token, attempt) == true
+
+    internal fun endCarPlusWechat(token: Long, attempt: Long, guard: IWechatClickGuard) =
+        currentBinding()?.service?.endCarPlusWechat(token, attempt, guard) == true
+
     internal fun startWechatSplitCapture(owner: IBinder, navUid: Int, wxUid: Int, offer: IWechatAudioOffer) =
         requestOutputJournal()?.startWechatSplitCapture(owner, navUid, wxUid, offer)
     internal fun findWechatVoiceWindow(caller: String): Boolean =

@@ -1,9 +1,13 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.shizuku.ShizukuAuthorization
 import io.github.hypercar.spike.CallAudioOfferEnd
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -13,6 +17,37 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CallAudioRatesTest {
+    @Test fun carPlusWechatResumesOnlyAfterRetiringThePreviousGrant() = runTest {
+        val broker = Any()
+        fun grant(revision: Long) = ShizukuAuthorization.Grant(broker, revision)
+        val grants = MutableStateFlow<ShizukuAuthorization.Grant?>(grant(1))
+        var armed = true
+        val actions = mutableListOf<String>()
+        val monitor = launch {
+            CarWithCallAudio.watchWechatGrants(grants, { armed }) { live ->
+                val id = requireNotNull(grants.value).revision
+                assertTrue(live())
+                actions += "start$id"
+                try { awaitCancellation() } finally {
+                    assertFalse(live())
+                    actions += "stop$id"
+                }
+            }
+        }
+        testScheduler.runCurrent()
+        grants.value = null
+        testScheduler.runCurrent()
+        grants.value = grant(2)
+        testScheduler.runCurrent()
+        grants.value = grant(3)
+        testScheduler.runCurrent()
+        armed = false
+        grants.value = grant(4)
+        testScheduler.runCurrent()
+        monitor.cancelAndJoin()
+        assertEquals(listOf("start1", "stop1", "start2", "stop2", "start3", "stop3"), actions)
+    }
+
     @Test fun hfpReturnRequiresTheSameConfirmedPhoneCall() {
         val history = HfpCallHistory()
         assertEquals(false, history.knownReturn("call-a", false))

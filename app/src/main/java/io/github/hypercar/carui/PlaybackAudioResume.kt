@@ -6,7 +6,7 @@ import android.media.session.PlaybackState
 internal class PlaybackAudioResume(
     initial: Int?,
     private val onPlaying: () -> Unit = {},
-    private val onPause: () -> Unit = {},
+    private val onPause: (stopped: Boolean) -> Unit = {},
 ) {
     private var armed = initial == PlaybackState.STATE_PAUSED || initial == PlaybackState.STATE_STOPPED
     private var playing = initial == PlaybackState.STATE_PLAYING
@@ -20,7 +20,7 @@ internal class PlaybackAudioResume(
             val changed = !armed
             armed = true
             playing = false
-            if (changed) onPause()
+            if (changed) onPause(state == PlaybackState.STATE_STOPPED)
         }
         if (state == null || state == PlaybackState.STATE_ERROR) {
             armed = false

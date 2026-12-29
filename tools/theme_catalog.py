@@ -103,7 +103,7 @@ def fill(f, edge=False):
 
 def material(m):
     check(m.keys() <= {"background", "radius", "border", "blur", "refraction", "highlight", "innerGlow",
-                       "shadow", "texture", "motion", "speed"}, "material")
+                       "shadow", "texture", "motion", "speed", "sweepWidth", "sweepIntensity"}, "material")
     fill(m["background"])
     if "border" in m:
         fill(m["border"], True)
@@ -121,6 +121,8 @@ def material(m):
     numeric(m, "blur", 0, 32)
     numeric(m, "shadow", 0, 16)
     numeric(m, "speed", 1, 4)
+    numeric(m, "sweepWidth", 5, 100)
+    numeric(m, "sweepIntensity", 0, 1, True)
     check(m.get("texture", "none") in ("none", "grain", "brushed"), "texture")
     check("motion" not in m or m["motion"] in ("pulse", "sweep"), "motion")
 
@@ -177,11 +179,26 @@ def validate(item):
             bounds(widget["portraitBox"])
         if name is None:
             allowed.remove("font")
-        if name == "sideDock":
-            allowed.remove("font")
-            allowed.add("buttonSize")
-            size = widget.get("buttonSize", 60)
-            check(type(size) is int and 48 <= size <= 88, "buttonSize")
+        if name in ("dock", "sideDock"):
+            allowed.update({"buttonSize", "iconSpacing", "iconRadius", "iconFit", "iconFrame"})
+            numeric(widget, "buttonSize", 48, 88)
+            numeric(widget, "iconSpacing", 0, 36)
+            numeric(widget, "iconRadius", 0, 36)
+            check(widget.get("iconFit", "crop") in ("crop", "fit"), "iconFit")
+            check(type(widget.get("iconFrame", True)) is bool, "iconFrame")
+            if name == "sideDock":
+                allowed.remove("font")
+                allowed.update({"gap", "alignment"})
+                numeric(widget, "gap", 0, 96)
+                check(widget.get("alignment", "start") in ("start", "center", "end", "evenly"), "alignment")
+            else:
+                allowed.add("statusWidth")
+                numeric(widget, "statusWidth", 0, 320)
+        if name == "music":
+            allowed.update({"coverSize", "contentAlign", "contentVertical"})
+            numeric(widget, "coverSize", 0, 160)
+            check(widget.get("contentAlign", "start") in ("start", "center"), "contentAlign")
+            check(widget.get("contentVertical", "center") in ("top", "center", "bottom"), "contentVertical")
         if name in ("speed", "compass"):
             allowed.add("dial")
             check(widget.get("dial", "standard") in ("gt", "standard"), "dial")

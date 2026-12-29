@@ -29,9 +29,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.hypercar.R
 import io.github.hypercar.carui.CarUiSettings
+import io.github.hypercar.carui.CarUiCaster
 import io.github.hypercar.carui.MapApps
 import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.carui.MusicApps
@@ -74,6 +78,7 @@ internal fun CarUiSection() {
         GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
             DesktopThemeStore()
             PersonalWallpaperPicker()
+            CarScreenshotButton()
             if (CarUiSettings.desktopPack?.widgets?.containsKey(io.github.hypercar.carui.DesktopSlot.WEATHER) == true) {
                 Spacer(Modifier.height(8.dp))
                 WeatherSettings()
@@ -156,6 +161,16 @@ internal fun CarUiSection() {
                 checked = CarUiSettings.autoPlayOnConnect,
                 onCheckedChange = CarUiSettings::updateAutoPlayOnConnect,
             )
+            val crop = CarUiSettings.videoBottomCrop
+            var cropDraft by remember(crop) { mutableStateOf(crop.toFloat()) }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                Text(stringResource(R.string.car_video_crop, cropDraft.toInt()))
+                androidx.compose.material3.Slider(value = cropDraft, valueRange = 0f..25f, steps = 24,
+                    onValueChange = { cropDraft = kotlin.math.round(it) },
+                    onValueChangeFinished = { CarUiSettings.updateVideoBottomCrop(cropDraft.toInt()) })
+                Text(stringResource(R.string.car_video_crop_hint),
+                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+            }
             val audio = CarUiSettings.videoAudio
             var confirmAudio by rememberSaveable { mutableStateOf(false) }
             SwitchRow(
@@ -190,6 +205,29 @@ internal fun CarUiSection() {
             MusicCardSettings(musicApps)
         }
     }
+}
+
+@Composable
+private fun CarScreenshotButton() {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    TextButton(enabled = !saving, onClick = {
+        saving = true
+        scope.launch {
+            val saved = try {
+                CarUiCaster.saveScreenshot(context)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            } finally {
+                saving = false
+            }
+            android.widget.Toast.makeText(context, if (saved) R.string.car_screenshot_saved
+                else R.string.car_screenshot_failed, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }) { Text(stringResource(R.string.car_screenshot)) }
 }
 
 @Composable

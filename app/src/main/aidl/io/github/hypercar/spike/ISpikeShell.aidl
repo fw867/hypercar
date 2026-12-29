@@ -159,4 +159,9 @@ interface ISpikeShell {
                            boolean waitForFinish, IMapCardTouchAdmission admission);
     String restoreProjectionFocus(IBinder owner, int displayId, int taskId, String packageName,
                                   boolean media, long issuedMs, IMapCardTouchAdmission admission);
+    // Append only. Existing call and split-capture transaction numbers must not change.
+    boolean watchCarPlusWechat(IBinder owner, long token, IWechatAudioOffer offer);
+    void stopCarPlusWechat(IBinder owner);
+    boolean endCarPlusWechat(long token, long attempt, IWechatClickGuard guard);
+    boolean matchesCarPlusWechat(long token, long attempt);
 }

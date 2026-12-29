@@ -10,8 +10,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object WechatVoiceWindow {
     private val busy = AtomicBoolean()
 
-    fun inspect(caller: String, answer: Boolean, guard: IWechatClickGuard?): Boolean {
-        if (caller.isBlank() || caller.length > 128 || !busy.compareAndSet(false, true)) return false
+    fun inspect(caller: String, answer: Boolean, guard: IWechatClickGuard?) =
+        caller.isNotBlank() && caller.length <= 128 && inspectWindow(caller, answer, guard, null)
+
+    fun hangup(current: () -> Boolean) = current() && inspectWindow("", false, null, current)
+
+    private fun inspectWindow(caller: String, answer: Boolean, guard: IWechatClickGuard?, end: (() -> Boolean)?): Boolean {
+        if (!busy.compareAndSet(false, true)) return false
         try {
             val connection = Class.forName("android.app.UiAutomationConnection").getConstructor().newInstance()
             val type = UiAutomation::class.java
@@ -23,6 +28,16 @@ internal object WechatVoiceWindow {
                 val root = activeRoot(automation) ?: return false
                 val id = root.windowId
                 if (id < 0 || root.packageName?.toString() != WechatButtons.PACKAGE) return false
+                if (end != null) {
+                    val button = endButton(root) ?: return false
+                    if (!end() || !root.refresh() || root.windowId != id ||
+                        root.packageName?.toString() != WechatButtons.PACKAGE) return false
+                    val refreshed = endButton(root) ?: return false
+                    return refreshed == button && end() &&
+                        automation.windows.singleOrNull { it.isActive && it.isFocused }?.id == id &&
+                        refreshed.refresh() && isEndButton(refreshed, id) && end() &&
+                        refreshed.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
                 val pair = findButtons(root, caller) ?: return false
                 if (guard == null) return true
                 // The app-side notification check can queue behind other main-thread work.
@@ -47,6 +62,17 @@ internal object WechatVoiceWindow {
             busy.set(false)
         }
     }
+
+    private val endLabels = listOf("挂断", "掛斷", "Hang up", "End call")
+    private fun endButton(root: AccessibilityNodeInfo) =
+        endLabels.flatMap { root.findAccessibilityNodeInfosByText(it) }.distinct()
+            .singleOrNull { isEndButton(it, root.windowId) }
+
+    private fun isEndButton(node: AccessibilityNodeInfo, id: Int) =
+        node.windowId == id && node.packageName?.toString() == WechatButtons.PACKAGE &&
+            node.className?.toString() in listOf("android.widget.ImageButton", "android.widget.Button", "android.widget.ImageView") &&
+            node.isClickable && node.isVisibleToUser && node.isEnabled &&
+            endLabels.any { it.equals(node.text?.toString(), true) || it.equals(node.contentDescription?.toString(), true) }
 
     private fun findButtons(root: AccessibilityNodeInfo, caller: String): Pair<AccessibilityNodeInfo, AccessibilityNodeInfo>? {
         val id = root.windowId

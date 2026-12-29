@@ -138,6 +138,23 @@ class BmwCaffProbeTest {
         assertFalse(p.attempted)
     }
 
+    @Test fun rejectedOrRetiredInboundDoesNotDiscardTheCarQueuedOnARollbackServer() {
+        val p = waitingOnline()
+        val selection = RfcommCarSelection(5, "BMW")
+        val queued = RfcommStamp(p.attempt, 15_014)
+        val regular = RfcommStamp(p.attempt, 15_010, selection.generation)
+        val query = checkNotNull(p.startOnlineQuery(hfpOnly))
+        assertTrue(p.claimLocalSdp(query))
+
+        // A non-target peer interrupts registration but never wins admission.
+        val rejected = regular.takeIf { selection.admits(it, "other") }
+        for (prior in listOf(rejected, regular.copy(attempt = p.attempt - 1), regular.copy(carSelection = 4))) {
+            assertEquals(queued.copy(carSelection = 5), p.stagedArrival(queued, selection, "BMW", "bmw", prior))
+        }
+        assertNull(p.stagedArrival(queued, selection, "BMW", "BMW", regular))
+        assertFalse(p.attempted)
+    }
+
     @Test fun losingCtrlDuringLocalPublicationNeverFallsThroughToTheCachedUuidDial() {
         for (started in listOf(false, true)) checkInterruptedPublication(started)
     }

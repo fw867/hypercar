@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +45,33 @@ private enum class SettingsSection(val title: Int, val icon: androidx.compose.ui
     DRIVER(R.string.car_driver_side, Icons.Rounded.DirectionsCar),
 }
 
+internal val LocalSettingsDock = staticCompositionLocalOf<WidgetBox?> { null }
+
+// Sample the sidebar palette once per composition. Never replay blur or
+// animated materials for every item in a scrolling settings list.
+@Composable
+private fun Modifier.settingsSurface(radius: androidx.compose.ui.unit.Dp, style: CarGlass): Modifier {
+    val dock = LocalSettingsDock.current ?: return carGlass(radius, style)
+    val dark = CarDark
+    fun ThemeFill.tint(): Color {
+        val color = (if (dark) night else colors).first()
+        return color.copy(alpha = color.alpha * opacity / 100f)
+    }
+    val base = dock.material?.background?.tint() ?: dock.panelTint(dark)
+    if (base.alpha < .5f || (base.luminance() > .45f) == dark) return carGlass(radius, style)
+    val accent = CarAccent
+    val tint = when (style) {
+        CarGlass.Selected -> androidx.compose.ui.graphics.lerp(base, accent, .2f)
+        CarGlass.Group -> androidx.compose.ui.graphics.lerp(base, accent, .06f)
+        else -> base
+    }
+    val shape = RoundedCornerShape(radius)
+    val width = dock.material?.width ?: dock.border.toFloat()
+    val edge = dock.material?.border?.tint() ?: accent.copy(alpha = .32f)
+    val panel = clip(shape).background(tint)
+    return if (width <= 0f) panel else panel.border(width.dp, edge, shape)
+}
+
 @Composable
 fun CarSettingsPage(
     modifier: Modifier, musicListsAllowed: Boolean, players: List<MusicApps.Entry>,
@@ -51,7 +79,7 @@ fun CarSettingsPage(
 ) {
     var section by remember { mutableStateOf(SettingsSection.MEDIA) }
     androidx.activity.compose.BackHandler(onBack = onBack)
-    BoxWithConstraints(modifier.fillMaxSize().carGlass(22.dp, CarGlass.Page).padding(10.dp)) {
+    BoxWithConstraints(modifier.fillMaxSize().settingsSurface(22.dp, CarGlass.Page).padding(10.dp)) {
         val compact = maxWidth < 480.dp
         val menuWidth = if (compact) 76.dp else (maxWidth * .25f).coerceIn(144.dp, 212.dp)
         Row(Modifier.fillMaxSize()) {
@@ -98,7 +126,7 @@ private fun SettingsMenu(section: SettingsSection, compact: Boolean, select: (Se
     ) {
         SettingsSection.entries.forEach { item ->
             val selected = section == item
-            val shape = if (selected) Modifier.carGlass(14.dp, CarGlass.Selected) else Modifier
+            val shape = if (selected) Modifier.settingsSurface(14.dp, CarGlass.Selected) else Modifier
             val tab = Modifier.fillMaxWidth().then(shape).clip(RoundedCornerShape(14.dp))
                 .selectable(selected, role = Role.Tab) { select(item) }
                 .heightIn(min = 52.dp)
@@ -394,7 +422,7 @@ private fun WallpaperPicker() {
 
 @Composable
 private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().carGlass(16.dp, CarGlass.Group).padding(14.dp)) {
+    Column(Modifier.fillMaxWidth().settingsSurface(16.dp, CarGlass.Group).padding(14.dp)) {
         Text(title, color = CarMuted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(8.dp))
         content()
@@ -461,7 +489,7 @@ private fun AppearanceButton(
     Row(
         modifier
             .heightIn(min = 48.dp)
-            .carGlass(12.dp, if (selected) CarGlass.Selected else CarGlass.Control)
+            .settingsSurface(12.dp, if (selected) CarGlass.Selected else CarGlass.Control)
             .selectable(selected, role = Role.RadioButton, onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,

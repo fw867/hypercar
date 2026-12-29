@@ -94,6 +94,7 @@ private val CardShape = RoundedCornerShape(22.dp)
 private val DockSideWidth = 88.dp
 private val DockBottomHeight = 72.dp
 private val LocalDockButtonSize = compositionLocalOf { 60.dp }
+private val LocalDockOptions = compositionLocalOf { DockOptions() }
 private val DockIconSize: Dp @Composable get() = LocalDockButtonSize.current * .8f
 private val DockGlyphSize: Dp @Composable get() = LocalDockButtonSize.current * (26f / 60)
 private val DockStatusIconWidth = 28.dp
@@ -224,9 +225,9 @@ private fun CarHomeContent(
     }
     val cardMode = CarUiSettings.musicCardMode
     val fixedApp = CarUiSettings.musicCardProjectionPackage
-    val musicProjectionTarget = remember(cardMode, fixedApp, displayedPackage, musicApps, videoApps,
+    val musicProjectionTarget = remember(cardMode, fixedApp, music.packageName, musicApps, videoApps,
         customApps, limits, dialer) {
-        musicCardTarget(cardMode, fixedApp, displayedPackage, musicApps, videoApps, customApps, limits, dialer)
+        musicCardTarget(cardMode, fixedApp, music.packageName, musicApps, videoApps, customApps, limits, dialer)
     }
     // Hiding a fixed video must not undo an explicit dismissal when restrictions end.
     val fixedVideo = fixedVideoCard(cardMode, fixedApp)
@@ -267,6 +268,9 @@ private fun CarHomeContent(
         }
     }
     val autoProjection = projectionOwner?.takeIf { autoApp != null }
+    if (autoProjection != null) DisposableEffect(autoProjection) {
+        onDispose(MediaCardProjection.bindAutomatic(autoProjection))
+    }
     val projection = projectionOwner?.takeIf { launch != null }
     val projectionInteractive = projection?.allowsInteraction(limits) == true &&
         (!projectionInMusicCard || !limits.musicLists)
@@ -554,7 +558,9 @@ private fun CarHomeContent(
     // Receiver safe bounds and theme slots are physical coordinates, including in RTL locales.
     Box(Modifier.fillMaxSize().then(edgeFocus).background(Color.Black), contentAlignment = AbsoluteAlignment.TopLeft) {
       Box(bounds(background).background(CarBg)) {
-        wallpaper?.let {
+        val solid = if (authoredFill) LocalDesktopPack.current?.wallpaper?.layer(dark)?.fill?.opaqueSolid(dark) else null
+        if (solid != null) Box(Modifier.fillMaxSize().background(solid))
+        else wallpaper?.let {
             Image(it.asImageBitmap(), carString(R.string.car_wallpaper), Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         }
         if (!authoredFill) Box(Modifier.fillMaxSize().background(
@@ -633,7 +639,9 @@ private fun CarHomeContent(
           }
       }
       Box(bounds(safe), contentAlignment = AbsoluteAlignment.TopLeft) {
-        val dockWidth = with(density) { (dockRect?.width ?: safe.width).toDp() }
+        val options = dockLook?.dockOptions ?: DockOptions()
+        val railHeight = with(density) { (dockRect?.height ?: 0).toDp() }
+        val distributeRail = !bottomDock && options.alignment == "evenly"
         val dockPosition = when {
             dockRect != null -> Modifier.inSlot(dockRect).zIndex(3f)
             bottomDock -> Modifier
@@ -656,28 +664,32 @@ private fun CarHomeContent(
             .carGlass(if (bottomDock) 24.dp else 28.dp, CarGlass.Dock)
             .dockLight(horizontal = bottomDock)
         else dockPosition.widgetSurface(dockLook).shieldMap()
-            .then(if (bottomDock) Modifier else Modifier.verticalScroll(rememberScrollState()))
-        CompositionLocalProvider(LocalDockButtonSize provides (sidebar?.appearance?.buttonSize ?: 60).dp) {
+            .then(if (bottomDock) Modifier else Modifier.verticalScroll(rememberScrollState()).heightIn(min = railHeight))
+        CompositionLocalProvider(LocalDockButtonSize provides (dockLook?.buttonSize ?: 60).dp,
+            LocalDockOptions provides options) {
             DockItems(bottomDock,
-                dockSurface
-                    .padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 10.dp)
-                    // Keep the trailing action at the far edge when everything fits.
-                    // On narrower receivers scroll only the content, never the glass.
-                    .then(if (bottomDock) Modifier.horizontalScroll(rememberScrollState())
-                        .widthIn(min = (dockWidth - 24.dp - dockOuterMargin * 2).coerceAtLeast(0.dp)) else Modifier),
+                dockSurface.padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 10.dp),
+                placement = options.alignment,
+                evenlySpaced = distributeRail,
             ) { flexibleSpace ->
+              // Keep More/Home reachable even when the status and application strip overflows.
+              DockLeading(bottomDock, flexibleSpace) {
                 // Keep HH:mm and the full 100% indicator inside the narrowest supported rail.
                 if (!bottomDock && density.fontScale > 1f) {
                     CompositionLocalProvider(LocalDensity provides Density(density.density, 1f)) {
                         CarDockStatus(horizontal = false)
                     }
+                } else if (bottomDock && options.statusWidth > 0) {
+                    Row(Modifier.width(options.statusWidth.dp).horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically) { CarDockStatus(horizontal = true) }
                 } else CarDockStatus(horizontal = bottomDock)
                 DockHairlineDivider(horizontal = bottomDock)
                 DockItems(
                     horizontal = bottomDock,
-                    modifier = if (bottomDock || dockLook != null) Modifier else flexibleSpace,
-                    spacing = if (bottomDock) 10.dp else 0.dp,
-                    evenlySpaced = !bottomDock,
+                    modifier = if (!bottomDock && dockLook == null) flexibleSpace else Modifier,
+                    spacing = options.iconSpacing?.dp ?: if (bottomDock) 10.dp else 0.dp,
+                    evenlySpaced = !bottomDock && dockLook == null,
+                    directChildren = distributeRail,
                 ) {
                     // **地图/音乐用当前 App 的真实图标**（2026-10-31）：
                     // 之前是固定的「导航针 / 音符」矢量图，切到高德/百度、QQ音乐/汽水后
@@ -761,9 +773,10 @@ private fun CarHomeContent(
                             }
                         }) { press ->
                             val visual = press.size(DockIconSize)
+                            val radius = options.iconRadius?.dp ?: 13.dp
                             Box(
-                                modifier = if (voiceActive) {
-                                    visual.carGlassFrame(13.dp, gloss = true).background(
+                                modifier = if (!options.iconFrame) visual else if (voiceActive) {
+                                    visual.carGlassFrame(radius, gloss = true).background(
                                         Brush.linearGradient(
                                             listOf(
                                                 CarAccent,
@@ -772,14 +785,14 @@ private fun CarHomeContent(
                                         ),
                                     )
                                 } else {
-                                    visual.carGlass(13.dp, CarGlass.Control)
+                                    visual.carGlass(radius, CarGlass.Control)
                                 },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Mic,
                                     contentDescription = carString(R.string.car_voice_assistant),
-                                    tint = if (voiceActive) White else CarColors.dockAccent,
+                                    tint = if (voiceActive && options.iconFrame) White else CarColors.dockAccent,
                                     modifier = Modifier.size(DockGlyphSize),
                                 )
                             }
@@ -795,7 +808,7 @@ private fun CarHomeContent(
                         }
                     }
                 }
-                if (bottomDock) Spacer(flexibleSpace)
+              }
                 // 「更多应用 / 返回首页」与上方图标使用同一尺寸。
                 val onHome = homePage && !expandedPane
                 if (!limits.nonMusicLists || !onHome) {
@@ -815,7 +828,8 @@ private fun CarHomeContent(
                         Box(
                             modifier = press
                                 .size(DockIconSize)
-                                .carGlass(14.dp, if (apps) CarGlass.Selected else CarGlass.Control),
+                                .then(if (!options.iconFrame) Modifier else Modifier.carGlass(
+                                    options.iconRadius?.dp ?: 14.dp, if (apps) CarGlass.Selected else CarGlass.Control)),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -853,7 +867,9 @@ private fun CarHomeContent(
                     val candidates = remember(musicApps, videoApps, customApps) {
                         musicCardCandidates(musicApps, videoApps, customApps)
                     }
-                    CarSettingsPage(Modifier.weight(1f), !limits.musicLists, musicApps, candidates) { settings = false }
+                    CompositionLocalProvider(LocalSettingsDock provides sidebar?.appearance) {
+                        CarSettingsPage(Modifier.weight(1f), !limits.musicLists, musicApps, candidates) { settings = false }
+                    }
                 } else if (about && !limits.nonMusicLists) {
                     CarAboutPage(Modifier.weight(1f)) { about = false }
                 } else if (apps && !limits.nonMusicLists) {
@@ -1024,13 +1040,25 @@ private fun DockStatusIndicators(horizontal: Boolean, time: String, signal: Dock
 }
 
 @Composable
+private fun DockLeading(horizontal: Boolean, space: Modifier, content: @Composable () -> Unit) {
+    if (horizontal) Row(space.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+        content()
+    } else content()
+}
+
+@Composable
 private fun DockItems(
     horizontal: Boolean,
     modifier: Modifier = Modifier,
     spacing: Dp = 0.dp,
     evenlySpaced: Boolean = false,
+    placement: String = "start",
+    directChildren: Boolean = false,
     content: @Composable (Modifier) -> Unit,
 ) {
+    // Scrollable rails have unbounded height. Keep each button measurable even
+    // when the combined content is taller than the available viewport.
+    if (directChildren) return content(Modifier)
     if (horizontal) {
         Row(
             modifier,
@@ -1040,7 +1068,12 @@ private fun DockItems(
     } else {
         Column(
             modifier,
-            verticalArrangement = if (evenlySpaced) Arrangement.SpaceEvenly else Arrangement.spacedBy(spacing),
+            verticalArrangement = if (evenlySpaced) Arrangement.SpaceEvenly else Arrangement.spacedBy(spacing,
+                when (placement) {
+                    "center" -> Alignment.CenterVertically
+                    "end" -> Alignment.Bottom
+                    else -> Alignment.Top
+                }),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) { content(Modifier.weight(1f)) }
     }
@@ -1148,11 +1181,14 @@ private fun DockButton(
     onClick: () -> Unit,
 ) {
     DockAction(active = active, onClick = onClick) { press ->
-        val visual = press.size(DockIconSize).carGlassFrame(13.dp, gloss = true)
+        val options = LocalDockOptions.current
+        val radius = options.iconRadius?.dp ?: 13.dp
+        val visual = press.size(DockIconSize).then(if (options.iconFrame)
+            Modifier.carGlassFrame(radius, gloss = true) else Modifier.clip(RoundedCornerShape(radius)))
         if (bitmap != null) {
             Image(bitmap.asImageBitmap(), label,
                 modifier = visual,
-                contentScale = ContentScale.Crop)
+                contentScale = if (options.iconFit == "fit") ContentScale.Fit else ContentScale.Crop)
         } else {
             Box(
                 modifier = visual.background(color),
@@ -1566,28 +1602,42 @@ private fun MusicCard(
                     onClickLabel = carString(if (showLyrics) R.string.car_show_track else R.string.car_show_lyrics)
                 ) { expanded = !expanded }
             } else Modifier
-            Box(Modifier.fillMaxWidth().weight(1f).then(toggle), contentAlignment = Alignment.BottomStart) {
+            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).then(toggle), contentAlignment = Alignment.BottomStart) {
                 if (showLyrics) {
                     if (!lyricsHosted) DesktopLyricSubscription(music)
                     val lyric by MusicBridge.lyric.collectAsStateWithLifecycle()
                     val active = data.line(lyric)
                     MusicCardLyrics(active, music.playing, ink)
                 } else {
-                    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Bottom) {
-                        if (!compact && insetArt && cover != null && !music.artworkPending) {
+                    val layout = appearance?.coverLayout ?: CoverLayout()
+                    val centered = insetArt && layout.horizontal == "center"
+                    // Measure the area left by the app header and playback controls.
+                    val requested = layout.size.takeIf { it > 0 }?.dp
+                    val inlineCover = appearance != null && maxHeight < 68.dp + (requested ?: 108.dp)
+                    val inlineSide = minOf(maxHeight, maxWidth * .4f, requested ?: (maxHeight * .82f).coerceIn(46.dp, 108.dp))
+                    val placement = when {
+                        !insetArt || !inlineCover || layout.vertical == "bottom" -> Arrangement.Bottom
+                        layout.vertical == "top" -> Arrangement.Top
+                        else -> Arrangement.Center
+                    }
+                    Column(Modifier.fillMaxSize(), verticalArrangement = placement) {
+                        if (!inlineCover && insetArt && cover != null && !music.artworkPending) {
                             val image = remember(cover, music.artworkGeneration) { cover.asImageBitmap() }
                             Box(Modifier.fillMaxWidth().weight(1f).padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                Image(image, null, Modifier.aspectRatio(1f).clip(RoundedCornerShape(12.dp)),
+                                Image(image, null, Modifier.then(if (layout.size > 0) Modifier.sizeIn(maxWidth = layout.size.dp,
+                                    maxHeight = layout.size.dp) else Modifier).aspectRatio(1f).clip(RoundedCornerShape(12.dp)),
                                     contentScale = ContentScale.Crop)
                             }
                         }
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            if (compact && insetArt && cover != null) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = if (centered) Arrangement.Center else Arrangement.Start) {
+                            if (inlineCover && insetArt && cover != null && !music.artworkPending) {
                                 val image = remember(cover, music.artworkGeneration) { cover.asImageBitmap() }
-                                Image(image, null, Modifier.size(46.dp).clip(RoundedCornerShape(9.dp)), contentScale = ContentScale.Crop)
+                                Image(image, null, Modifier.size(inlineSide).clip(RoundedCornerShape(9.dp)), contentScale = ContentScale.Crop)
                                 Spacer(Modifier.width(8.dp))
                             }
-                            Column(Modifier.weight(1f)) {
+                            Column(Modifier.weight(1f, fill = !centered),
+                                horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start) {
                                 val title = music.title.ifBlank { carString(R.string.car_music_idle) }
                                 TrackLabel(title, trackStyle, ink, 21.sp, etched, dark, FontWeight.SemiBold)
                                 Spacer(Modifier.height(4.dp))
@@ -2145,7 +2195,7 @@ private fun ProjectedMediaPanel(
                 if (it.isEnabled && !interactiveNow) projection.cancelTouch()
                 it.isEnabled = interactiveNow
                 val window = readyWindow
-                val region = window?.region
+                val region = window?.visibleRegion
                 val transform = android.graphics.Matrix()
                 if (window != null && it.width > 0 && it.height > 0) {
                     val fitted = window.fitRegion(it.width, it.height)

@@ -533,6 +533,10 @@ object SettingsStore {
     internal fun setCarPlusCallAudio(profile: String, enabled: Boolean) =
         p().edit().putBoolean(io.github.hypercar.session.CarLifeSourcePolicy.carPlusCallKey(profile), enabled).apply()
 
+    internal fun carPlusWechat(profile: String) = p().getBoolean("carplus_wechat_$profile", false)
+    internal fun setCarPlusWechat(profile: String, enabled: Boolean) =
+        p().edit().putBoolean("carplus_wechat_$profile", enabled).apply()
+
     internal fun xiaomiCallAudio(profile: String) =
         p().getBoolean(io.github.hypercar.session.CarLifeSourcePolicy.xiaomiCallKey(profile), true)
     internal fun setXiaomiCallAudio(profile: String, enabled: Boolean) =
