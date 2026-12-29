@@ -11,12 +11,14 @@ import org.json.JSONObject
 internal object CarWithNavigation {
     private val state = CarWithNavigationState()
     private var nextLogAt = 0L
+    private var loggedLinkRoute: Long? = null
+    private var loggedLaneCount = 0
 
     fun prepareConfig(json: String): String {
         val token = HudSourceWrites.publish {
             BaiduNavigation.clearCarWith()
             CarWithInstrumentMap.invalidate()
-            state.begin()
+            state.begin(SystemClock.elapsedRealtime())
         }
         return JSONObject(json).put("carwith_navigation_token", token)
             .put("carwith_navigation_enabled", HyperCarRepo.carWithHudNavigationAllowed).toString()
@@ -37,10 +39,13 @@ internal object CarWithNavigation {
         val mapRevision = state.mapRevision
         if (!state.accepts(sourceToken)) return
         if (json == "{\"reset\":true}") {
-            if (HudSourceWrites.publish { state.reset(sourceToken) {
+            val cleared = HudSourceWrites.publish {
+                state.reset(sourceToken, SystemClock.elapsedRealtime()) {
                     BaiduNavigation.clearCarWith()
                     CarWithInstrumentMap.invalidate()
-                } }) HyperCarRepo.log("HUD: CarWith route=source_reset")
+                }
+            }
+            if (cleared) HyperCarRepo.log("HUD: CarWith route=source_reset")
             return
         }
         val update = if (HyperCarRepo.carWithHudNavigationAllowed && json != "null") runCatching {
@@ -55,7 +60,7 @@ internal object CarWithNavigation {
         var transition: CarWithNavigationState.Transition? = null
         val loggedCue = HudSourceWrites.publish {
             if (!HyperCarRepo.carWithHudNavigationAllowed) {
-                state.reset(sourceToken, BaiduNavigation::clearCarWith)
+                state.reset(sourceToken, invalidateMap = BaiduNavigation::clearCarWith)
                 return@publish null
             }
             val cue = update?.second
@@ -79,7 +84,8 @@ internal object CarWithNavigation {
         }
     }
 
-    fun snapshot(forHud: Boolean = false): NavigationCue? = if (HyperCarRepo.carWithHudNavigationAllowed) {
+    fun snapshot(forHud: Boolean = false): NavigationCue? {
+        if (!HyperCarRepo.carWithHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
         val useLinkTrip = HyperCarRepo.carLifeLinkTripAllowed
         val continuity = HyperCarRepo.carWithBmwHudTripContinuityAllowed
@@ -94,15 +100,31 @@ internal object CarWithNavigation {
         } else if (forHud && HyperCarRepo.systemCarLifeBmwHudTripAllowed) {
             state.systemHudSnapshot(now, AmapLinkNavigation.systemHudTrip(now)) { HyperCarRepo.log(it) }
         } else if (HyperCarRepo.carPlusLinkTripAllowed) {
-            state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now, forHud), continuity)
+            val carPlus = state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now, forHud), continuity,
+                fallbackForHud = forHud)
+            if (forHud) logLinkFallback(carPlus?.takeUnless { it.usesMatchedTrip })
+            return carPlus
         } else {
             state.snapshot(now, if (useLinkTrip) AmapLinkNavigation.clusterRoute(now, forHud) else null, continuity)
         }
-        // The gateway owns the turn and route lifetime. Only its matcher may add Link fields.
-        cue?.copy(usesMatchedTrip = useLinkTrip)
-    } else null
+        return cue?.copy(usesMatchedTrip = useLinkTrip)
+    }
 
-    fun ownedRouteGeneration(): Long? = state.ownedRouteGeneration(SystemClock.elapsedRealtime())
+    @Synchronized private fun logLinkFallback(cue: NavigationCue?) {
+        val route = cue?.routeGeneration
+        val lanes = cue?.lanes?.size ?: 0
+        if (route == loggedLinkRoute && (route == null || lanes == loggedLaneCount)) return
+        loggedLinkRoute = route
+        loggedLaneCount = lanes
+        HyperCarRepo.log(if (route == null) "HUD: Car+ Link fallback ended"
+            else "HUD: Car+ Link fallback route=$route lanes=$lanes")
+    }
+
+    fun ownedRouteGeneration(): Long? {
+        val now = SystemClock.elapsedRealtime()
+        return state.ownedRouteGeneration(now, if (HyperCarRepo.carPlusLinkTripAllowed && state.allowsAmapLink())
+            AmapLinkNavigation.carPlusTrip(now) else null)
+    }
 }
 
 internal object CarWithCueMapper {

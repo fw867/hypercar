@@ -32,6 +32,11 @@ internal class CarWithNavigationState {
     private var consumedCrossing = Long.MIN_VALUE
     private var lastCarStopAt = Long.MIN_VALUE
     private var afterSourceReset = false
+    // Some Car+ sessions carry video and audio but never deliver a native turn.
+    // A live native update (including Stop) takes ownership for the rest of this transport.
+    private var linkOnlySince: Long? = null
+    private var linkOnlyEpoch: Long? = null
+    private var linkOnlyGeneration: Long? = null
     private companion object { const val REPLAY_MAX_AGE_MS = 90_000L }
     enum class Transition { MISSING, RESUMED, CANCELLED, ARRIVED }
     private var mapPackage: String? = null
@@ -57,10 +62,18 @@ internal class CarWithNavigationState {
         }
         mapRevision++
         lastCarStopAt = now
+        val resumeLink = linkOnlySince != null
         clearRoute(sourceReset = true)
+        if (resumeLink) linkOnlySince = now
         return true
     }
-    @Synchronized fun begin(): Long { token = ++counter; mapPackage = null; clearRoute(sourceReset = true); return token }
+    @Synchronized fun begin(now: Long = Long.MIN_VALUE): Long {
+        token = ++counter
+        mapPackage = null
+        clearRoute(sourceReset = true)
+        linkOnlySince = now
+        return token
+    }
     @Synchronized fun accepts(sourceToken: Long): Boolean = sourceToken != 0L && sourceToken == token
     @Synchronized fun update(sourceToken: Long, cue: NavigationCue?, now: Long, startsRoute: Boolean = false,
         replaySampledAt: Long? = null, expectedMap: Long = mapRevision,
@@ -70,6 +83,7 @@ internal class CarWithNavigationState {
         // generation or the store's timestamp check could leave the two out of sync.
         if (replaySampledAt != null && (cue == null || routeGeneration != null ||
                 replaySampledAt <= lastCarStopAt || replaySampledAt !in (now - REPLAY_MAX_AGE_MS)..now)) return false
+        if (cue != null && replaySampledAt == null) linkOnlySince = null
         when {
             cue == null -> {
                 if (routeGeneration != null && !guidanceMissing) {
@@ -107,13 +121,17 @@ internal class CarWithNavigationState {
         }
         return true
     }
-    @Synchronized fun reset(sourceToken: Long, invalidateMap: () -> Unit = {}): Boolean {
+    @Synchronized fun reset(sourceToken: Long, now: Long? = null, invalidateMap: () -> Unit = {}): Boolean {
         if (!accepts(sourceToken)) return false
         mapPackage = null
         mapRevision++
         invalidateMap()
-        val hadRoute = routeGeneration != null
+        // The gateway sends SourceReset on every attach, including the first one.
+        // Keep the fallback eligible, but only for samples received after that reset.
+        val resumeLinkAt = now?.takeIf { linkOnlySince != null }
+        val hadRoute = routeGeneration != null || linkOnlyGeneration != null
         clearRoute(sourceReset = true)
+        linkOnlySince = resumeLinkAt
         return hadRoute
     }
     @Synchronized fun clear() {
@@ -125,6 +143,9 @@ internal class CarWithNavigationState {
         clearRoute()
     }
     private fun clearRoute(sourceReset: Boolean = false) {
+        linkOnlySince = null
+        linkOnlyEpoch = null
+        linkOnlyGeneration = null
         // A transport reset need not restart AMap. Require a fresh pair of
         // matching turns, without permanently blacklisting the live Link path.
         if (sourceReset && routeGeneration != null) {
@@ -154,10 +175,41 @@ internal class CarWithNavigationState {
     @Synchronized fun liveGatewayTurn(now: Long): NavigationCue? =
         if (replaySampledAt == null && !guidanceMissing && routeGeneration != null)
             store.snapshot(now)?.takeIf { it.routeGeneration == routeGeneration } else null
-    @Synchronized fun ownedRouteGeneration(now: Long): Long? = routeGeneration.takeIf { replayCurrent(now) }
 
-    @Synchronized fun carPlusSnapshot(now: Long, link: CarPlusLinkTrip?, allowRouteContinuity: Boolean): NavigationCue? =
-        linkedSnapshot(now, link, allowRouteContinuity, trip)
+    @Synchronized fun ownedRouteGeneration(now: Long, carPlusLink: CarPlusLinkTrip? = null): Long? =
+        routeGeneration.takeIf { replayCurrent(now) } ?: linkOnlyCue(now, carPlusLink)?.routeGeneration
+
+    @Synchronized fun carPlusSnapshot(now: Long, link: CarPlusLinkTrip?, allowRouteContinuity: Boolean,
+        fallbackForHud: Boolean = false): NavigationCue? {
+        // A cached turn owns the route only until its original replay deadline.
+        if (fallbackForHud && linkOnlySince != null && (routeGeneration == null || !replayCurrent(now)))
+            return linkOnlyCue(now, link)
+        // A Car+ turn can have its trip totals supplied by the matcher. A Link-only turn
+        // above is self-contained and must not trigger the matched-trip distance logic.
+        return linkedSnapshot(now, link, allowRouteContinuity, trip)?.copy(usesMatchedTrip = true)
+    }
+
+    // Use one complete, live Link sample. Never attach its lanes to a different Car+ turn.
+    // The iAP2 route owner and the HUD reader must agree regardless of which polls first.
+    private fun linkOnlyCue(now: Long, link: CarPlusLinkTrip?): NavigationCue? {
+        val since = linkOnlySince ?: return null
+        if (link == null || !allowsAmapLink() || link.guidanceAt <= since || link.startedAt <= lastCarStopAt ||
+            link.epoch < latestLinkEpoch || link.epoch == latestLinkEpoch && link.guidanceAt < latestLinkAt ||
+            now - link.guidanceAt !in 0..15_000L) return null
+        latestLinkEpoch = link.epoch
+        latestLinkAt = link.guidanceAt
+        val cue = link.cue
+        val distance = cue.distanceMeters ?: return null
+        if (!cue.isUsableInstrumentGuidance() || (cue.estimatedArrivalEpochSeconds ?: 0L) <= 0 ||
+            (cue.remainingDistanceMeters ?: -1L) < distance) return null
+        if (linkOnlyEpoch != link.epoch) {
+            linkOnlyEpoch = link.epoch
+            linkOnlyGeneration = NavigationRouteGenerations.next()
+        }
+        val lanes = cue.lanes.takeIf { link.lanesAt != null && link.lanesAt > since &&
+            now - link.lanesAt in 0..15_000L }.orEmpty()
+        return cue.copy(routeGeneration = linkOnlyGeneration, lanes = lanes)
+    }
 
     private fun linkedSnapshot(now: Long, link: CarPlusLinkTrip?, allowRouteContinuity: Boolean,
         matcher: CarWithHudTrip): NavigationCue? {

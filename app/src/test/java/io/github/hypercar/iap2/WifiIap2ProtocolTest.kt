@@ -2,6 +2,8 @@ package io.github.hypercar.iap2
 
 import io.github.hypercar.carui.MediaPlaybackPositionAnchor
 import io.github.hypercar.headunit.HeadUnitProfiles
+import io.github.hypercar.navigation.AmapLinkNavigationState
+import io.github.hypercar.navigation.CarWithNavigationState
 import io.github.hypercar.navigation.HudSourceWrites
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -9,6 +11,7 @@ import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -945,7 +948,8 @@ class WifiIap2ProtocolTest {
     private inner class Car(val window: Int = 32, val controlSession: Int = 1, val deviceName: String = "HyperCar",
         val packetLength: Int = 65535, profileId: String = "", val managedWrites: Boolean = false,
         confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "", bluetoothReceiver: String? = null,
-        deviceId: String = "test-device", verifyAccessory: (ByteArray) -> MfiAccessoryProof = ::fixtureProof) {
+        deviceId: String = "test-device", navigationGrant: ((Long, Long) -> Long?)? = null,
+        verifyAccessory: (ByteArray) -> MfiAccessoryProof = ::fixtureProof) {
         val logs = mutableListOf<String>()
         val mediaKeys = mutableListOf<Int>()
         val mediaKeyAuthorizations = mutableListOf<() -> Boolean>()
@@ -974,6 +978,7 @@ class WifiIap2ProtocolTest {
             deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
         val protocol = WifiIap2Protocol(deviceId, { logs += it }, { size -> ByteArray(size) { 7 } },
             verifyAccessory = verifyAccessory, navigationEnabled = { navigationAllowed }, navigationCue = { navigationCue }, deviceName = deviceName,
+            navigationGrant = navigationGrant,
             onMediaKey = { usage, _, current -> mediaKeys += usage; mediaKeyAuthorizations += current },
             onSeek = { position, track, current -> seekCommands += Triple(position, track, current) },
             nowPlayingProvider = { nowPlaying }, onVehicleStatus = vehicleUpdates::add, profileId = profileId,
@@ -2361,6 +2366,76 @@ class WifiIap2ProtocolTest {
             car.time += 2_000
             assertTrue(profile, car.message(0x1234).none { it.messageId in 0x5201..0x5204 })
         }
+    }
+
+    @Test fun nbtWifiSubscriptionRestoresBothRightLanesAfterBluetoothEndsAndCarPlusLinkRebinds() {
+        val source = CarWithNavigationState().apply { reset(begin(now = 1), now = 2) }
+        val amap = AmapLinkNavigationState { 2_000_000L }
+        // Captured Link maneuver, distances and lane arrays. Road name and duration are synthetic.
+        fun bind(now: Long): Long {
+            val binding = amap.begin()
+            val turn = JSONObject("""{"curManeuverID":3,"segmentRemainDist":284,"routeRemainDist":16142,
+                "routeRemainTime":1200,"nextRouteName":"测试路"}""")
+            val lanes = JSONObject("""{"laneCount":2,"backLane":[3,3],"frontLane":[3,3],"optimalLane":[255,255]}""")
+            assertTrue(amap.accept(binding, 4, turn, now, carPlus = true))
+            assertTrue(amap.accept(binding, 14, lanes, now + 1, carPlus = true))
+            return binding
+        }
+        fun hud(now: Long) = source.carPlusSnapshot(now, amap.carPlusTrip(now, forHud = true),
+            allowRouteContinuity = true, fallbackForHud = true)
+        val component = Iap2Csm.u16(0, 2)
+        val previousBinding = bind(1000)
+        val previous = hud(1100)!!
+        val bluetooth = RouteGuidanceSession {}.apply {
+            declareReceiveSupport(true, laneGuidanceSupported = true)
+            handle(Iap2Csm.Frame(0x5200, component))
+        }
+        assertEquals(0x5204, bluetooth.updates(1100, true, previous).first().messageId)
+        // RFCOMM ended without a Stop. Wi-Fi authenticates and subscribes independently.
+        amap.clear(previousBinding)
+        var owner: Long? = null
+        val wifi = Car(profileId = "bmw_id9", controlSession = 10,
+            navigationGrant = { _, route -> 1L.takeIf { route == owner } })
+        wifi.time = 2000
+        wifi.navigationAllowed = true
+        wifi.navigationCue = hud(wifi.time)
+        assertNull(wifi.navigationCue)
+        wifi.ready(Iap2Csm.string(Iap2Messages.IDENT_MODEL, "NBT") +
+            Iap2Csm.string(Iap2Messages.IDENT_MANUFACTURER, "BMW") +
+            Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2, 0x52, 4)))
+        assertTrue(wifi.authenticationOutput.none { it.messageId in 0x5201..0x5204 })
+        val idle = wifi.message(0x5200, component).single()
+        assertEquals(0x5201, idle.messageId)
+        assertEquals(0, Iap2Csm.parseParams(idle.body).single { it.id == 1 }.asU8())
+
+        bind(5000)
+        wifi.time = 5100
+        owner = source.ownedRouteGeneration(wifi.time, amap.carPlusTrip(wifi.time))
+        assertNotNull(owner)
+        assertNotEquals(previous.routeGeneration, owner)
+        wifi.navigationCue = hud(wifi.time)
+        assertEquals(owner, wifi.navigationCue?.routeGeneration)
+        // A granted lane table must be written before the turn and status reference it.
+        val table = wifi.message(0x1234).single()
+        assertEquals(0x5204, table.messageId)
+        val lanes = Iap2Csm.parseParams(table.body).filter { it.id == 2 }
+        assertEquals(2, lanes.size)
+        lanes.forEachIndexed { index, lane ->
+            val fields = Iap2Csm.parseParams(lane.value).associateBy { it.id }
+            assertEquals(listOf(index), fields.getValue(0).asU16List())
+            assertEquals(1, fields.getValue(1).asU8())
+            assertEquals(listOf(90), fields.getValue(2).asU16List())
+            assertEquals(listOf(90), fields.getValue(3).asU16List())
+        }
+        val active = wifi.message(0x1234)
+        assertEquals(listOf(0x5202, 0x5201), active.map { it.messageId })
+        assertEquals(2, Iap2Csm.parseParams(active.first().body).single { it.id == 3 }.asU8())
+        val status = Iap2Csm.parseParams(active.last().body).associateBy { it.id }
+        assertEquals(listOf(2), status.getValue(0).asU16List())
+        assertEquals(1, status.getValue(1).asU8())
+        assertEquals(16142, status.getValue(0x07).asU32())
+        assertEquals(284, status.getValue(0x0a).asU32())
+        assertEquals(1, status.getValue(0x12).asU8())
     }
 
     @Test fun wifiHudUpdatesOnlyStatusForDistanceAfterSendingTheDescription() {
