@@ -242,11 +242,11 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun openCallAudio(owner: IBinder, token: Long, offer: Long, callId: String, rate: Int,
-                               route: ICallAudioRoute): android.os.ParcelFileDescriptor? {
+                               route: ICallAudioRoute, bmwSpeaker: Boolean): android.os.ParcelFileDescriptor? {
         val context = appContext ?: return null
         if (!acceptsCallAudio() || android.os.Binder.getCallingUid() != context.applicationInfo.uid) return null
         val identity = android.os.Binder.clearCallingIdentity()
-        return try { callAudio.value.open(context, owner, token, offer, callId, rate, route) }
+        return try { callAudio.value.open(context, owner, token, offer, callId, rate, route, bmwSpeaker) }
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 

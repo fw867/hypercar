@@ -948,7 +948,7 @@ internal class ShellCallAudio(
     private class Session(
         val token: Long, val offer: Long, val callId: String, val owner: IBinder, val death: IBinder.DeathRecipient,
         val socket: ParcelFileDescriptor, val record: AudioRecord, val track: AudioTrack,
-        val endpoint: ShellCallEndpoint, val outputMute: LocalCallMute,
+        val endpoint: ShellCallEndpoint, val outputMute: LocalCallMute, val bmw: BmwCallOutput?,
     ) {
         val endReason = AtomicReference<String?>()
     }
@@ -1278,7 +1278,7 @@ internal class ShellCallAudio(
 
     @Synchronized
     fun open(context: Context, owner: IBinder, token: Long, offer: Long, callId: String, rate: Int,
-             route: ICallAudioRoute): ParcelFileDescriptor? {
+             route: ICallAudioRoute, bmwSpeaker: Boolean = false): ParcelFileDescriptor? {
         if (stopping || token <= 0 || offer <= 0 || rate !in setOf(16000, 24000, 44100, 48000) || session != null) return null
         var record: AudioRecord? = null
         var track: AudioTrack? = null
@@ -1434,7 +1434,9 @@ internal class ShellCallAudio(
                     } else false
                 },
             )
-            val active = Session(token, offer, callId, owner, ownerDeath, pair[0], downlink, uplink, endpoint, outputMute)
+            val active = Session(token, offer, callId, owner, ownerDeath, pair[0], downlink, uplink, endpoint, outputMute,
+                if (bmwSpeaker && music) BmwCallOutput() else null)
+            trace("BMW speaker preference=${active.bmw != null}")
             if (endpoint.runWhileAuthorized(startBefore = Long.MAX_VALUE) {
                 lifetime.whileRunning { session = active } != null
             } != true) throw UnconfirmedCallIdentity()
@@ -1638,6 +1640,7 @@ internal class ShellCallAudio(
                         continue
                     }
                     if (!sendDownlink(active, fd, writable, buffer, count, safeCall)) break
+                    active.bmw?.down(System.nanoTime() / 1_000_000L)
                 }
             } catch (error: Exception) {
                 reason = failureStatus("downlink", error)
@@ -1671,6 +1674,9 @@ internal class ShellCallAudio(
             // POLLHUP is reported even if the retired peer left unread PCM in the socket.
             if (!ownsEndpoint()) return
             var offset = 0
+            active.bmw?.microphone(System.nanoTime() / 1_000_000L)?.let { deadline ->
+                active.outputMute.receiveReceipt(deadline)
+            }
             val outputCount = converter?.convert(buffer, count, output) ?: count
             while (offset < outputCount && !manager.isMicrophoneMute) {
                 val routedType = active.track.routedDevice?.type

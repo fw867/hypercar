@@ -527,6 +527,10 @@ object SettingsStore {
         get() = p().getBoolean("system_carlife_instrument_map", false)
         set(value) = p().edit().putBoolean("system_carlife_instrument_map", value).apply()
 
+    var bmwCallSpeaker: Boolean
+        get() = p().getBoolean("bmw_call_speaker", false)
+        set(value) = p().edit().putBoolean("bmw_call_speaker", value).apply()
+
     // Car+ used to arm calls unconditionally. Preserve that choice on upgrade.
     internal fun carPlusCallAudio(profile: String) =
         p().getBoolean(io.github.hypercar.session.CarLifeSourcePolicy.carPlusCallKey(profile), true)
