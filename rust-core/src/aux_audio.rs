@@ -171,6 +171,8 @@ pub struct Input {
     navigation_gain_epoch: watch::Sender<u64>,
     navigation_playback: watch::Sender<NavigationPlayback>,
     navigation_gain_scope: watch::Sender<Option<NavigationGainScope>>,
+    bmw_receiver_gain: bool,
+    bmw_prompt_until_ns: AtomicU64,
     retain_navigation: bool,
     reuse_carwith_navigation: bool,
     pub(crate) box_navigation: bool,
@@ -192,6 +194,16 @@ pub(crate) struct RealtimePlayback {
 }
 fn index(kind:Kind)->usize {if kind==Kind::Speech {0}else{1}}
 impl Input {
+    pub(crate) fn bmw_prompt_active(&self, now: u64) -> bool {
+        self.bmw_receiver_gain && now < self.bmw_prompt_until_ns.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn uses_bmw_receiver_mixer(&self) -> bool { self.bmw_receiver_gain }
+
+    pub(crate) fn bmw_receiver_mixer() -> Self {
+        Self { bmw_receiver_gain: true, reuse_carwith_navigation: true, ..Self::default() }
+    }
+
     #[cfg(test)]
     pub(crate) fn new(reuse_carwith_navigation: bool, box_navigation: bool) -> Self {
         Self { reuse_carwith_navigation, box_navigation, ..Self::default() }
@@ -1270,8 +1282,9 @@ struct NavigationGain {
     pcm_ready: Option<Arc<AtomicBool>>,
 }
 
-fn needs_receiver_duck(modes: &crate::modes::Modes) -> bool {
-    !modes.audio_owned() && modes.phone_entity() == 0
+fn needs_receiver_duck(modes: &crate::modes::Modes, bmw_mixer: bool) -> bool {
+    // Keep BMW overlay signalling for the volume knob independently of local media gain.
+    (bmw_mixer || !modes.audio_owned()) && modes.phone_entity() == 0
 }
 
 impl NavigationGain {
@@ -1432,7 +1445,7 @@ impl NavigationGain {
         Self { lifetime, worker, pcm_ready: Some(pcm_ready) }
     }
 
-    fn track(session: Arc<Session>, grant: NavigationAudioGrant, mut receiver_ducked: bool, initial_duck: Option<Arc<AtomicBool>>) -> Self {
+    fn track(session: Arc<Session>, grant: NavigationAudioGrant, mut receiver_ducked: bool, bmw_mixer: bool, initial_duck: Option<Arc<AtomicBool>>) -> Self {
         let (mut alive, lifetime) = oneshot::channel();
         let worker = crate::callback_context::spawn(async move {
             let control = &session.control;
@@ -1440,12 +1453,12 @@ impl NavigationGain {
             loop {
                 let desired = {
                     let modes = grant.resource.modes.lock();
-                    (modes.phone_entity() == 0).then(|| needs_receiver_duck(&modes))
+                    (modes.phone_entity() == 0).then(|| needs_receiver_duck(&modes, bmw_mixer))
                 };
                 let mut retry = Duration::from_millis(100);
                 if let Some(duck) = desired.filter(|desired| *desired != receiver_ducked) {
                     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| grant.while_valid_if(
-                        |modes| modes.phone_entity() == 0 && needs_receiver_duck(modes) == duck,
+                        |modes| modes.phone_entity() == 0 && needs_receiver_duck(modes, bmw_mixer) == duck,
                         || grant.while_current_prompt(|| {
                             let result = write();
                             if matches!(result, Ok(bytes) if bytes > 0) {
@@ -2423,18 +2436,20 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Arc<Input>,epoch:u64,stop:
     };
     cleanup.close_state=crate::aux_setup::CloseState::default(); // A new stream lifecycle, not a cleanup retry.
     let navigation = match &lease { Lease::Navigation(grant) => Some(grant), _ => None };
-    // R14G17 delegates receiver ducking when the session does not own main audio.
+    let bmw_mixer = navigation.is_some() && session.params.head_unit_profile == "bmw_id85"
+        && session.params.independent_navigation_audio && input.bmw_receiver_gain
+        && !input.retain_navigation && !session.box_navigation;
     let box_navigation = navigation.is_some() && session.box_navigation;
     let retained_navigation = navigation.is_some() && input.retain_navigation;
     cleanup.retained_navigation = retained_navigation;
     let receiver_duck = (navigation.is_some() && (retained_navigation ||
         session.params.head_unit_profile == "bmw_id85" && !box_navigation))
-        .then(|| needs_receiver_duck(&session.resource.modes.lock()));
+        .then(|| needs_receiver_duck(&session.resource.modes.lock(), bmw_mixer));
     cleanup.phone_handles_gain = receiver_duck == Some(false);
     let check = |write: &mut dyn FnMut() -> std::io::Result<usize>, owns_gain: bool| navigation.and_then(|grant| {
         let mut write_prompt = || grant.while_valid_if(
-            |modes| (!retained_navigation || modes.phone_entity() == 0)
-                && receiver_duck.is_none_or(|duck| duck == needs_receiver_duck(modes)),
+            |modes| (!(retained_navigation || bmw_mixer) || modes.phone_entity() == 0)
+                && receiver_duck.is_none_or(|duck| duck == needs_receiver_duck(modes, bmw_mixer)),
             || grant.while_current_prompt(|| {
                 let result = write();
                 if owns_gain && matches!(result, Ok(bytes) if bytes > 0) {
@@ -2446,7 +2461,7 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Arc<Input>,epoch:u64,stop:
                 }
                 result
             })).flatten();
-        if retained_navigation { stop.with_call_idle(write_prompt) } else { write_prompt() }
+        if retained_navigation || bmw_mixer { stop.with_call_idle(write_prompt) } else { write_prompt() }
     });
     let phone_gain = cleanup.phone_handles_gain;
     let setup_check = |write: &mut dyn FnMut() -> std::io::Result<usize>| check(write, phone_gain);
@@ -2562,7 +2577,7 @@ async fn start(kind:Kind,session:&Arc<Session>,input:&Arc<Input>,epoch:u64,stop:
             let restore_media = std::mem::take(&mut cleanup.restore);
             let initial_duck = pending_duck.as_ref().map(|pending| pending.superseded.clone());
             let navigation_gain = receiver_duck.filter(|_| !retained_navigation).zip(navigation).map(|(ducked, grant)|
-                NavigationGain::track(session.clone(), grant.clone(), ducked, initial_duck.clone()));
+                NavigationGain::track(session.clone(), grant.clone(), ducked, bmw_mixer, initial_duck.clone()));
             let retained_gain = navigation.filter(|_| retained_navigation)
                 .map(|grant| NavigationGain::follow_prompts(session.clone(), grant.clone(), input.navigation_playback.clone(),
                     initial_duck, input.navigation_gain_scope.clone(), stream_id, !cleanup.phone_handles_gain));

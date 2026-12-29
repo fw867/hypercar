@@ -19,6 +19,11 @@ pub(crate) struct NavigationAudio {
 }
 
 impl NavigationAudio {
+    // BMW A/B test: retain the HUD route and both audio streams without claiming appStateID 3.
+    fn skip_route_claim(&self) -> bool {
+        self.profile == "bmw_id85" && self.independent_output && self.input.uses_bmw_receiver_mixer()
+    }
+
     fn output(&self, modes: &Modes) -> NavigationOutput {
         self.with_output(modes, |output| output)
     }
@@ -37,6 +42,7 @@ impl NavigationAudio {
     }
     fn log(&self, rtsp: u64, route: u64, output: NavigationOutput, owner_phone: bool) {
         let declaration = match output {
+            _ if self.skip_route_claim() => "bmw_test_no_route_claim",
             NavigationOutput::Mixed => "skipped_single_mix",
             NavigationOutput::Pending => "waiting_for_audio_path",
             NavigationOutput::Independent => "independent_full_modes",
@@ -289,6 +295,7 @@ impl SpeechResource {
                         audio.log(self.control.trace_id(), route, output, owner_phone);
                     }
                 }
+                if audio.skip_route_claim() { continue; }
                 if audio_output.is_some_and(|(_, output)| output == NavigationOutput::Pending) { continue; }
             }
             let generation = source_route.filter(|_| !audio_output.is_some_and(|(_, output)| output == NavigationOutput::Mixed));
@@ -664,6 +671,24 @@ mod tests {
     #[tokio::test]
     async fn bmw_hud_does_not_wait_for_independent_navigation_audio() {
         assert_hud_without_audio_claim("bmw_id85", true).await;
+    }
+
+    #[test]
+    fn bmw_receiver_mixer_skips_only_independent_bmw_route_claim() {
+        let mut audio = NavigationAudio {
+            profile: "bmw_id85", input: Arc::new(crate::aux_audio::Input::bmw_receiver_mixer()),
+            self_capture: false, independent_output: true,
+            pipeline: Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+        };
+        assert!(audio.skip_route_claim());
+        audio.independent_output = false;
+        assert!(!audio.skip_route_claim());
+        audio.independent_output = true;
+        audio.profile = "gm_cadillac";
+        assert!(!audio.skip_route_claim());
+        audio.profile = "bmw_id85";
+        audio.input = Arc::new(crate::aux_audio::Input::default());
+        assert!(!audio.skip_route_claim());
     }
 
     async fn assert_hud_without_audio_claim(profile: &'static str, independent_output: bool) {

@@ -428,10 +428,15 @@ pub async fn run_engine(
     let video_queue_observer = video_rx.observer();
     let (audio_tx, audio_rx) = mpsc::unbounded_channel::<SourceEvent>();
     let fallback_audio_tx=audio_tx.clone();
-    let auxiliary_input = Arc::new(crate::aux_audio::Input::for_session(
-        cfg.carlife_source && !cfg.system_carlife_source,
-        cfg.head_unit_profile == "bmw_id85" && cfg.independent_navigation_audio,
-    ));
+    let carwith = cfg.carlife_source && !cfg.system_carlife_source;
+    let bmw_nav = cfg.head_unit_profile == "bmw_id85" && cfg.independent_navigation_audio;
+    let auxiliary_input = Arc::new(if bmw_nav && carwith {
+        // Direct BMW: release AltAudio between prompts and restore main audio gain.
+        crate::emit_log("NAV-VOLUME: BMW overlay signalling + phone media gain 25%");
+        crate::aux_audio::Input::bmw_receiver_mixer()
+    } else {
+        crate::aux_audio::Input::for_session(carwith, bmw_nav)
+    });
 
     // ---- CarWith 模式：把本机 CarLife（CarWith）的 H.264 / PCM 灌进同一条事件流 ----
     // 与自绘 UI 的区别只在"源"：视频帧来源换成 CarLife 的 8240 通道，音频换成 9240/9241/9242。
