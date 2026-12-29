@@ -2884,6 +2884,10 @@ async fn run_lane(kind:Kind,session:Arc<Session>,input:Arc<Input>,commands:mpsc:
                     continue;
                 }
                 if !frame.is_empty() {last_data=tokio::time::Instant::now();}
+                // Renew only on actual navigation PCM, not on silent tail packets.
+                if kind == Kind::Navigation && input.bmw_receiver_gain && frame.iter().any(|&s| s != 0) {
+                    input.bmw_prompt_until_ns.store(crate::timing::monotonic_nanos().saturating_add(300_000_000), Ordering::Relaxed);
+                }
                 let rtp = a.output.next_rtp_timestamp();
                 let before_write = a.output.packets_sent();
                 let audible_reply = a.output.stream_type() == 106 && frame.iter().any(|sample| *sample != 0);

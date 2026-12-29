@@ -5248,6 +5248,30 @@ async fn carwith_stop_cannot_bridge_a_source_reset_or_format_change() {
     f.stopped().await;
 }
 
+#[tokio::test]
+async fn id85_receiver_mixer_ducks_owned_media_without_replacing_main() {
+    for codec in [AudioCodec::Aac, AudioCodec::Pcm] {
+        let mut f = Fixture::with_input(codec, |_, _| {}, Input::bmw_receiver_mixer()).await;
+        f.source(Kind::Navigation);
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        let (duck, params) = f.request("duckAudio").await;
+        assert_eq!(params.get("params").unwrap().get("volume"), Some(&Value::real(-12.0)));
+        f.ack(&duck, None).await;
+        f.opus_packet(101).await;
+        assert!(f.input.bmw_prompt_active(crate::timing::monotonic_nanos()));
+        assert!(!f.input.bmw_prompt_active(crate::timing::monotonic_nanos() + 500_000_000));
+        let (release, _) = f.request("unduckAudio").await;
+        f.ack(&release, None).await;
+        let (close, _) = f.request("teardown:101").await;
+        f.ack(&close, None).await;
+        let (restore, _) = f.request("unduckAudio").await;
+        f.ack(&restore, None).await;
+        f.stopped().await;
+        assert!(f.commands.try_recv().is_err());
+    }
+}
+
 #[tokio::test] async fn id85_phone_media_plays_independent_guidance_without_ducking_the_receiver() {
     for (codec, diplay) in [(AudioCodec::Pcm, false), (AudioCodec::BufferedAac, false), (AudioCodec::Aac, true)] {
         let mut f = Fixture::with_codec(codec, |_, info| {

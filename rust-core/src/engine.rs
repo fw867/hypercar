@@ -1182,6 +1182,7 @@ async fn audio_pump(
     let mut voice = VoicePcm::default();
     let mut duck_hold: u32 = 0;
     let mut last_audio_at: Option<std::time::Instant> = None;
+    let mut phone_duck = false;
     let mut gain: f32 = 1.0;
     // Skip elapsed send slots. Queued music is consumed one block per tick.
     let mut mix_rate = TARGET_RATE;
@@ -1880,7 +1881,12 @@ async fn audio_pump(
                 let navigation_gain = auxiliary.navigation_gain_scope();
                 navigation_levels.select(navigation_gain.map(|scope| (scope, sender_id.map(|id| id.stream_id), generation)));
                 let navigation_duck = main_owned && navigation_gain.is_some_and(|scope| scope.local_duck);
-                let ducking = duck_hold > 0 || navigation_duck || (main_owned && reply_duck);
+                let bmw_prompt = main_owned && auxiliary.bmw_prompt_active(crate::timing::monotonic_nanos());
+                if phone_duck != bmw_prompt {
+                    phone_duck = bmw_prompt;
+                    crate::emit_log(if phone_duck { "BMW-PROMPT: media target=0.25" } else { "BMW-PROMPT: media target=1.00" });
+                }
+                let ducking = duck_hold > 0 || navigation_duck || bmw_prompt || (main_owned && reply_duck);
                 let target = if ducking { 0.25f32 } else { 1.0f32 };
                 gain += (target - gain) * 0.15;
 
@@ -3185,7 +3191,7 @@ fn trim_mixed_pcm(queue: &mut VecDeque<i16>, sample_limit: usize) -> usize {
 }
 
 fn mix_audio_sample(media:i16,tts:i16,voice:i16,gain:f32)->i16 {
-    crate::audio_out::mix_media_sample(media, i32::from(tts) + i32::from(voice), gain)
+    crate::audio_out::mix_media_sample(media, crate::audio_out::mixed_navigation_sample(tts) + i32::from(voice), gain)
 }
 
 #[cfg(test)]
@@ -3273,7 +3279,7 @@ mod voice_mix_tests {
     #[test]
     fn independent_voice_is_audible_with_silent_media_and_saturates_with_tts() {
         assert_eq!(mix_audio_sample(0,0,1500,0.25),1500);
-        assert_eq!(mix_audio_sample(1000,1000,1500,0.25),2750);
+        assert_eq!(mix_audio_sample(1000,1000,1500,0.25),3335);
         assert_eq!(mix_audio_sample(32767,32767,32767,1.0),32767);
         assert_eq!(mix_audio_sample(-32768,-32768,-32768,1.0),-32768);
     }
