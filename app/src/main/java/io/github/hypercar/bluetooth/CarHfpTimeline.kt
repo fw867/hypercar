@@ -342,7 +342,7 @@ internal class CarHfpTimeline(private val scope: CoroutineScope, private val log
 
         internal fun sampleFresh(trigger: Long, sampled: Long): Boolean = sampled - trigger in 0L..500L
 
-        private fun profileState(state: Int) = when (state) {
+        internal fun profileState(state: Int) = when (state) {
             BluetoothProfile.STATE_CONNECTED -> "connected"
             BluetoothProfile.STATE_CONNECTING -> "connecting"
             BluetoothProfile.STATE_DISCONNECTED -> "disconnected"

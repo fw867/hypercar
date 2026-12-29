@@ -77,6 +77,13 @@ object KnownCarNetworkPolicy {
             owner.equals(verifiedReceiver(ssid), ignoreCase = true)
     }
 
+    // For paired MGU fallback, do not disambiguate a shared SSID by selection
+    // or infer an owner from a legacy AirPlay endpoint.
+    internal fun id85ReconnectTarget(ssid: String, peer: String, saved: Set<String>, paired: Boolean,
+                                   evidence: PairingEvidence): Boolean =
+        paired && evidence.identityPresent && evidence.receiverCredentialPresent &&
+            peer.equals(receiver(ssid, saved, null), ignoreCase = true)
+
     fun receiver(ssid: String?, networks: Set<String>, targetMac: String?): String? {
         if (ssid.isNullOrBlank()) return null
         val candidates = networks.mapNotNull { row ->

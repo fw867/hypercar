@@ -86,6 +86,11 @@ internal class CtrlNetworkProof<N : Any>(private val dispatchCancellation: ((() 
 
     fun ticket(network: N): Ticket<N>? = state.get().ticket?.takeIf { it.network == network }
 
+    fun hasClient(network: N): Boolean {
+        val current = state.get()
+        return current.ticket?.network == network && current.connections.isNotEmpty()
+    }
+
     fun isCurrent(ticket: Ticket<N>?): Boolean = ticket != null && state.get().ticket === ticket
 
     fun attach(ticket: Ticket<N>?, connection: Connection): Boolean {

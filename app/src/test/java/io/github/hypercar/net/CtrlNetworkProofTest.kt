@@ -4,6 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CtrlNetworkProofTest {
+    @Test fun verifiedCtrlClientBlocksOfflineProbeWhileReadingOnlyOnItsOwnNetwork() {
+        val proof = CtrlNetworkProof<String>()
+        proof.select("wifi")
+        assertTrue(proof.confirm("wifi", proof.revision(), "old"))
+        val first = CtrlNetworkProof.Connection {}
+        assertTrue(proof.attach(proof.ticket("wifi"), first))
+        assertTrue(proof.hasClient("wifi"))
+        assertFalse(proof.hasClient("other"))
+        assertTrue(proof.confirm("wifi", proof.revision(), "new"))
+        assertFalse(proof.hasClient("wifi"))
+        val second = CtrlNetworkProof.Connection {}
+        assertTrue(proof.attach(proof.ticket("wifi"), second))
+        proof.detach(first)
+        assertTrue(proof.hasClient("wifi"))
+        proof.detach(second)
+        assertFalse(proof.hasClient("wifi"))
+    }
+
     @Test fun newCredentialsInvalidateRegistrationAndAckOnSameNetwork() {
         val proof = CtrlNetworkProof<String>()
         proof.select("bmw")

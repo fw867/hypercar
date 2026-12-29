@@ -11,6 +11,172 @@ class RecoveringListenerTest {
         override fun close() { closed = true }
     }
 
+    private class SdpGroup {
+        val opened = mutableListOf<Int>()
+        val servers = List(3) { mutableListOf<Resource>() }
+        var opening: (Int) -> Unit = {}
+        var accepting: (Resource) -> Resource = { Resource() }
+        var withdraw: (Resource, Boolean) -> Unit = { _, _ -> }
+        var failedAt: Int? = null
+        val listeners = List(3) { index ->
+            RecoveringListener<Resource, Resource>(
+                ownerAlive = { true },
+                open = {
+                    opened.add(index)
+                    opening(index)
+                    Resource().also { servers[index].add(it) }
+                },
+                accept = { accepting(it) },
+                onFailure = { _, _ -> fail("a retired server must not trigger listener recovery") },
+                awaitRetry = { fail("unexpected retry") },
+            )
+        }
+
+        init {
+            listeners.forEach { checkNotNull(it.acceptNext()).close() }
+            opened.clear()
+        }
+
+        fun publish(current: () -> Boolean = { true }) =
+            listeners[0].refreshWithMarkers(listeners[1], listeners[2], current, withdraw) { index, _ -> failedAt = index }
+
+        fun assertOriginalsKept() {
+            assertTrue(listeners.all { it.isRegistered })
+            for (group in servers) {
+                assertFalse(group.first().closed)
+                assertTrue(group.drop(1).all { it.closed })
+            }
+        }
+    }
+
+    @Test fun orderedSdpRefreshRetainsPendingAcceptsOnBothIap2Listeners() {
+        for (index in listOf(0, 2)) {
+            val g = SdpGroup()
+            val inbound = Resource()
+            g.opening = { assertTrue(g.servers.all { !it.first().closed }) }
+            g.withdraw = { _, _ -> fail("must not poll a committed listener") }
+            g.accepting = { server ->
+                assertSame(g.servers[index].first(), server)
+                assertTrue(g.publish())
+                inbound
+            }
+            assertSame(inbound, g.listeners[index].acceptNext())
+            assertFalse(inbound.closed)
+            assertEquals(listOf(0, 1, 2), g.opened)
+            assertTrue(g.servers.all { it.size == 2 && it.first().closed && !it.last().closed })
+            g.accepting = { server ->
+                assertTrue(g.servers.any { it.last() === server })
+                Resource()
+            }
+            g.listeners.forEach {
+                checkNotNull(it.acceptNext()).close()
+                it.close()
+            }
+        }
+    }
+
+    @Test fun retiredAcceptErrorsResumeOnTheNewSdpGroupWithoutReopeningOrBackoff() {
+        for (index in 0..2) {
+            val g = SdpGroup()
+            val old = g.servers[index].single()
+            val incoming = Resource()
+            g.accepting = { server ->
+                if (server === old) {
+                    assertTrue(g.publish())
+                    throw IOException("retired")
+                }
+                assertSame(g.servers[index].last(), server)
+                incoming
+            }
+            assertSame(incoming, g.listeners[index].acceptNext())
+            assertEquals(listOf(0, 1, 2), g.opened)
+            assertTrue(g.listeners.all { it.diagnostics.acceptFailures == 0 })
+        }
+    }
+
+    @Test fun localSdpFailureAtAnyServiceRollsBackOnlyTheStagedServers() {
+        for (stage in 0..2) {
+            val g = SdpGroup()
+            g.opening = { if (it == stage) throw IOException("duplicate uuid") }
+            assertFalse(g.publish())
+            assertEquals(stage, g.failedAt)
+            assertEquals((0..stage).toList(), g.opened)
+            g.assertOriginalsKept()
+            // Exercise an actual accept on all original channels after the failure.
+            for ((index, listener) in g.listeners.withIndex()) {
+                val inbound = Resource()
+                g.accepting = {
+                    assertSame(g.servers[index].first(), it)
+                    inbound
+                }
+                assertSame(inbound, listener.acceptNext())
+                assertFalse(inbound.closed)
+            }
+            assertEquals((0..stage).toList(), g.opened)
+        }
+    }
+
+    @Test fun withdrawingStagedIap2ChannelsCanDeliverAQueuedConnectionBeforeClose() {
+        for (primary in listOf(true, false)) {
+            val g = SdpGroup()
+            val inbound = Resource()
+            val drained = mutableListOf<Boolean>()
+            var pendingCtrl = false
+            g.opening = {
+                if (it == 2) {
+                    if (primary) throw IOException("Phone refused")
+                    pendingCtrl = true
+                }
+            }
+            var delivered: Resource? = null
+            g.withdraw = { socket, cafe ->
+                assertTrue(g.listeners.none { Thread.holdsLock(it) })
+                assertFalse(socket.closed)
+                val staged = g.servers[if (cafe) 0 else 2]
+                assertEquals(2, staged.size)
+                assertSame(staged.last(), socket)
+                drained.add(cafe)
+                if (primary == cafe) delivered = inbound
+            }
+            assertFalse(g.publish { !pendingCtrl })
+            assertEquals(if (primary) listOf(true) else listOf(true, false), drained)
+            g.assertOriginalsKept()
+            assertSame(inbound, delivered)
+            assertFalse(inbound.closed)
+        }
+    }
+
+    @Test fun inboundCtrlOrSessionDuringAnyRegistrationPreemptsTheWholeRefresh() {
+        for (event in listOf("inbound", "ctrl", "session")) for (stage in 0..2) {
+            val g = SdpGroup()
+            var pending: String? = null
+            val gate = BmwCaffProbe.ReconnectCheck({ true }, { true }, true) { pending == "ctrl" }
+            g.opening = { if (it == stage) pending = event }
+            assertFalse(g.publish { gate.mayStart({ pending == "inbound" }) { pending != "session" } })
+            assertNull(g.failedAt)
+            assertEquals((0..stage).toList(), g.opened)
+            g.assertOriginalsKept()
+        }
+    }
+
+    @Test fun staleRegistrationCannotRetireTheNextRoundsListeners() {
+        val g = SdpGroup()
+        g.opening = { index ->
+            if (index == 2) {
+                g.opening = {}
+                assertTrue(g.publish())
+            }
+        }
+        assertFalse(g.publish())
+        assertTrue(g.listeners.all { it.isRegistered })
+        for ((index, group) in g.servers.withIndex()) {
+            // The outer phone open completes after the inner publication.
+            val live = if (index == 2) 1 else 2
+            assertEquals(3, group.size)
+            group.forEachIndexed { i, server -> assertEquals(i != live, server.closed) }
+        }
+    }
+
     @Test fun retiringAcceptDoesNotCloseOrDelayReplacement() {
         val old = Resource()
         val next = Resource()

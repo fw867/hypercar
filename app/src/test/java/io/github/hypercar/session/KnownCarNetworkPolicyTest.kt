@@ -7,6 +7,20 @@ class KnownCarNetworkPolicyTest {
     private val first = "11:22:33:44:55:66"
     private val second = "22:33:44:55:66:77"
 
+    @Test fun pairedCaffRequiresOneSavedHotspotOwnerAndBothPairingFiles() {
+        val saved = setOf("car|$first", "other|$second")
+        fun trusted(records: Set<String> = saved, paired: Boolean = true, identity: Boolean = true,
+                    credential: Boolean = true) =
+            KnownCarNetworkPolicy.id85ReconnectTarget("car", first, records, paired, PairingEvidence(identity, credential))
+        assertTrue(trusted())
+        assertFalse(trusted(emptySet()))
+        assertFalse(trusted(setOf("car|$second")))
+        assertFalse(trusted(saved + "car|$second"))
+        assertFalse(trusted(paired = false))
+        assertFalse(trusted(identity = false))
+        assertFalse(trusted(credential = false))
+    }
+
     @Test fun primaryStationAddressMustIdentifyOneWifiLink() {
         val networks = listOf("home", "car")
         val carIp = "192.168.42.2"

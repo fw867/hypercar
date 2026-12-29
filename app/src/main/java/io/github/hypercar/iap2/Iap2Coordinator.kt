@@ -280,8 +280,9 @@ class Iap2Coordinator(
                              since: Long, ctrlReady: Boolean, targetAclOnline: (() -> Boolean?)?,
                              id6TargetCurrent: (() -> Boolean)?,
                              firstDetectCurrent: (() -> Boolean)?,
+                             reconnect: BmwCaffProbe.ReconnectCheck? = null,
                              valid: () -> Boolean) {
-        bluetooth?.pollBmwProbe(probe, device, since, ctrlReady, targetAclOnline, id6TargetCurrent, firstDetectCurrent, valid)
+        bluetooth?.pollBmwProbe(probe, device, since, ctrlReady, targetAclOnline, id6TargetCurrent, firstDetectCurrent, reconnect, valid)
     }
 
     fun pauseSessions(closeCurrent: Boolean = true) {

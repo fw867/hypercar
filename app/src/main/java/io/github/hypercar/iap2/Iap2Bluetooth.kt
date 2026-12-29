@@ -202,6 +202,7 @@ class Iap2Bluetooth internal constructor(
         val links: LinkDialBudget?,
     ) {
         val ccncLink = CcncLink()
+        val admitting = AtomicLong()
         val accepted = AtomicLong()
         val rejected = AtomicLong()
         val outboundRetry = ArrayBlockingQueue<Unit>(1)
@@ -294,15 +295,30 @@ class Iap2Bluetooth internal constructor(
     }
 
     /** This runs before the admission monitor, so a blocked handler is observable too. */
-    private fun acceptSocket(socket: BluetoothSocket, worker: AcceptWorker, tag: String) {
-        val acceptedAt = SystemClock.uptimeMillis()
-        val accepted = captureRfcommStamp(acceptedAt)
+    private fun acceptSocket(socket: BluetoothSocket, worker: AcceptWorker, tag: String,
+                             staged: RfcommStamp? = null) {
+        if (profile.id != HeadUnitProfiles.BMW_ID85.id) return admitAcceptedSocket(socket, worker, tag)
+        // BT-S and BT-MARKER may accept concurrently. Cover the interval
+        // before the target and stamp can be checked and published.
+        worker.admitting.incrementAndGet()
+        try {
+            admitAcceptedSocket(socket, worker, tag, staged)
+        } finally {
+            worker.admitting.decrementAndGet()
+        }
+    }
+
+    private fun admitAcceptedSocket(socket: BluetoothSocket, worker: AcceptWorker, tag: String,
+                                    staged: RfcommStamp? = null) {
+        val accepted = staged ?: captureRfcommStamp(SystemClock.uptimeMillis())
+        val acceptedAt = accepted.uptime
         val carSelection = carSelectionProvider?.invoke()
         val transport = rfcomm.register(socket)
         val acceptedTicket = sessions.inboundTicket()
         val current = running && generation.get() == worker.generation && acceptWorker === worker
         val peerAddress = safeAddress(socket.remoteDevice)
         val arrival = if (!current) RfcommStamp(0L, acceptedAt, carSelection?.generation)
+            else if (staged != null) staged // Never restamp a rollback accept with a newer car selection.
             else if (carSelection != null) accepted.copy(carSelection = carSelection.generation) else accepted
         val acceptsTarget = if (carSelectionProvider != null) matchesArrivalSelection(arrival, peerAddress)
             else io.github.hypercar.bluetooth.CarTargetPolicy.acceptsIncoming(targetProvider(), peerAddress)
@@ -971,11 +987,83 @@ class Iap2Bluetooth internal constructor(
         bmwProbe = null
     }
 
+    /** Local service records only. Never stop the transport or change the session ticket. */
+    private fun republishMguSdp(worker: AcceptWorker, ticket: Long, tag: String, mode: String,
+                                probe: BmwCaffProbe, peer: String, selection: RfcommCarSelection?,
+                                current: () -> Boolean) {
+        val accepted = worker.accepted.get()
+        val prefix = "$tag: stage=local_sdp_republish mode=$mode bluetooth_id=$bluetoothId " +
+            "generation=${worker.generation} scope=local peer_sdp_eir=unverified"
+        fun sameListener() = running && acceptWorker === worker && generation.get() == worker.generation &&
+            markerEnabled && sessions.allowsOutbound(ticket)
+        fun busy() = isSessionActive || rfcomm.session.get() != null || rfcomm.pending.get() != null
+        fun inbound() = worker.admitting.get() != 0L || worker.accepted.get() != accepted
+        var withdrawn = "listener_changed"
+        fun idle(): Boolean {
+            withdrawn = when {
+                !sameListener() -> "listener_retired"
+                busy() -> "iap2_busy"
+                sessionInFlight() -> "ctrl_or_airplay"
+                inbound() -> "inbound"
+                !current() -> "reconnect_superseded"
+                else -> return true
+            }
+            return false
+        }
+
+        val (discovery, phone) = synchronized(markerLock) {
+            carPlayMarkers[CarPlayBluetoothMarker.Service.DISCOVERY] to
+                carPlayMarkers[CarPlayBluetoothMarker.Service.PHONE]
+        }
+        if (discovery == null || phone == null || !discovery.isRegistered || !phone.isRegistered) {
+            logAdmission("$prefix result=skipped reason=markers_not_ready")
+            return
+        }
+        val started = SystemClock.elapsedRealtime()
+        var failure: String? = null
+        var queued = "none"
+        fun withdraw(server: BluetoothServerSocket, primary: Boolean) {
+            if (!sameListener() || busy() || inbound() || probe.finished) return
+            // No accept worker has ever owned this server. Bound the last read
+            // to the rollback path, outside all monitors, never on a live listener.
+            val socket = runCatching { server.accept(10) }.getOrNull() ?: return
+            val entry = if (primary) "BT-S" else "BT-MARKER"
+            var handedOff = false
+            try {
+                val arrival = captureRfcommStamp(SystemClock.uptimeMillis())
+                val remote = safeAddress(socket.remoteDevice)
+                synchronized(this) {
+                    val stamp = probe.stagedArrival(arrival, selection, peer, remote)
+                    if (stamp != null && bmwProbe === probe &&
+                        matchesArrivalSelection(stamp, peer) && sameListener() && !busy() && !sessionInFlight() && !inbound()) {
+                        acceptSocket(socket, worker, entry, stamp)
+                        handedOff = true
+                    }
+                }
+            } finally {
+                queued = if (handedOff) entry else "stale"
+                if (!handedOff) runCatching { socket.close() }
+            }
+        }
+        val published = worker.listener.refreshWithMarkers(discovery.listener, phone.listener, ::idle, ::withdraw) { index, error ->
+            val service = when (index) {
+                0 -> "cafe"
+                1 -> "discovery"
+                else -> "phone"
+            }
+            failure = "failed service=$service ${bluetoothError(error)}"
+        }
+        val result = if (published) "published" else failure ?: "withdrawn reason=$withdrawn"
+        logAdmission("$prefix order=cafe,discovery,phone result=$result queued_inbound=$queued " +
+            "elapsed_ms=${SystemClock.elapsedRealtime() - started} accepted_delta=${worker.accepted.get() - accepted}")
+    }
+
     /** Called on the attempt's IO job. The Bluetooth accept thread remains available during SDP/connect. */
     @SuppressLint("MissingPermission")
     internal fun pollBmwProbe(probe: BmwCaffProbe, device: BluetoothDevice, since: Long, ctrlReady: Boolean,
                               targetAclOnline: (() -> Boolean?)?, id6TargetCurrent: (() -> Boolean)?,
                               firstDetectCurrent: (() -> Boolean)?,
+                              reconnect: BmwCaffProbe.ReconnectCheck?,
                               valid: () -> Boolean) {
         val ticket = sessions.ticket() ?: return
         val id6 = profileId == HeadUnitProfiles.BMW_ID6.id
@@ -998,14 +1086,32 @@ class Iap2Bluetooth internal constructor(
             !probe.finished && !isSessionActive && !inboundWon() &&
             (!(id6 || compatibility) || rfcommAccepting) && targetCurrent() &&
             device.bondState == BluetoothDevice.BOND_BONDED
-        fun mayContinue() = eligible() && targetAclOnline?.invoke() != false
         fun id6DialCurrent() = !id6 || valid() && targetCurrent()
         if (!eligible()) return
         val profiles = BtProfiles.connectedNames(appContext, device.address, classicOnly = true)
+        val pairedCtrl = probe.id85Reconnect && ctrlReady && targetAclOnline == null &&
+            BmwCaffProbe.isPairedMgu(profile.id, compatibility, SettingsStore.isCarPaired(address))
+        // Never fall through to the legacy cache path when proof/observation
+        // was lost between the session snapshot and this profile sample.
+        if (pairedCtrl != (reconnect != null)) return
+        val fresh = reconnect?.takeIf { profiles.isNotEmpty() || it.offlineDue }
+        val onlineQuery = fresh != null && profiles.isNotEmpty()
+        fun reconnectCurrent() = fresh == null || rfcommAccepting && fresh.current()
+        fun mayContinue() = reconnectCurrent() && eligible() && targetAclOnline?.invoke() != false
+        fun canStart(worker: AcceptWorker?): Boolean {
+            if (reconnect == null) return true
+            if (worker == null) return false
+            val accepted = worker.accepted.get()
+            return reconnectCurrent() && targetCurrent() && !probe.finished &&
+                reconnect.mayStart({
+                    worker !== acceptWorker || worker.admitting.get() != 0L || worker.accepted.get() != accepted
+                }) { !inboundWon() && valid() }
+        }
         val origin: AcceptWorker?
         synchronized(this) {
             if (!eligible()) return
             origin = acceptWorker
+            if (!canStart(origin)) return
             if (bmwProbe !== probe) {
                 cancelBmwProbe("new attempt")
                 bmwProbe = probe
@@ -1018,8 +1124,10 @@ class Iap2Bluetooth internal constructor(
                 }
             }
             val online = compatibility || (targetAclOnline?.invoke() ?: profiles.isNotEmpty())
-            when (probe.poll(device.address.takeIf { online }, SystemClock.uptimeMillis(), ctrlReady)) {
-                BmwCaffProbe.Decision.WAIT -> return
+            when (probe.poll(device.address.takeIf { online }, SystemClock.uptimeMillis(), ctrlReady,
+                    freshOnline = onlineQuery)) {
+                BmwCaffProbe.Decision.WAIT -> if (online || fresh == null) return
+                BmwCaffProbe.Decision.CHECK_ONLINE -> Unit
                 BmwCaffProbe.Decision.ENTER_CTRL_GRACE -> {
                     logAdmission("BT-CAFF#${probe.attempt}: 本车 Wi-Fi ctrl 已注册并监听；优先等 …cafe/ctrl，ctrl 连续就绪 ${BmwCaffProbe.CTRL_GRACE_MS}ms 或经典配置文件连续在线达到此时长后才兜底，上线至少等 ${probe.inboundGraceMs}ms（尚未收到邀请）")
                     return
@@ -1029,17 +1137,56 @@ class Iap2Bluetooth internal constructor(
         }
         val tag = "BT-CAFF#${probe.attempt}"
         val sdpStarted = SystemClock.elapsedRealtime()
-        val knownId85 = ctrlReady && probe.id85Reconnect
+        val mode = if (onlineQuery) "online" else "offline"
+        fun checkReconnect(stage: String): Pair<Boolean, Boolean>? {
+            if (fresh == null || !mayContinue() || !canStart(origin)) return null
+            val verified = fresh.verify()
+            val audio = if (verified) BtProfiles.classicAudioState(appContext, address,
+                allowPartialOnline = onlineQuery) else null
+            val reason = when {
+                !verified -> "target_or_hotspot_unverified"
+                audio == null -> "profiles_unknown"
+                (audio.first || audio.second) != onlineQuery -> "classic_changed"
+                !mayContinue() || !canStart(origin) -> "superseded"
+                else -> return audio
+            }
+            if (probe.noteReconnectBlock("$mode:$reason"))
+                logAdmission("$tag: ${mode}_reconnect stage=$stage skip=$reason")
+            return null
+        }
         var cacheReads = 0
         fun readCache(): Boolean {
-            if (!probe.id85FirstPair && !knownId85) return hasCachedIap2Service(device)
+            if (!probe.id85FirstPair) return hasCachedIap2Service(device)
             val uuids = runCatching { device.uuids?.map { it.uuid } }.getOrNull()
             logAdmission("$tag: SDP first_pair=${probe.id85FirstPair} cache_read=${++cacheReads} ${bmwUuidSummary(uuids)}")
             return uuids?.contains(ACCESSORY_IAP2_UUID) == true
         }
-        val service = probe.resolveService(id6, compatibility, ::mayContinue,
+        val query = if (fresh != null) {
+            val state = checkReconnect("before_sdp") ?: return
+            val request = (if (onlineQuery) probe.startOnlineQuery(state) else probe.startOfflineQuery(state)) ?: return
+            logAdmission("$tag: ${mode}_reconnect ctrl_grace_ms=${BmwCaffProbe.CTRL_GRACE_MS} " +
+                "target_verified=true hfp=${state.first} a2dp=${state.second} fresh_sdp=true inbound_priority=true")
+            request
+        } else null
+        val service = if (query != null) {
+            // Do not accept a cached UUID before the fetch, after a timeout or on an explicit absence.
+            try {
+                fun waitingForSdp() = !query.invalidated && !sessionInFlight() && mayContinue() && canStart(origin)
+                if (!waitingForSdp()) return
+                if (origin != null && probe.claimLocalSdp(query)) {
+                    // Do not arm ACTION_UUID until local publication and its Binder calls have finished.
+                    republishMguSdp(origin, ticket, tag, mode, probe, address, selection) {
+                        canStart(origin) && !query.invalidated && !probe.finished
+                    }
+                    if (query.invalidated || checkReconnect("after_republish") == null) return
+                }
+                BmwCaffProbe.Service(freshIap2Service(device, ::waitingForSdp,
+                    tag, query = query), "$mode-fresh")
+            } finally {
+                probe.finishReconnectQuery(query)
+            }
+        } else probe.resolveService(id6, compatibility, ::mayContinue,
             cached = ::readCache,
-            id85KnownWifi = knownId85,
             confirmOnline = {
                 BtProfiles.connectedNames(appContext, address, classicOnly = true).isNotEmpty() &&
                     !io.github.hypercar.session.PairingEvidence.read(appContext.filesDir, address).receiverCredentialPresent
@@ -1049,20 +1196,24 @@ class Iap2Bluetooth internal constructor(
             },
             fetch = { timeout ->
                 if (!probe.id85FirstPair) freshIap2Service(device, ::mayContinue, tag, timeout, probe.sdpDone)
-                else probe.newUuidQuery()?.let { query ->
-                    freshIap2Service(device, ::mayContinue, tag, timeout, query = query)
+                else probe.newUuidQuery()?.let { firstPairQuery ->
+                    freshIap2Service(device, ::mayContinue, tag, timeout, query = firstPairQuery)
                 } ?: "cancelled"
             },
         )
         logAdmission("$tag: SDP result=${service.result} source=${service.source} " +
             "elapsed_ms=${SystemClock.elapsedRealtime() - sdpStarted} profiles=$profiles")
-        if (!probe.recordSdp(service.result == "present")) return
-        val stillOnline = compatibility || (targetAclOnline?.invoke()
-            ?: BtProfiles.connectedNames(appContext, device.address, classicOnly = true).isNotEmpty())
-        if (!mayContinue() || !stillOnline) {
-            logAdmission("$tag: RFCOMM skipped; attempt superseded or target Bluetooth offline")
-            probe.cancel()
-            return
+        if (query != null) {
+            if (service.result != "present" || query.invalidated || !mayContinue() || !canStart(origin)) return
+        } else {
+            if (!probe.recordSdp(service.result == "present")) return
+            val stillOnline = compatibility || (targetAclOnline?.invoke()
+                ?: BtProfiles.connectedNames(appContext, device.address, classicOnly = true).isNotEmpty())
+            if (!mayContinue() || !stillOnline) {
+                logAdmission("$tag: RFCOMM skipped; attempt superseded or target Bluetooth offline")
+                probe.cancel()
+                return
+            }
         }
         logAdmission("$tag: RFCOMM stage=socket_create uuid=…caff")
         val socket = try {
@@ -1070,10 +1221,26 @@ class Iap2Bluetooth internal constructor(
         } catch (error: Exception) {
             if (error !is IOException && error !is SecurityException) throw error
             logAdmission("$tag: RFCOMM stage=socket_create failed ${bluetoothError(error)}")
-            probe.cancel()
+            if (query == null) probe.cancel()
             return
         }
         val transport = rfcomm.register(socket)
+        // Creating the socket may race a profile reconnect. Reserve the single
+        // dial only after that Binder call, leaving the regular online path intact.
+        if (query != null) {
+            var claimed = false
+            try {
+                val audio = checkReconnect("before_connect") ?: return
+                synchronized(this) {
+                    if (bmwProbe !== probe || transport.localStopRequested ||
+                        !probe.claimReconnectDial(query, service.result, audio) { canStart(origin) }) return
+                    id85Inbound.dialing(probe)
+                    claimed = true
+                }
+            } finally {
+                if (!claimed) transport.cancelSocket()
+            }
+        }
         if (!probe.attach { cancelAdmittedSocket(transport) }) {
             logAdmission("$tag: RFCOMM stage=socket_attach result=cancelled")
             transport.cancelSocket()
@@ -1087,14 +1254,16 @@ class Iap2Bluetooth internal constructor(
         }
         handler.postDelayed(timeout, 8_000)
         var handedToWorker = false
-        fun id85Waiting() = targetCurrent() && valid() && !inboundWon() && !transport.localStopRequested
+        fun id85Waiting() = reconnectCurrent() && targetCurrent() && valid() && !inboundWon() && !transport.localStopRequested
         try {
-            if (!mayContinue()) return
+            // checkReconnect already sampled the bond immediately before the shared
+            // claim. Only fast admission reads should follow that reservation.
+            if (query == null && !mayContinue()) return
             logAdmission("$tag: RFCOMM stage=connect peer=${device.address} uuid=…caff budget_ms=8000")
             try {
                 if (!id6DialCurrent() || (id6 && transport.localStopRequested)) return
                 if (probe.id85Dial) {
-                    if (!probe.connectId85(::id85Waiting, socket::connect)) {
+                    if (!probe.connectId85(::id85Waiting, { canStart(origin) }, socket::connect)) {
                         logAdmission("$tag: RFCOMM stage=connect result=withdrawn")
                         return
                     }
@@ -1757,11 +1926,17 @@ class Iap2Bluetooth internal constructor(
                     appContext.registerReceiver(receiver, filter)
                 }
                 stage = "fetch_uuids"
-                if (!allowed()) false
-                else {
-                    if (tag != null) logAdmission("$tag: SDP stage=fetch_uuids timeout_ms=$timeoutMillis")
-                    query?.arm() != false && device.fetchUuidsWithSdp()
+                // Registration crosses Binder. Never dispatch the other mode's query.
+                if (query?.requireReport == true) {
+                    val online = query.mode == Id85UuidQuery.Mode.ONLINE
+                    val audio = BtProfiles.classicAudioState(appContext, device.address, allowPartialOnline = online)
+                    if (audio == null || (audio.first || audio.second) != online) {
+                        logAdmission("$tag: SDP mode=${query.mode} stage=fetch_uuids skip=classic_changed_or_unknown")
+                        return@runCatching false
+                    }
                 }
+                if (tag != null) logAdmission("$tag: SDP stage=fetch_uuids timeout_ms=$timeoutMillis")
+                allowed() && query?.arm() != false && device.fetchUuidsWithSdp()
             }.onFailure { error ->
                 if (tag != null) logAdmission("$tag: SDP stage=$stage failed ${bluetoothError(error)}")
             }.getOrDefault(false)
@@ -1787,7 +1962,8 @@ class Iap2Bluetooth internal constructor(
             runCatching { appContext.unregisterReceiver(receiver) }
         }
         if (query != null) {
-            logAdmission("$tag: SDP first_pair=true fetch=${query.round} elapsed_ms=${SystemClock.elapsedRealtime() - start} " +
+            logAdmission("$tag: SDP first_pair=${!query.requireReport} mode=${query.mode} " +
+                "fetch=${query.round} elapsed_ms=${SystemClock.elapsedRealtime() - start} " +
                 "response=$outcome uuid_wakeups=${query.notifications} last_uuid_ms=${query.responseMs ?: "-"} " +
                 "cache_rechecks=${query.cacheRechecks} cache_caff=${outcome == "present"} ${bmwUuidSummary(query.lastUuids)}")
         }

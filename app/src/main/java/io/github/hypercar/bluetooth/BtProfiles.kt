@@ -84,7 +84,8 @@ object BtProfiles {
     private val proxies = HashMap<Int, BluetoothProfile>()
 
     /** Call off the main thread. Missing permission, proxy or transition state is unknown. */
-    internal fun classicAudioState(context: Context, address: String): Pair<Boolean, Boolean>? {
+    internal fun classicAudioState(context: Context, address: String,
+                                   allowPartialOnline: Boolean = false): Pair<Boolean, Boolean>? {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
             PackageManager.PERMISSION_GRANTED) return null
         val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter ?: return null
@@ -99,9 +100,16 @@ object BtProfiles {
                 else -> null
             }
         }
-        val hfp = connected(BluetoothProfile.HEADSET) ?: return null
-        val a2dp = connected(BluetoothProfile.A2DP) ?: return null
-        return hfp to a2dp
+        val hfp = connected(BluetoothProfile.HEADSET)
+        if (!allowPartialOnline && hfp == null) return null
+        return classicSample(hfp, connected(BluetoothProfile.A2DP), allowPartialOnline)
+    }
+
+    internal fun classicSample(hfp: Boolean?, a2dp: Boolean?, allowPartialOnline: Boolean): Pair<Boolean, Boolean>? {
+        // Only the online CAFF probe can proceed on a single confirmed profile.
+        // A missing proxy never proves both disconnected.
+        if (allowPartialOnline && (hfp == true || a2dp == true)) return (hfp == true) to (a2dp == true)
+        return (hfp ?: return null) to (a2dp ?: return null)
     }
 
     /** A progress hint must never wait for getProfileProxy on the endpoint discovery loop. */

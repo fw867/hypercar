@@ -91,12 +91,15 @@ class CarPlayCtrlAdvertiser internal constructor(
     private val appContext = context.applicationContext
     private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
 
-    private var serverSocket: ServerSocket? = null
+    @Volatile private var serverSocket: ServerSocket? = null
     private var listenerProof: CtrlNetworkProof.Ticket<Network>? = null
     @Volatile private var listenerCredentials = 0L
     @Volatile private var listenerReceiverTicket = 0L
     private var previousPort = 0
-    private var acceptThread: Thread? = null
+    @Volatile private var acceptThread: Thread? = null
+    // The accept loop can restart without replacing the mDNS registration.
+    @Volatile internal var acceptGeneration = 0L
+        private set
     private var registrationListener: NsdManager.RegistrationListener? = null
     private val networkProof = if (requireNetworkProof) CtrlNetworkProof<Network> { ackTimer.execute(it) } else null
     private val ackGate = invitationNetworkCurrent?.let { CtrlAckGate() }
@@ -109,6 +112,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         networkProof?.revisionForBoundCredentials(network, credentialRevision)
     internal fun hasNetworkProof(network: Network): Boolean = networkProof == null || networkProof.ticket(network) != null
     internal fun verifiedReceiverOn(network: Network): String? = networkProof?.ticket(network)?.receiver
+    internal fun hasCtrlClient(network: Network): Boolean = networkProof?.hasClient(network) == true
     internal fun selectNetworkProof(network: Network?) {
         val gate = ackGate
         if (gate != null && invites.current?.network != network) gate.revoke { networkProof?.select(network) }
@@ -171,12 +175,18 @@ class CarPlayCtrlAdvertiser internal constructor(
         registeredMac.takeIf { proofIsCurrent(registrationProof) && listenerCredentialsCurrent() }
 
     /** Local readiness only; this says nothing about whether the HU has invited us. */
-    @Synchronized internal fun listeningOn(network: Network): Boolean =
-        registeredNetwork == network && invites.current?.network == network && registration.ready && proofIsCurrent(registrationProof) &&
-            serverSocket?.isClosed == false && acceptThread?.isAlive == true && listenerCredentialsCurrent()
+    private fun listenerLive(network: Network): Boolean =
+        registeredNetwork == network && invites.current?.network == network &&
+            serverSocket?.isClosed == false && acceptThread?.isAlive == true && isAdvertising
+
+    @Synchronized internal fun listeningOn(network: Network): Boolean = listenerLive(network)
 
     @Synchronized internal fun readyListenerGeneration(network: Network): Long? =
         registration.currentGeneration.takeIf { listeningOn(network) }
+
+    // The Bluetooth worker may hold its admission lock. Do not acquire the advertiser monitor.
+    internal fun listenerStillReady(network: Network, generation: Long, worker: Long): Boolean =
+        listenerLive(network) && registration.currentGeneration == generation && acceptGeneration == worker
 
     private var registeredSsid: String? = null
     @Volatile private var registeredNetwork: Network? = null
@@ -392,6 +402,7 @@ class CarPlayCtrlAdvertiser internal constructor(
         if (acceptThread?.isAlive != true) {
             val credentials = listenerCredentials
             val receiverTicket = listenerReceiverTicket
+            acceptGeneration++
             acceptThread = Thread({ acceptLoop(socket, epoch, proof, credentials, receiverTicket) }, "carplay-ctrl-accept").apply {
                 isDaemon = true
                 start()

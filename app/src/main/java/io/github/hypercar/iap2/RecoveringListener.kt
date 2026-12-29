@@ -2,7 +2,6 @@ package io.github.hypercar.iap2
 
 import java.io.Closeable
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicReference
 
 /** 每轮启动单独持有资源；旧轮次的关闭不会碰到新轮次的监听 socket。 */
 internal class RecoveringListener<S : Closeable, C : Closeable>(
@@ -29,26 +28,86 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
         private set
     private var failedSince: Long? = null
     @Volatile private var stopped = false
-    private val socket = AtomicReference<S?>(null)
-    val isRegistered: Boolean get() = active() && socket.get() != null
+    @Volatile private var socket: S? = null
+    val isRegistered: Boolean get() = active() && socket != null
     private fun active() = !stopped && ownerAlive()
+
+    // Serialize publication only. Opening, accepting and retiring sockets can all block.
+    @Synchronized private fun replace(expected: S?, next: S?): Boolean {
+        if (socket !== expected || stopped) return false
+        socket = next
+        return true
+    }
 
     /** Publish the replacement before retiring the socket blocked in accept(). */
     fun refresh(current: () -> Boolean): Boolean = refresh(current) {}
 
     fun refresh(current: () -> Boolean, onError: (IOException) -> Unit): Boolean {
-        val old = socket.get() ?: return false
+        val old = socket ?: return false
         if (!active() || !current()) return false
         val next = try { socketOperation(open) } catch (error: IOException) {
             onError(error)
             return false
         }
-        if (!active() || !current() || !socket.compareAndSet(old, next)) {
+        if (!active() || !current() || !replace(old, next)) {
             runCatching { next.close() }
             return false
         }
         runCatching { old.close() }
-        return active() && socket.get() === next
+        return active() && socket === next
+    }
+
+    /**
+     * Keep all three accept workers live until the ordered replacement is complete.
+     * The lock order is always primary, discovery, phone. The final current check
+     * must only sample state, without taking the admission or marker monitor.
+     */
+    fun refreshWithMarkers(
+        discovery: RecoveringListener<S, C>,
+        phone: RecoveringListener<S, C>,
+        current: () -> Boolean,
+        onWithdraw: (server: S, primary: Boolean) -> Unit,
+        onError: (Int, IOException) -> Unit,
+    ): Boolean {
+        val group = listOf(this, discovery, phone)
+        val old = group.map { it.socket ?: return false }
+        val next = ArrayList<S>(group.size)
+        fun unchanged() = group.indices.all { group[it].active() && group[it].socket === old[it] }
+        var committed = false
+        try {
+            for ((index, listener) in group.withIndex()) {
+                if (!unchanged() || !current()) return false
+                try {
+                    next.add(socketOperation(listener.open))
+                } catch (error: IOException) {
+                    onError(index, error)
+                    return false
+                }
+            }
+            synchronized(this) {
+                synchronized(discovery) {
+                    synchronized(phone) {
+                        if (!current() || !unchanged()) return false
+                        for (index in group.indices) group[index].socket = next[index]
+                        committed = true
+                    }
+                }
+            }
+            return true
+        } finally {
+            try {
+                // open() already exposed these channels to the peer. Only an
+                // uncommitted server has no accept worker to deliver a queued
+                // connection. Discovery never carries iAP2.
+                if (!committed) {
+                    next.getOrNull(0)?.let { onWithdraw(it, true) }
+                    next.getOrNull(2)?.let { onWithdraw(it, false) }
+                }
+            } finally {
+                // A successful accept on a retiring server still belongs to its worker.
+                (if (committed) old else next).forEach { runCatching { it.close() } }
+            }
+        }
     }
 
     fun acceptNext(): C? {
@@ -56,9 +115,9 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
             var accepting: S? = null
             var stage = FailureStage.REGISTER
             try {
-                val listener = socket.get() ?: socketOperation(open).let { created ->
+                val listener = socket ?: socketOperation(open).let { created ->
                     if (!active()) { runCatching { created.close() }; return null }
-                    if (socket.compareAndSet(null, created)) {
+                    if (replace(null, created)) {
                         if (!active()) { close(); return null }
                         diagnostics = diagnostics.copy(
                             registrations = diagnostics.registrations + 1,
@@ -67,7 +126,7 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
                         failedSince = null
                         onRegistered()
                     } else runCatching { created.close() }
-                    socket.get()
+                    socket
                 } ?: continue
                 if (!active()) { close(); return null }
                 accepting = listener
@@ -77,7 +136,7 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
                 return connection
             } catch (error: IOException) {
                 // A retired accept must never close its replacement or delay it by a retry.
-                if (accepting != null && !socket.compareAndSet(accepting, null)) continue
+                if (accepting != null && !replace(accepting, null)) continue
                 accepting?.let { runCatching { it.close() } }
                 if (!active()) return null
                 if (failedSince == null) failedSince = nowMillis()
@@ -100,7 +159,10 @@ internal class RecoveringListener<S : Closeable, C : Closeable>(
     }
 
     override fun close() {
-        stopped = true
-        socket.getAndSet(null)?.let { runCatching { it.close() } }
+        val old = synchronized(this) {
+            stopped = true
+            socket.also { socket = null }
+        }
+        old?.let { runCatching { it.close() } }
     }
 }

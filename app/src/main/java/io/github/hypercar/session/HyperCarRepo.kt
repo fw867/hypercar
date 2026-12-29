@@ -3,9 +3,12 @@ package io.github.hypercar.session
 
 import io.github.hypercar.iap2.MfiCertificateExports
 import android.Manifest
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import io.github.hypercar.R
@@ -28,6 +31,7 @@ import androidx.core.content.ContextCompat
 import io.github.hypercar.autowake.AutoStart
 import io.github.hypercar.autowake.CarCompanionWake
 import io.github.hypercar.bluetooth.CarProfileGuard
+import io.github.hypercar.bluetooth.CarHfpTimeline
 import io.github.hypercar.bluetooth.BtProfiles
 import io.github.hypercar.bluetooth.ReconnectDiscoverability
 import io.github.hypercar.bluetooth.knownBondedCar
@@ -177,7 +181,7 @@ object HyperCarRepo {
     private val mediaLog = MediaDiagnosticLog(logs)
     private val hfpLog = MediaDiagnosticLog(logs, AsyncLogQueue.Source.HFP)
     private val authenticationLog = MediaDiagnosticLog(logs, AsyncLogQueue.Source.AUTH)
-    private val hfpTimeline = io.github.hypercar.bluetooth.CarHfpTimeline(scope, hfpLog::offer, mediaLog::tryOffer)
+    private val hfpTimeline = CarHfpTimeline(scope, hfpLog::offer, mediaLog::tryOffer)
     internal fun noteHfpIap2CallState(id: Long, state: String) = hfpTimeline.iap2CallState(id, state)
     @Volatile private var projectionAudioDiagnosticScope: io.github.hypercar.carui.CapturePcmDiagnosticWindow.Scope? = null
     internal fun currentProjectionAudioDiagnosticScope() = projectionAudioDiagnosticScope?.takeIf {
@@ -1496,7 +1500,7 @@ object HyperCarRepo {
                 ReconnectDiscoverability.armForWake()
         }
         log("INVITE-WAKE: $reason；ctrl监听=${if (ensured) "保持/修复" else "未变"} 可发现请求=${if (armed) "已排队" else "无"}；" +
-            "继续等车机 Wi-Fi ctrl 邀请（宝马二次上车蓝牙短窗口后常退场，不触发主动建链）")
+            "继续等车机 Wi-Fi ctrl 邀请（本次状态通知不直接触发拨号）")
         val wifiBound = wifiReceiverMac != null && boundNetwork != null
         val sessionCount = iap2?.sessionStartCount ?: 0
         val baseline = roundSessionBaseline
@@ -3883,6 +3887,7 @@ object HyperCarRepo {
             else BmwCaffProbe(attempt, id85FirstPair = firstPair, id85Reconnect = id85 && !firstPair)
         private var coordinatorBaseline = baseline
         private var job: Job? = null
+        private val invitationObserved = kotlinx.coroutines.CompletableDeferred<Unit>()
 
         private fun resolveTarget(wakePeer: String?, target: String? = this.target): BluetoothDevice? {
             if (profile.allowOutboundIap2 || !(compatibility || id85 || id6 && !target.isNullOrBlank())) return null
@@ -3910,6 +3915,46 @@ object HyperCarRepo {
             if (compatibility) coordinatorBaseline = coordinator.sessionStartCount
         }
 
+        // Only the paired MGU's waiting phase. A short profile connection can
+        // start and end entirely between two samples, including during SDP.
+        private fun observeClassic(peer: String): BroadcastReceiver? {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context, intent: Intent) {
+                    val name = when (intent.action) {
+                        BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> "hfp"
+                        BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> "a2dp"
+                        else -> return
+                    }
+                    val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                    if (!peer.equals(device.address, true) || connectionAttemptId != attempt || invitationObserved.isCompleted ||
+                        !sessionLive.get() || userDisconnectRequested || headUnitProfile.id != profile.id ||
+                        carSelection != projectionTargetEpoch.captureCarSelection()) return
+                    val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                    val yielded = when (state) {
+                        BluetoothProfile.STATE_CONNECTING -> probe.classicResumed()
+                        BluetoothProfile.STATE_CONNECTED, BluetoothProfile.STATE_DISCONNECTED,
+                        BluetoothProfile.STATE_DISCONNECTING ->
+                            probe.classicChanged(name == "hfp", state == BluetoothProfile.STATE_CONNECTED)
+                        else -> false
+                    }
+                    val previous = intent.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, -1)
+                    log("BT-CAFF#$attempt: stage=classic_edge profile=$name previous=${CarHfpTimeline.profileState(previous)} " +
+                        "state=${CarHfpTimeline.profileState(state)} elapsed_ms=${SystemClock.uptimeMillis() - since} " +
+                        "query_invalidated=$yielded attempted=${probe.attempted}")
+                }
+            }
+            val filter = IntentFilter(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED).apply {
+                addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            }
+            return try {
+                ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+                receiver
+            } catch (error: Exception) {
+                log("BT-CAFF#$attempt: reconnect skip=classic_observer_unavailable error=${error.javaClass.simpleName}")
+                null
+            }
+        }
+
         fun start(scope: CoroutineScope, coordinator: Iap2Coordinator, advertiser: CarPlayCtrlAdvertiser,
                   invited: AtomicBoolean) {
             if (id6) {
@@ -3931,13 +3976,17 @@ object HyperCarRepo {
             fun roundWaiting() = roundCurrent() && coordinator.sessionStartCount == coordinatorBaseline
             fun ctrlAllowsFallback() = ctrlAdvertiser === advertiser && !advertiser.hasUnresolvedOrPublishedInvite
             job = scope.launch {
+                var classicObserver: BroadcastReceiver? = null
                 try {
                     if (id6Probes != null) {
                         pollId6(coordinator, advertiser, id6Probes, ::roundCurrent, ::ctrlAllowsFallback)
                         return@launch
                     }
                     val peer = device ?: return@launch
+                    if (probe.id85Reconnect && BmwCaffProbe.isPairedMgu(profile.id, compatibility, SettingsStore.isCarPaired(peer.address)))
+                        classicObserver = observeClassic(peer.address)
                     fun waiting() = roundWaiting() && SettingsStore.targetCarMac == target &&
+                        (classicObserver == null || SettingsStore.isCarPaired(peer.address)) &&
                         (!firstPair || carSelection == projectionTargetEpoch.captureCarSelection() &&
                             !SettingsStore.isCarPaired(peer.address))
                     while (waiting() && !probe.finished && !probe.attempted) {
@@ -3946,10 +3995,14 @@ object HyperCarRepo {
                         if (peer.bondState != BluetoothDevice.BOND_BONDED) break
                         val network = boundNetwork
                         val proofRevision = advertiser.networkProofRevision()
-                        val ctrlReady = network != null && ctrlAdvertiser === advertiser &&
-                            peer.address.equals(wifiReceiverMac, ignoreCase = true) && advertiser.listeningOn(network)
+                        val listener = if (network != null && ctrlAdvertiser === advertiser &&
+                            peer.address.equals(wifiReceiverMac, ignoreCase = true))
+                            advertiser.readyListenerGeneration(network) else null
+                        val ctrlReady = listener != null
                         val knownNetwork = network?.takeIf { probe.id85Reconnect && ctrlReady }
-                        coordinator.pollBmwProbe(probe, peer, since, ctrlReady, null, null, null) {
+                        val reconnect = if (classicObserver != null)
+                            reconnectCheck(peer.address, advertiser, knownNetwork, listener, proofRevision) else null
+                        coordinator.pollBmwProbe(probe, peer, since, ctrlReady, null, null, null, reconnect) {
                             // Read the pending ACK last, even if ctrl became ready during SDP.
                             // Avoid taking the advertiser monitor inside Bluetooth admission.
                             waiting() && (!probe.id85Reconnect || carSelection == projectionTargetEpoch.captureCarSelection()) &&
@@ -3959,14 +4012,61 @@ object HyperCarRepo {
                                     advertiser.networkProofRevision() == proofRevision) &&
                                 ctrlAllowsFallback()
                         }
+                        // Passive RFCOMM and ctrl listeners outlive this polling job.
+                        if (probe.reconnectQueriesExhausted()) break
                         delay(300)
                     }
+                    // A refused CAFF socket can precede profile loss by several seconds.
+                    // Observe only, without polling or delaying the invitation/accept job.
+                    if (classicObserver != null && probe.attempted && roundWaiting())
+                        invitationObserved.await()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     cancelProbe()
                     log("BT-CAFF#$attempt: probe failed=${error.message}")
+                } finally {
+                    classicObserver?.let { runCatching { context.unregisterReceiver(it) } }
                 }
+            }
+        }
+
+        private fun reconnectCheck(peer: String, advertiser: CarPlayCtrlAdvertiser, network: Network?,
+                                 listener: Long?, revision: Long): BmwCaffProbe.ReconnectCheck? {
+            val ssid = joinedSsid
+            val now = SystemClock.uptimeMillis()
+            if (network == null || listener == null || ssid.isNullOrBlank() ||
+                network != joinedNetwork || network == unverifiedInvitationNetwork ||
+                !peer.equals(advertiser.verifiedReceiverOn(network), true) ||
+                advertiser.hasUnresolvedOrPublishedInvite || !SettingsStore.isCarPaired(peer)) {
+                probe.offlineDue(null, now)
+                return null
+            }
+            val ctrl = BmwCaffProbe.OfflineCtrl(peer, ssid, network.networkHandle, listener, revision, advertiser.acceptGeneration)
+            val due = probe.offlineDue(ctrl, now)
+
+            // valid() also checks the attempt, selection, binding and pending ctrl ACK.
+            // Only read fast snapshots here: promotion runs under the Bluetooth lock.
+            fun current() = joinedNetwork == network && joinedSsid == ssid && unverifiedInvitationNetwork != network &&
+                !wifiLosses.observedNetworkLoss(network) && SettingsStore.isCarPaired(peer) &&
+                advertiser.listenerStillReady(network, listener, ctrl.acceptGeneration) &&
+                peer.equals(advertiser.verifiedReceiverOn(network), true)
+
+            fun verify(): Boolean {
+                val paired = KnownCarNetworkPolicy.id85ReconnectTarget(ssid, peer, SettingsStore.knownCarNetworks,
+                    SettingsStore.isCarPaired(peer), PairingEvidence.read(context.filesDir, peer))
+                if (!paired) return false
+                val expected = recoveryApProof.get()?.takeIf {
+                    it.advertiser === advertiser && it.network == network && peer.equals(it.receiver, true)
+                }?.bssid ?: SettingsStore.carHotspotBssid(peer, ssid)
+                return bmwCtrlPublicationRouteCurrent(context, advertiser, network, ssid, peer, expected)
+            }
+            // An online profile can also reach its ordinary dial threshold
+            // while the same receiver is still sending a ctrl request.
+            return BmwCaffProbe.ReconnectCheck(::current, ::verify, due) {
+                // Read the published invitation after the client. The worker
+                // detaches the client only after handing off its request.
+                advertiser.hasCtrlClient(network) || advertiser.hasUnresolvedOrPublishedInvite
             }
         }
 
@@ -4005,7 +4105,7 @@ object HyperCarRepo {
                             val ctrlReady = network != null && ctrlAdvertiser === advertiser &&
                                 peer.address.equals(wifiReceiverMac, ignoreCase = true) && advertiser.listeningOn(network)
                             coordinator.pollBmwProbe(currentProbe, peer, since, ctrlReady,
-                                { liveCarAclConnected(context, peer.address) }, ::selectionCurrent, ::canProbe, ::canProbe)
+                                { liveCarAclConnected(context, peer.address) }, ::selectionCurrent, ::canProbe, valid = ::canProbe)
                         }
                     }
                 }
@@ -4019,10 +4119,12 @@ object HyperCarRepo {
         }
 
         fun onInvitation() {
+            invitationObserved.complete(Unit)
             if (cancelProbe()) log("BT-CAFF#$attempt: ctrl invitation received")
         }
 
         fun close(invited: Boolean) {
+            invitationObserved.complete(Unit)
             val attempted = cancelProbe()
             job?.cancel()
             if (attempted && !invited) log("BT-CAFF#$attempt: wait ended without ctrl invitation")

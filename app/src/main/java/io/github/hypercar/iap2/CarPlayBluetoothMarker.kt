@@ -50,7 +50,7 @@ internal class CarPlayBluetoothMarker(
 
     private val lastErrorAt = mutableMapOf<RecoveringListener.FailureStage, Long>()
     @SuppressLint("MissingPermission")
-    private val listener = RecoveringListener(
+    internal val listener: RecoveringListener<BluetoothServerSocket, BluetoothSocket> = RecoveringListener(
         ownerAlive = ownerAlive,
         open = {
             if (!primaryReady()) throw IOException("等待主 iAP2 服务注册")
