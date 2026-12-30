@@ -87,6 +87,11 @@ object ShizukuTools {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val wifiReader = WifiShellReader(CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2)))
+    private val shellPool = PersistentShellPool<IBinder>(maxIdle = 4) { binder ->
+        val remote = IShizukuService.Stub.asInterface(binder)
+            .newProcess(arrayOf("sh"), null, null)
+        ShizukuShellProcess(remote)
+    }
     private val authorization = ShizukuAuthorization(
         // A replaced broker can recover even if the previous process is stuck in IPC.
         java.util.concurrent.ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
@@ -108,6 +113,7 @@ object ShizukuTools {
         }
         Shizuku.addBinderReceivedListenerSticky { refresh(app) }
         Shizuku.addBinderDeadListener {
+            scope.launch { shellPool.closeAll() }
             if (authorization.syncBroker()) refresh(app)
         }
         refresh(app)
@@ -117,6 +123,7 @@ object ShizukuTools {
         val app = context.applicationContext
         scope.launch {
             if (Shizuku.getBinder()?.isBinderAlive != true) {
+                shellPool.closeAll()
                 authorization.recordInstallation(isInstalled(app))
                 return@launch
             }
@@ -260,33 +267,50 @@ object ShizukuTools {
         val binder = rikka.shizuku.Shizuku.getBinder()
             ?: return ExecResult(-1, "", "Shizuku 未连接")
         return try {
-            val service = IShizukuService.Stub.asInterface(binder)
-            if (canStart?.invoke() == false) return ExecResult(-1, "", "启动请求已失效")
-            // newProcess and getOutputStream can both stall in Binder. The child waits
-            // for a permit on stdin, so a late Binder return cannot start a retired app.
-            val script = if (sendPermit == null) command else ShellDeadline.prepare(command)
-            val process = service.newProcess(arrayOf("sh", "-c", script), null, null)
-            if (sendPermit != null) {
-                var sent = false
-                try {
-                    ParcelFileDescriptor.AutoCloseOutputStream(process.outputStream).use { input ->
-                        sendPermit(input)?.let { return it }
-                        sent = true
-                    }
-                } finally {
-                    if (!sent) runCatching { process.destroy() }
-                }
-            }
-            collectShellOutput(remaining().coerceAtLeast(0) + if (sendPermit == null) 0 else ShellDeadline.EXIT_GRACE_MS,
-                stdout = { ParcelFileDescriptor.AutoCloseInputStream(process.inputStream) },
-                stderr = { ParcelFileDescriptor.AutoCloseInputStream(process.errorStream) },
-                waitExit = { ms ->
-                    if (process.waitForTimeout(ms, TimeUnit.MILLISECONDS.toString())) process.exitValue() else null
-                },
-                destroy = { process.destroy() },
+            shellPool.execute(
+                owner = binder,
+                command = command,
+                remaining = remaining,
+                canStart = canStart,
+                sendPermit = sendPermit,
             )
         } catch (t: Throwable) {
             ExecResult(-1, "", "命令执行失败：${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    private class ShizukuShellProcess(private val remote: moe.shizuku.server.IRemoteProcess) : ShellProcess {
+        override val stdin: OutputStream
+        override val stdout: InputStream
+        override val stderr: InputStream
+
+        init {
+            var inStream: OutputStream? = null
+            var outStream: InputStream? = null
+            var errStream: InputStream? = null
+            try {
+                inStream = ParcelFileDescriptor.AutoCloseOutputStream(remote.outputStream)
+                outStream = ParcelFileDescriptor.AutoCloseInputStream(remote.inputStream)
+                errStream = ParcelFileDescriptor.AutoCloseInputStream(remote.errorStream)
+            } catch (t: Throwable) {
+                runCatching { inStream?.close() }
+                runCatching { outStream?.close() }
+                runCatching { errStream?.close() }
+                runCatching { remote.destroy() }
+                throw t
+            }
+            stdin = inStream
+            stdout = outStream
+            stderr = errStream
+        }
+
+        override fun isAlive(): Boolean = runCatching { remote.alive() }.getOrDefault(false)
+
+        override fun destroy() {
+            runCatching { remote.destroy() }
+            runCatching { stdin.close() }
+            runCatching { stdout.close() }
+            runCatching { stderr.close() }
         }
     }
 }
