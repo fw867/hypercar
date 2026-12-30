@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
+from theme_catalog import pack
 from theme_studio import DraftStore, b64, encode, export_theme, import_theme, run_editor, templates
 
 
@@ -65,6 +66,28 @@ class StudioTest(unittest.TestCase):
         self.theme = next(t for t in templates() if t["id"] == "lagoon")
         self.theme["id"] = "studio_demo"
 
+    def test_page_requires_an_object(self):
+        t = next(item for item in templates() if item["id"] == "titan_flow_hyperos")
+        t["id"] = "check_page"
+        for page in (None, [], 1, "invalid"):
+            with self.subTest(page=page), self.assertRaisesRegex(ValueError, "invalid page"):
+                export_theme(dict(t, page=page), {}, "json")
+
+    def test_pack_checks_declared_format_before_upgrading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "draft.json"
+            image = Path(tmp) / "day.png"
+            image.write_bytes(b"unused")
+            missing = self.theme.copy()
+            del missing["api"]
+            enhanced = next(t for t in templates() if t["id"] == "titan_flow_hyperos")
+            for draft in (missing, dict(self.theme, api=4), dict(enhanced, api=2),
+                          dict(enhanced, page={"material": []})):
+                source.write_text(json.dumps(draft), encoding="utf-8")
+                with self.subTest(api=draft.get("api")), self.assertRaises(ValueError):
+                    pack(source, image)
+                self.assertFalse(source.with_suffix(".hctheme").exists())
+
     def test_all_templates_round_trip(self):
         for t in templates():
             with self.subTest(template=t["id"]):
@@ -77,19 +100,34 @@ class StudioTest(unittest.TestCase):
                 for raw in [package, base64.b64decode(export_theme(t, {}, "json"))]:
                     self.assertEqual(import_theme(raw), dict(theme=t, images={}))
 
+    def test_old_personal_files_are_exported_in_the_current_format(self):
+        for api, key in [(1, "coast"), (2, "lagoon")]:
+            t = next(item for item in templates() if item["id"] == key)
+            t.update(api=api, id="personal_copy")
+            old = import_theme(encode(t))["theme"]
+            self.assertEqual(old["api"], api)
+            new = import_theme(export_theme(old, {}, "link").encode())["theme"]
+            self.assertEqual(new, dict(t, api=3))
+
     def test_shared_sweep_and_dock_layout_round_trip(self):
         t = self.theme
         side = t["sideDock"] = dict(box=[8, 20, 72, 960], material="tide", gap=8, alignment="center",
                                     iconFrame=False, iconFit="fit", iconRadius=12, iconSpacing=4)
         dock, music = t["widgets"]["dock"], t["widgets"]["music"]
-        dock.update(buttonSize=68, statusWidth=160)
+        dock.update(buttonSize=68, statusWidth=160, dividerHeight=28, dividerSpacing=4, horizontalPadding=8)
+        music.update(coverPosition="left", textAlign="center", trackLayout="title_lyrics", lyricsHeader=True)
+        page = t["page"] = dict(followSideDock=False, marginTop=5, marginBottom=10, marginRight=8, material="tide")
         music.update(coverSize=96, contentAlign="center", contentVertical="bottom")
         tide = t["materials"]["tide"]
         tide.update(sweepWidth=50, sweepIntensity=0.25)
         self.assertEqual(import_theme(export_theme(t, {}, "link").encode())["theme"], t)
         for panel, key, value in [(side, "gap", -1), (side, "alignment", "left"), (side, "statusWidth", 120),
                                   (dock, "iconFrame", 1), (dock, "gap", 8), (tide, "sweepWidth", 0),
-                                  (tide, "sweepIntensity", 2), (music, "coverSize", 161)]:
+                                  (tide, "sweepIntensity", 2), (music, "coverSize", 161),
+                                  (music, "textAlign", "right"), (music, "trackLayout", "unknown"),
+                                  (music, "lyricsHeader", 1), (dock, "dividerHeight", 65),
+                                  (dock, "dividerSpacing", -1), (dock, "horizontalPadding", 25),
+                                  (page, "marginTop", 151), (page, "material", "missing")]:
             with self.subTest(field=key), patch.dict(panel, {key: value}), self.assertRaises(ValueError):
                 export_theme(t, {}, "json")
 
@@ -104,11 +142,11 @@ class StudioTest(unittest.TestCase):
                 export_theme(dict(self.theme, sideDock={**side, **invalid}), {}, "json")
 
     def test_standalone_sidebar_survives_picture_import(self):
-        theme = next(t for t in templates() if t["api"] == 1 and "widgets" in t)
-        theme.update(id="studio_side", sideDock=dict(box=[8, 20, 72, 960]))
+        theme = next(t for t in templates() if t["id"] == "coast")
+        theme.update(api=1, id="studio_side", sideDock=dict(box=[8, 20, 72, 960]))
         with self.assertRaises(ValueError):
             export_theme(theme, {}, "json")
-        theme["api"] = 2
+        theme["api"] = 3
         photos = {"day": b64(b"\xff\xd8day")}
         raw = base64.b64decode(export_theme(theme, photos, "package"))
         self.assertEqual(import_theme(raw), dict(theme=theme, images=photos))
@@ -123,7 +161,7 @@ class StudioTest(unittest.TestCase):
             self.assertEqual(import_theme(data)["images"], files)
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 entries = {k: archive.read(k) for k in archive.namelist()}
-            self.assertEqual(json.loads(entries["theme.json"])["api"], 2)
+            self.assertEqual(json.loads(entries["theme.json"])["api"], 3)
             self.assertIn("wallpaper", self.theme)
             entries["day.jpg"] += b"x"
             buf = io.BytesIO()

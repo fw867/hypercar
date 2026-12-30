@@ -55,18 +55,22 @@ internal fun ImportThemeDialog(close: () -> Unit, preview: (InstalledTheme) -> U
     val scope = rememberCoroutineScope()
     var link by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
+    var message by remember { mutableIntStateOf(0) }
     fun load(read: () -> InstalledTheme) {
         if (busy) return
         busy = true
-        failed = false
+        message = 0
         scope.launch {
             try {
-                preview(withContext(ThemeImages.transfers) { read() })
+                val theme = withContext(ThemeImages.transfers) { read() }
+                if (theme.pack.legacy) throw LegacyThemeFormat()
+                preview(theme)
+            } catch (_: LegacyThemeFormat) {
+                message = R.string.theme_legacy_hint
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                failed = true
+                message = R.string.theme_import_failed
             } finally {
                 busy = false
             }
@@ -88,12 +92,12 @@ internal fun ImportThemeDialog(close: () -> Unit, preview: (InstalledTheme) -> U
                     Text(stringResource(R.string.theme_import_image))
                 }
                 OutlinedTextField(link, {
-                    failed = it.length > ThemeTransfer.MAX_LINK
-                    link = if (failed) "" else it
+                    message = if (it.length > ThemeTransfer.MAX_LINK) R.string.theme_import_failed else 0
+                    link = if (message != 0) "" else it
                 }, enabled = !busy, maxLines = 3, modifier = Modifier.fillMaxWidth(),
                     placeholder = { Text(stringResource(R.string.theme_import_link)) })
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (failed) Text(stringResource(R.string.theme_import_failed), color = MaterialTheme.colorScheme.error)
+                if (message != 0) Text(stringResource(message), color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
@@ -169,8 +173,9 @@ internal fun ShareThemeDialog(theme: InstalledTheme, source: ThemeSource, close:
         }
     }
     val packed = theme.pack.pictures.isNotEmpty()
+    val legacy = theme.pack.legacy
     LaunchedEffect(theme) {
-        if (!packed) attempt { result = withContext(Dispatchers.Default) { shareData(theme) } }
+        if (!legacy && !packed) attempt { result = withContext(Dispatchers.Default) { shareData(theme) } }
     }
     fun save(uri: Uri?, encode: () -> ByteArray) {
         if (uri == null || saving) return
@@ -232,6 +237,19 @@ internal fun ShareThemeDialog(theme: InstalledTheme, source: ThemeSource, close:
                 verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 val data = result
                 if (failed) Text(stringResource(R.string.theme_share_failed), color = MaterialTheme.colorScheme.error)
+                if (legacy) {
+                    // A picture manifest alone cannot be opened by Studio. Preserve the
+                    // existing assets only, without creating a new legacy share.
+                    Text(stringResource(R.string.theme_legacy_export))
+                    if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    OutlinedButton(enabled = !saving, onClick = {
+                        if (packed) export.launch(theme.pack.id + ".hctheme")
+                        else json.launch(theme.pack.id + ".json")
+                    }) {
+                        Text(stringResource(if (packed) R.string.theme_export_file else R.string.theme_export_json))
+                    }
+                    return@Column
+                }
                 if (packed) Text(stringResource(R.string.theme_packed_tip))
                 else if (data == null && !failed) CircularProgressIndicator()
                 if (data != null) {

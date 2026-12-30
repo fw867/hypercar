@@ -15,6 +15,9 @@ class KnownWifiWaitCopyTest {
         assertTrue(progress(5, false).contains("等待 iAP2 会话"))
         assertTrue(progress(6, false).contains("当前会话已结束"))
         assertTrue(progress(7, true).contains("会话进行中"))
+        for (active in listOf(true, false)) {
+            assertTrue(progress(7, active).contains("尚无可用的 0x5703/0x4301"))
+        }
     }
 
     @Test fun firstPairHintOnlyReplacesGenericWaitAndClearsWhenProgressResumes() {

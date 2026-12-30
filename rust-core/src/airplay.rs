@@ -283,8 +283,8 @@ async fn negotiate_connection(
         Ok(v) => Some(v),
         Err(e) => {
             emit_log(&format!(
-                "AIRPLAY: /info 不可用（{e}）——未配对连接上被 455 拒是已知行为，\
-                 继续走 pair-verify（显示尺寸/能力先用设置值），会话 SETUP 成功后再读取能力"
+                "AIRPLAY: 配对前 /info 不可用（{e}），继续配对流程，\
+                 显示尺寸和能力暂用设置值，会话 SETUP 成功后再读取能力"
             ));
             None
         }

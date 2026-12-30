@@ -4,15 +4,53 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { themes } = require("../themes/catalog-v2.json");
+const { themes } = require("../themes/catalog-v3.json");
 const preview = fs.readFileSync(
   path.join(__dirname, "theme_editor/preview.js"),
   "utf8",
 );
-const { themeBudget, simplifiedPanel } = vm.runInNewContext(
-  preview + "\n({themeBudget, simplifiedPanel})",
+const { themeBudget, simplifiedPanel, menuBounds, musicBounds, readablePage } = vm.runInNewContext(
+  preview + "\n({themeBudget, simplifiedPanel, menuBounds, musicBounds, readablePage})",
 );
 const lagoon = themes.find((item) => item.preview.id === "lagoon").preview;
+
+test("music preview keeps cover, labels and header within the available area", () => {
+  const music = { coverPosition: "left", textAlign: "center", lyricsHeader: true };
+  const card = (height, scale = 1) => musicBounds(music, true, 360 * scale, height * scale, scale);
+  assert.equal(card(266).header, false);
+  assert.equal(card(267, 2).header, true);
+  assert.equal(card(327).pad, 8);
+  assert.equal(card(328).pad, 18);
+  const wide = card(420);
+  assert.equal(wide.x, 18);
+  assert.equal(wide.labelX - wide.labelWidth / 2, wide.x + wide.side + 8);
+  assert.equal(wide.labelX + wide.labelWidth / 2, 360 - 18 - 44);
+});
+
+test("one unreadable gradient stop falls back only in the affected mode", () => {
+  const paint = { background: { colors: ["#ffffff", "#000000"], nightColors: ["#000000", "#111111"] } };
+  assert.equal(readablePage({}, paint, false), false);
+  assert.equal(readablePage({}, paint, true), true);
+  paint.background.nightColors[1] = "#11111150";
+  assert.equal(readablePage({}, paint, true), false);
+});
+
+test("submenu follows the rail, supports independent margins and never shrinks below usable bounds", () => {
+  const rail = [10, 20, 100, 460];
+  const frame = (options, width = 1000) => Array.from(menuBounds(options, rail, 8, width, 500, 1));
+  assert.deepEqual(frame({ marginRight: 12 }), [118, 20, 870, 460]);
+  assert.deepEqual(frame({ followSideDock: false, marginTop: 50, marginBottom: 80 }), [118, 25, 882, 435]);
+  assert.deepEqual(frame({ marginRight: 150 }, 400), [118, 0, 282, 500]);
+});
+
+test("the page and side rail share a rendering budget", () => {
+  const t = structuredClone(themes.find(({preview}) => preview.id === "titan_flow_hyperos").preview);
+  assert.equal(themeBudget(t, true).reasons.length, 0);
+  t.sideDock.box[2] = 500;
+  assert.ok(themeBudget(t, true).reasons.length);
+  delete t.page;
+  assert.equal(themeBudget(t, true).reasons.length, 0);
+});
 
 test("catalog previews stay within the car's drawing limits", () => {
   for (const { preview } of themes)

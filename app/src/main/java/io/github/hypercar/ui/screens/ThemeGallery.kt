@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
@@ -153,6 +154,7 @@ internal fun ThemeGallery(current: DesktopPack?, style: DesktopStyle, close: () 
         importing = true
         opened = ThemeOffer(it, null)
     }
+
     // The library may still be loading after process recreation. Update just
     // the title when it arrives, preserving the export and QR snapshot.
     sharing?.let { ShareThemeDialog(it, shelf.sourceOf(it)) { sharing = null } }
@@ -319,6 +321,7 @@ private fun ThemeTile(offer: ThemeOffer, active: Boolean, single: Boolean, open:
                 color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.width(4.dp))
             val status = when {
+                pack.legacy -> R.string.theme_legacy
                 active -> R.string.car_style_current
                 offer.installed == null -> R.string.theme_download
                 offer.download != null -> R.string.theme_upgrade
@@ -342,6 +345,9 @@ private fun ColumnScope.ThemeDetails(offer: ThemeOffer, active: Boolean, importi
         Text(pack.storeTitle(offer.source), style = MaterialTheme.typography.headlineSmall, color = TextPrimary)
         Text("${pack.author}   ·   v${pack.version}   ·   ${offer.size} B",
             style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+        if (offer.download != null && offer.installed?.pack?.legacy == true) {
+            Text(stringResource(R.string.theme_legacy_update), color = ElectricCyan)
+        }
         if (offer.installed != null && offer.listing != null) {
             TextButton(onClick = switchVersion, enabled = !downloading) {
                 Text(if (offer.previewInstalled) stringResource(R.string.theme_view_update, offer.listing.pack.version)
@@ -364,15 +370,27 @@ private fun ColumnScope.ThemeDetails(offer: ThemeOffer, active: Boolean, importi
                 style = MaterialTheme.typography.bodySmall)
         }
         HorizontalDivider(color = StrokeGlass)
+        if (pack.legacy) Text(stringResource(R.string.theme_legacy_hint), color = ElectricCyan)
         Text(stringResource(R.string.theme_preview_only), color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+        var scene by remember(pack) { mutableStateOf(ThemeScene.HOME) }
+        val showScenes = remember(pack) { !pack.legacy && pack.hasPreviewLayout() }
+        if (showScenes) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (option in ThemeScene.entries) {
+                    if (option == ThemeScene.MENU && pack.page == null) continue
+                    FilterChip(selected = scene == option, onClick = { scene = option },
+                        label = { Text(stringResource(option.label)) })
+                }
+            }
+        }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             if (pack.supportsPortrait || maxWidth >= 620.dp) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    for (night in listOf(false, true)) LabeledPreview(offer, night, Modifier.weight(1f))
+                    for (night in listOf(false, true)) LabeledPreview(offer, night, Modifier.weight(1f), scene)
                 }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    for (night in listOf(false, true)) LabeledPreview(offer, night, Modifier.fillMaxWidth())
+                    for (night in listOf(false, true)) LabeledPreview(offer, night, Modifier.fillMaxWidth(), scene)
                 }
             }
         }
@@ -381,9 +399,10 @@ private fun ColumnScope.ThemeDetails(offer: ThemeOffer, active: Boolean, importi
         color = MaterialTheme.colorScheme.error)
     Text(stringResource(R.string.theme_reconnect), color = TextSecondary, style = MaterialTheme.typography.bodySmall,
         modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp))
-    Button(onClick = action, enabled = !downloading && (importing || !active),
+    Button(onClick = action, enabled = !pack.legacy && !downloading && (importing || !active),
         modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp).heightIn(min = 48.dp)) {
         Text(stringResource(when {
+            pack.legacy -> R.string.theme_legacy
             importing -> R.string.theme_import_save
             downloading -> R.string.theme_progress
             active -> R.string.car_style_current
@@ -395,9 +414,9 @@ private fun ColumnScope.ThemeDetails(offer: ThemeOffer, active: Boolean, importi
 }
 
 @Composable
-private fun LabeledPreview(offer: ThemeOffer, night: Boolean, modifier: Modifier) {
+private fun LabeledPreview(offer: ThemeOffer, night: Boolean, modifier: Modifier, scene: ThemeScene) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        DesktopPreview(offer.pack, night, offer.installed?.assets.orEmpty())
+        DesktopPreview(offer.pack, night, offer.installed?.assets.orEmpty(), scene = scene)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Icon(if (night) Icons.Rounded.DarkMode else Icons.Rounded.LightMode, null,
                 Modifier.size(15.dp), tint = TextSecondary)

@@ -128,15 +128,20 @@ def material(m):
 
 
 def validate(item):
+    check(type(item) is dict and type(item.get("api")) is int and item["api"] in (1, 2, 3), "api")
     check(value_count(item) <= 4096, "theme value count")
-    extra = {"materials", "wallpaper", "sideDock"} if item["api"] == 2 else set()
+    enhanced = item["api"] == 3
+    extra = {"materials", "wallpaper", "sideDock"} if item["api"] in (2, 3) else set()
+    if enhanced:
+        extra.add("page")
+        # Stock layouts may omit widgets.
     check(BASE <= item.keys() <= BASE | extra | {"horizontalDock", "insetCover", "widgets", "dayAccent", "nightAccent", "illustrations"}, "fields")
     check(item["style"] in {"liquid", "crystal", "minimal"}, "style")
-    check(type(item["api"]) is int and item["api"] in (1, 2) and (not extra or extra & item.keys()), "api")
+    check(enhanced or not extra or extra & item.keys(), "api")
     check(re.fullmatch("[a-z][a-z0-9_-]{0,39}", item["id"]), "id")
     materials = item.get("materials", {})
     if "materials" in item:
-        check(1 <= len(materials) <= 16, "materials")
+        check(type(materials) is dict and 1 <= len(materials) <= 16, "materials")
     for name, m in materials.items():
         check(re.fullmatch("[a-zA-Z][a-zA-Z0-9_-]{0,39}", name), "material id")
         material(m)
@@ -154,7 +159,8 @@ def validate(item):
         check(type(item.get(flag, False)) is bool, flag)
     widgets = item.get("widgets", {})
     if "widgets" in item:
-        check(REQUIRED <= widgets.keys() <= REQUIRED | {"album", "clock", "weather", "lyrics", "speed", "compass"}, "widgets")
+        check(type(widgets) is dict and REQUIRED <= widgets.keys() <= REQUIRED | {"album", "clock", "weather", "lyrics", "speed", "compass"}, "widgets")
+        check(all(type(panel) is dict for panel in widgets.values()), "widget")
     panels = list(widgets.items())
     if "illustrations" in item:
         art = item["illustrations"]
@@ -162,12 +168,21 @@ def validate(item):
         check(sum(drawing(a, widgets) for a in art) <= 512, "drawing budget")
         panels.extend((None, a["panel"]) for a in art)
     if "sideDock" in item:
-        check(widgets, "sideDock requires widgets")
+        check(widgets and type(item["sideDock"]) is dict, "sideDock requires widgets")
         panels.append(("sideDock", item["sideDock"]))
     if any("portraitBox" in p for _, p in panels):
         check(all("portraitBox" in widgets[k] for k in REQUIRED), "incomplete portrait layout")
     used = [p["material"] for _, p in panels if "material" in p]
-    check(set(used) == set(materials), "material references")
+    if "page" in item:
+        page = item["page"]
+        check("sideDock" in item and type(page) is dict and
+              page.keys() <= {"followSideDock", "marginTop", "marginBottom", "marginRight", "material"}, "page")
+        check(type(page.get("followSideDock", True)) is bool, "followSideDock")
+        for field in ("marginTop", "marginBottom", "marginRight"):
+            numeric(page, field, 0, 150)
+        if "material" in page:
+            used.append(page["material"])
+    check(all(type(ref) is str for ref in used) and set(used) == set(materials), "material references")
     # The side rail replaces the home screen, so motion budgets are per page.
     check(sum("motion" in materials[p["material"]] for name, p in panels
               if name != "sideDock" and "material" in p) <= 3, "motion budget")
@@ -194,9 +209,19 @@ def validate(item):
             else:
                 allowed.add("statusWidth")
                 numeric(widget, "statusWidth", 0, 320)
+                if enhanced:
+                    for name_dp, limit in (("dividerSpacing", 24), ("dividerHeight", 64), ("horizontalPadding", 24)):
+                        allowed.add(name_dp)
+                        numeric(widget, name_dp, 0, limit)
         if name == "music":
             allowed.update({"coverSize", "contentAlign", "contentVertical"})
             numeric(widget, "coverSize", 0, 160)
+            if enhanced:
+                allowed.update({"coverPosition", "textAlign", "trackLayout", "lyricsHeader"})
+                check(widget.get("coverPosition", "auto") in ("auto", "left"), "coverPosition")
+                check(widget.get("textAlign", "auto") in ("auto", "start", "center"), "textAlign")
+                check(widget.get("trackLayout", "title_artist") in ("title_artist", "title_lyrics", "lyrics_title"), "trackLayout")
+                check(type(widget.get("lyricsHeader", False)) is bool, "lyricsHeader")
             check(widget.get("contentAlign", "start") in ("start", "center"), "contentAlign")
             check(widget.get("contentVertical", "center") in ("top", "center", "bottom"), "contentVertical")
         if name in ("speed", "compass"):
@@ -235,20 +260,24 @@ def validate(item):
 
 def build(api=1):
     entries, seen = [], set()
+    source = ROOT / "v3" if api == 3 else ROOT
     for folder in ("builtin/desktops", "community"):
-        for file in sorted((ROOT / folder).glob("*.json")):
+        for file in sorted((source / folder).glob("*.json")):
             check(not file.is_symlink() and file.stat().st_size <= 32768, file)
             data = file.read_bytes()
             item = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
             key = item["id"]
-            check(re.fullmatch("[a-z][a-z0-9_-]{0,39}", key) and file.stem == key and key not in seen, file)
+            check(re.fullmatch("[a-z][a-z0-9_-]{0,39}", key) and file.stem == key, file)
             check((key in BUILTIN) == (folder == "builtin/desktops"), file)
-            seen.add(key)
             validate(item)
+            check((item["api"] == 3) == (api == 3), file)
+            check(key not in seen, file)
+            seen.add(key)
             if item["api"] > api:
                 continue
             entries.append(dict(preview=item, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
     check(BUILTIN <= seen and len(entries) <= 128, "catalog")
+
     catalog = dict(api=1, themes=entries)
     check(value_count(catalog) <= 65536, "catalog value count")
     result = (json.dumps(catalog, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
@@ -259,6 +288,7 @@ def build(api=1):
 def pack(source, day, night=None):
     item = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=unique)
     validate(item)
+    item["api"] = 3
     files = {}
     wall = {}
     for mode, path in (("day", day), ("night", night)):
@@ -270,7 +300,7 @@ def pack(source, day, night=None):
         name = mode + ext
         files[name] = data
         wall[mode] = dict(image=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
-    item.update(api=2, wallpaper=wall)
+    item["wallpaper"] = wall
     check(value_count(item) <= 4096, "theme value count")
     raw = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode()
     check(len(raw) <= 32768, "theme.json")
@@ -287,7 +317,7 @@ if __name__ == "__main__":
         check(len(sys.argv) in (4, 5), "--pack theme.json day.jpg [night.jpg]")
         pack(*map(Path, sys.argv[2:]))
     else:
-        for version, name in [(1, "catalog.json"), (2, "catalog-v2.json")]:
+        for version, name in [(1, "catalog.json"), (2, "catalog-v2.json"), (3, "catalog-v3.json")]:
             output = ROOT / name
             contents = build(version)
             if "--check" in sys.argv:

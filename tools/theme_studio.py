@@ -16,6 +16,7 @@ from pathlib import Path
 from theme_catalog import ROOT, check, unique, validate, value_count
 
 UI = Path(__file__).with_name("theme_editor")
+THEME_API = 3
 THEMES = Path(sys._MEIPASS) / "themes" if getattr(sys, "frozen", False) else ROOT
 PREFIX = "hypercar://theme/v1/"
 IMAGE_LIMIT = 4 << 20
@@ -36,13 +37,14 @@ def digest(data):
 
 def templates():
     return [json.loads(p.read_bytes()) for folder in ("builtin/desktops", "community")
-            for p in sorted((THEMES / folder).glob("*.json"))]
+            for p in sorted((THEMES / f"v{THEME_API}" / folder).glob("*.json"))]
 
 
 def export_theme(theme, images, kind):
     check(theme["id"] not in {t["id"] for t in templates()}, "ID 已被商店占用，请生成新 ID")
     check(kind in ("json", "link", "package"), "format")
     validate(theme)
+    theme = dict(theme, api=THEME_API)
     files = {}
     if images:
         check(kind == "package" and {"day"} <= images.keys() <= {"day", "night"}, "带图主题请导出主题包")
@@ -53,7 +55,7 @@ def export_theme(theme, images, kind):
             name = mode + ".jpg"
             files[name] = data
             wall[mode] = dict(image=name, bytes=len(data), sha256=digest(data))
-        theme = dict(theme, api=2, wallpaper=wall)
+        theme = dict(theme, wallpaper=wall)
     raw = encode(theme)
     check(len(raw) <= 32768 and value_count(theme) <= 4096, "主题超过 32 KiB 或 4096 个值")
     if kind == "json":
@@ -87,7 +89,7 @@ def import_theme(raw):
             raw = read("theme.json", 32768)
             theme = json.loads(raw.decode(), object_pairs_hook=unique)
             wall = theme.pop("wallpaper")
-            check(theme["api"] == 2 and {"day"} <= wall.keys() <= {"day", "night"}, "wallpaper")
+            check(theme["api"] in (2, 3) and {"day"} <= wall.keys() <= {"day", "night"}, "wallpaper")
             used = {"theme.json"}
             for mode, ref in wall.items():
                 name = ref["image"]
@@ -97,7 +99,8 @@ def import_theme(raw):
                 used.add(name)
                 images[mode] = b64(data)
             check(used == set(names), "ZIP 清单")
-            theme["api"] = 2 if "materials" in theme or "sideDock" in theme else 1
+            if theme["api"] != 3:
+                theme["api"] = 2 if "materials" in theme or "sideDock" in theme else 1
     else:
         if raw.startswith(PREFIX.encode()):
             check(len(raw) <= 45000, "链接长度")
@@ -172,7 +175,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in assets:
             return self.send_error(404)
         name, mime = assets[self.path]
-        self.reply((UI / name).read_bytes(), mime)
+        content = (UI / name).read_bytes()
+        if name == "index.html":
+            content = content.replace(b"{{theme_api}}", str(THEME_API).encode("ascii"))
+        self.reply(content, mime)
 
     def do_POST(self):
         host = f"127.0.0.1:{self.server.server_port}"

@@ -66,8 +66,8 @@ internal object KnownWifiWaitCopy {
         (sessionStartCount - roundBaseline).coerceAtLeast(0)
 
     fun missingEndpointProgress(waitedSeconds: Long, acl: String, active: Boolean, starts: Int): String = when {
-        active -> "SESSION: 蓝牙 iAP2 会话进行中，未收到 0x5703/0x4301，已等 ${waitedSeconds}s，请在车机上点一次「Apple CarPlay/手机」"
-        starts > 0 -> "SESSION: 本轮 iAP2 已启动 ${starts} 次，当前会话已结束，未收到 0x5703/0x4301，继续等待重连（${waitedSeconds}s，$acl）"
+        active -> "SESSION: 蓝牙 iAP2 会话进行中，尚无可用的 0x5703/0x4301，已等 ${waitedSeconds}s，请在车机上点一次「Apple CarPlay/手机」"
+        starts > 0 -> "SESSION: 本轮 iAP2 已启动 ${starts} 次，当前会话已结束，尚无可用的 0x5703/0x4301，继续等待重连（${waitedSeconds}s，$acl）"
         else -> "SESSION: 等待 iAP2 会话 ${waitedSeconds}s（$acl），请确认「Apple CarPlay」已为该设备启用，继续保持监听"
     }
 

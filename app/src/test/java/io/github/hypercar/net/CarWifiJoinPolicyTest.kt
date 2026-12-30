@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWifiJoinPolicyTest {
+    @Test fun unsupportedCredentialsReportOnlyTheReasonAndKeepTheExistingLimits() {
+        for (size in listOf(7, 64)) {
+            val password = "a".repeat(size)
+            assertNull(CarWifiJoinPolicy.security(2, password))
+            assertEquals("unsupported_passphrase_length", CarWifiJoinPolicy.rejectionReason(2, password))
+        }
+        for (size in listOf(8, 63)) {
+            assertEquals(CarWifiJoinPolicy.Security.WPA2, CarWifiJoinPolicy.security(2, "a".repeat(size)))
+        }
+        assertEquals("missing_passphrase", CarWifiJoinPolicy.rejectionReason(2, ""))
+        assertEquals("unsupported_security", CarWifiJoinPolicy.rejectionReason(1, ""))
+        assertEquals("unsupported_by_device", CarWifiJoinPolicy.rejectionReason(4, "valid-pass"))
+    }
+
     @Test fun secondaryStationNeedsEvidenceThatTheShellPickerHasNotSelectedAnAp() {
         val unaided = WifiJoinDiagnostics.StationProgress.UNKNOWN
         assertFalse(CarWifiJoinPolicy.canReleaseDirectedRequest(unaided, shellArmed = false, awaitingChoice = false))

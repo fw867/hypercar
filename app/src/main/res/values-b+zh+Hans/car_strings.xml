@@ -28,6 +28,7 @@
     <string name="car_duration_minutes">%1$d分钟</string>
     <string name="car_resize_cards">左右拖动调整卡片大小，双击恢复默认布局</string>
     <string name="car_switch_music_source">切换音乐来源</string>
+    <string name="car_switch_projected_app">切换投屏应用</string>
     <string name="car_open_in_music_card">在音乐卡片中打开</string>
     <string name="car_expand_projected_app">放大投屏应用</string>
     <string name="car_map_fullscreen">全屏地图</string>
@@ -288,6 +289,11 @@
     <string name="theme_preview_night">暗夜预览</string>
     <string name="theme_save_selection">选用主题</string>
     <string name="theme_selected_name">已选 · %1$s</string>
+    <string name="theme_legacy">旧版格式</string>
+    <string name="theme_legacy_update">本地是旧版格式，当前预览为新版。下载后需重新选用，下次连接生效。</string>
+    <string name="theme_legacy_hint">此主题使用旧版格式。请下载新版，或用新版主题编辑器重新导出。</string>
+    <string name="theme_legacy_export">此文件仅供迁移。请用新版主题编辑器打开并重新导出后再导入或分享。若主题带有壁纸，原图会随文件一起导出。</string>
+    <string name="theme_legacy_fallback">原主题格式已过期，已切换到「经典 · 分栏」。原主题文件已保留。</string>
     <string name="theme_preview_only">以下仅为效果预览，不会更改车机昼夜设置。</string>
     <string name="theme_layout_stock">收起音乐卡片或应用窗口，可以看到更多地图区域。</string>
     <string name="theme_layout_fixed">此主题的卡片始终展开。</string>

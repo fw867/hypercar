@@ -9807,7 +9807,7 @@ object HyperCarRepo {
                                 }
                                 log(
                                     "SESSION: 等待本轮车机邀请/0x4301，已等 ${waited}s；" +
-                                        "蓝牙会话次数=${coordinator.sessionStartCount} 已收Wi-Fi凭据=${seen?.ssid != null}，保持广播与监听",
+                                        "蓝牙会话次数=${coordinator.sessionStartCount} 当前候选含热点名称=${!seen?.ssid.isNullOrBlank()}，保持广播与监听",
                                 )
                             }
                         } else if (seen == null) {

@@ -2,11 +2,15 @@
 
 主题是 UTF-8 JSON 文件。只改主题即可重新排列组件、切换材质、指定昼夜颜色。HyperCar 负责建屏、触摸、媒体会话、地图取图、HUD 和权限管理。主题没有执行代码、联网、读取文件或申请权限的能力。
 
-所有主题都使用同一套沉浸式桌面。内置的[经典 · 分栏](builtin/desktops/classic_split.json)让常驻地图和音乐卡并排显示，Dock 跟随驾驶侧和车机布局。音乐卡默认占安全区宽度的四分之一，双击分隔条复位。这个内置布局由保留 ID 选择，第三方主题请使用下文的 `widgets` 定义自己的布局。
+所有主题都使用同一套沉浸式桌面。内置的[经典 · 分栏](v3/builtin/desktops/classic_split.json)让常驻地图和音乐卡并排显示，Dock 跟随驾驶侧和车机布局。音乐卡默认占安全区宽度的四分之一，双击分隔条复位。这个内置布局由保留 ID 选择，第三方主题请使用下文的 `widgets` 定义自己的布局。
 
-升级时优先保留已选主题或样式。没有选过主题或样式的用户，如果旧版选了经典布局，或旧版没有布局开关且存有有效分栏比例，会自动使用「经典 · 分栏」。已选沉浸式的用户和新安装用户保持原来的默认桌面。切换主题时保留分栏比例和个人壁纸。
+新版使用 **API 3**。主题名称里的 V2 和作者维护的 `version` 都是作品版本，与格式编号分开。内置主题随 App 升级，按原 ID 保留选择。导入 API 1 或 2 的第三方主题时，手机会提示更新。已选的旧格式第三方主题会自动回退到新版「经典 · 分栏」，手机提示一次，保留已安装文件、个人壁纸和分栏比例。新版编辑器打开旧文件或恢复旧草稿时会为副本生成新 ID，保留署名。核对预览后再导出即可与手机中的旧文件共存。商店作品可直接下载同 ID 的新版。
+
+没有选过主题或样式的用户，如果旧版选了经典布局，或旧版没有布局开关且存有有效分栏比例，会自动使用「经典 · 分栏」。已选沉浸式的用户和新安装用户保持原来的默认桌面。切换主题时保留分栏比例和个人壁纸。
 
 ## 用图形编辑器制作主题
+
+使用本文中的新版字段前，请确认编辑器导出的 JSON 中 `api` 为 3。也可在项目根目录运行 `python tools/theme_studio.py` 使用当前源码。
 
 打开[在线主题编辑器](https://hypercar.cc/editor.html?lang=zh-Hans)，即可在浏览器中调整布局、预览并导出主题包。网页版草稿保存在当前浏览器中，清除网站数据前请先导出。
 
@@ -31,16 +35,18 @@ Windows 双击 `HyperCar-Theme-Studio.exe`，编辑器使用 WebView2 在独立�
 开发者可用 `python -m unittest discover -s tools -p test_theme_studio.py` 测试文件交换。Windows 安装 PyInstaller 6 后，在项目根目录打包单文件版。
 
 ```powershell
-python -m PyInstaller --onefile --windowed --icon "$PWD/tools/theme_editor/studio.ico" --name HyperCar-Theme-Studio --distpath release --specpath release --workpath release/build --add-data "$PWD/tools/theme_editor:theme_editor" --add-data "$PWD/themes/builtin/desktops:themes/builtin/desktops" --add-data "$PWD/themes/community:themes/community" "$PWD/tools/theme_studio.py"
+python -m PyInstaller --onefile --windowed --icon "$PWD/tools/theme_editor/studio.ico" --name HyperCar-Theme-Studio --distpath release --specpath release --workpath release/build --add-data "$PWD/tools/theme_editor:theme_editor" --add-data "$PWD/themes/v3:themes/v3" "$PWD/tools/theme_studio.py"
 ```
 
 ## 在手机间分享
 
-在「设置 → 车机界面 → 主题商店」打开已安装主题的详情，点右上角分享。可以分享二维码、复制或发送链接、导出带完整性校验的 `.hctheme` 文件，也可以导出便于修改的原始 JSON。若详情页正在预览新版，先点「查看已安装版本」即可分享或选用本地版本。
+在「设置 → 车机界面 → 主题商店」打开已安装主题的详情，点右上角分享。可以分享二维码、复制或发送链接、导出带完整性校验的 `.hctheme` 文件，也可以导出便于修改的原始 JSON。若详情页正在预览新版，先点「查看已安装版本」即可分享本地版本。
+
+API 1 和 2 的旧主题仅可导出迁移文件。普通主题导出 JSON，含图片壁纸的主题导出保留原图的 `.hctheme`。请用顶部标有「API 3」的编辑器打开并重新导出，再导入手机或分享。
 
 接收方点商店右上角的导入图标，选择主题文件、JSON、二维码图片或粘贴完整的 `hypercar://theme/v1/…` 链接。校验通过后先看昼夜预览，再点「导入到本地」。需要启用时重新打开详情并选用，下次连接生效。二维码太密时可直接传原图，超过单码容量时请用文件或链接。导入不需要相机权限。
 
-分享内容公开可读，无需密码。纯 JSON 主题的 `.hctheme` 和二维码中保存同一条链接。链接由固定前缀、原始 JSON 的 SHA-256 小写十六进制摘要、`/` 和 zlib 压缩后的无填充 Base64URL 组成。摘要用于检查传输完整性。所有入口都会校验主题格式、字段和布局范围，不验证作者身份。普通 JSON 可以直接导入，无需签名。
+分享内容公开可读，无需密码。纯 JSON 主题的 `.hctheme` 和二维码中保存同一条链接。链接中的 `v1` 表示分享协议版本，与主题格式编号无关。链接由固定前缀、原始 JSON 的 SHA-256 小写十六进制摘要、`/` 和 zlib 压缩后的无填充 Base64URL 组成。摘要用于检查传输完整性。所有入口都会校验主题格式、字段和布局范围，不验证作者身份。普通 JSON 可以直接导入，无需签名。
 
 ### 将壁纸和主题一起分享
 
@@ -54,7 +60,7 @@ python -m PyInstaller --onefile --windowed --icon "$PWD/tools/theme_editor/studi
 python tools/theme_catalog.py --pack mytheme.json day.webp night.jpg
 ```
 
-生成的 `mytheme.hctheme` 是无注释 ZIP。根目录仅放 `theme.json` 和它引用的一至两张图片。工具会自动写入 `api: 2`，并把原有壁纸替换为 `wallpaper.day`、`wallpaper.night` 的图片描述，每项包含 `image` 文件名、`bytes` 字节数和 `sha256` 小写十六进制摘要。文件名只允许英文字母、数字、短横线及下划线，扩展名为小写 jpg、jpeg、webp 或 png。每张图最多 4 MiB、单边不超过 8192 像素、总计不超过 3200 万像素，仅支持静态图。导入时校验文件清单、大小、摘要和实际解码结果。在线目录只收录自包含 JSON，带图包可离线分发。
+生成的 `mytheme.hctheme` 是无注释 ZIP。根目录仅放 `theme.json` 和它引用的一至两张图片。工具会自动写入 `api: 3`，并把原有壁纸替换为 `wallpaper.day`、`wallpaper.night` 的图片描述，每项包含 `image` 文件名、`bytes` 字节数和 `sha256` 小写十六进制摘要。文件名只允许英文字母、数字、短横线及下划线，扩展名为小写 jpg、jpeg、webp 或 png。每张图最多 4 MiB、单边不超过 8192 像素、总计不超过 3200 万像素，仅支持静态图。导入时校验文件清单、大小、摘要和实际解码结果。在线目录只收录自包含 JSON，带图包可离线分发。
 
 单个主题 JSON 最大 32 KiB，最多 4096 个值（含对象和数组本身）。在线目录中的每份预览也单独检查值数量。二维码图片最大 8 MiB，手机选择的壁纸原图最大 16 MiB。两者和包内壁纸共用上面的静态格式与像素限制，PNG 和 WebP 分块不超过 8192 个，解码后长边最多 2048 像素。商店列表和详情的壁纸缩略图长边分别最多 256 和 480 像素。
 
@@ -62,24 +68,24 @@ python tools/theme_catalog.py --pack mytheme.json day.webp night.jpg
 
 ## 从示例开始
 
-1. 复制 [海岸线](community/coast.json) 到 `themes/community/<id>.json`。横向 Dock 和三天天气可参考 [极光 · 旅途](builtin/desktops/aurora.json)，矢量车模、车速和指南针可参考 [光轨 · GT](builtin/desktops/gt.json)。
+1. 复制 [海岸线](v3/community/coast.json) 到 `themes/v3/community/<id>.json`。横向 Dock 和三天天气可参考 [极光 · 旅途](v3/builtin/desktops/aurora.json)，矢量车模、车速和指南针可参考 [光轨 · GT](v3/builtin/desktops/gt.json)。
 2. 修改 `id`、作者、简介和布局。首次发布用 `version: 1`。后续保留文件名及 id，每次更新递增版本。不要占用内置主题的 id。
 3. 在仓库根目录执行以下命令。生成器只依赖 Python 3 标准库。目录校验按文件原始字节计算，使用 UTF-8 无 BOM、LF 换行。
 
 ```powershell
 python tools/theme_catalog.py
 python tools/theme_catalog.py --check
-.\gradlew.bat :app:testReleaseUnitTest --tests "*DesktopPackTest"
+.\gradlew.bat :app:testReleaseUnitTest --tests "*ThemeV3Test"
 ```
 
-4. PR 一并提交主题 JSON 和有变动的 [旧版目录](catalog.json)、[新版目录](catalog-v2.json)，说明测试过的屏幕比例、亮暗主题及已知限制。不要修改 APK 版本号。可附不含住址、联系人或真实路线的预览图。
-5. 本地真机预览可以临时将社区文件复制进 `themes/builtin/desktops/` 后打包，测试完成移除副本，再执行目录校验。PR 只保留社区原件。
+4. PR 一并提交主题 JSON 和有变动的 [新版目录](catalog-v3.json)，说明测试过的屏幕比例、亮暗主题及已知限制。不要修改 APK 版本号。可附不含住址、联系人或真实路线的预览图。
+5. 本地真机预览可以临时将社区文件复制进 `themes/v3/builtin/desktops/` 后打包，测试完成移除副本，再执行目录校验。PR 只保留社区原件。
 
 ## 最小自定义桌面
 
 ```json
 {
-  "api": 1,
+  "api": 3,
   "id": "harbor",
   "name": "港湾",
   "version": 1,
@@ -100,11 +106,11 @@ python tools/theme_catalog.py --check
 }
 ```
 
-## API 1
+## API 3
 
 | 字段 | 约束和用途 |
 | --- | --- |
-| `api`、`version` | 均为整数。基础主题用 API 1，含自定义材质、壁纸或独立侧栏的主题用 API 2。主题版本范围 1 到 999999 |
+| `api`、`version` | 均为整数。新主题统一用 API 3。主题版本范围 1 到 999999 |
 | `id` | 唯一且与文件名一致，匹配 `[a-z][a-z0-9_-]{0,39}` |
 | `name`、`author`、`description` | 必填，分别最多 32、48、180 个 UTF-16 单元，单行纯文本 |
 | `style` | 必填基础风格，`liquid`、`crystal`、`minimal` |
@@ -139,7 +145,7 @@ python tools/theme_catalog.py --check
 
 在编辑器「添加组件」中选择「侧栏 Dock」，可拖动、缩放或输入位置和尺寸。X、Y 分别控制左、上边距，下边距由 Y 和高度决定。新侧栏复制首页 Dock 的外观，可复用或新建材质。点「返回首页布局」继续编辑首页。
 
-在有 `widgets` 的主题中使用 API 2 根字段 `sideDock`，例如下面的片段。仅当首页已有竖屏布局时才可填写 `portraitBox`。旧版客户端不识别此字段，需要兼容时可移除侧栏后重新导出。
+在有 `widgets` 的主题中使用根字段 `sideDock`，例如下面的片段。仅当首页已有竖屏布局时才可填写 `portraitBox`。
 
 ```json
 {
@@ -163,12 +169,28 @@ python tools/theme_catalog.py --check
 | `sideDock` | `gap`、`alignment` | 右侧留白 0–96 dp，默认 0。按钮组支持靠上 `start`、居中 `center`、靠下 `end` 和均匀分布 `evenly`。均匀分布时忽略固定间距 |
 | 两个 Dock 各自设置 | `buttonSize`、`iconSpacing` | 按钮不能超出栏的短边。图标间距 0–36 dp，默认横向 10、纵向 0 |
 | 两个 Dock 各自设置 | `iconFrame`、`iconRadius`、`iconFit` | 玻璃外框默认开启，圆角 0–36 dp。图标默认裁剪铺满 `crop`，也可完整显示 `fit` |
-| 首页横排 `widgets.dock` | `statusWidth` | 状态区宽度 0–320 dp，0 表示自动。空间不足时可滚动，末尾的更多或主页按钮保持可见 |
+| 首页横排 `widgets.dock` | `statusWidth` | 状态区最小宽度 0–320 dp，0 表示自动。内容较宽时自动扩展。空间不足时可滚动，末尾的更多或主页按钮保持可见 |
 | 独立封面 `widgets.music` | `coverSize`、`contentAlign`、`contentVertical` | 封面尺寸 0–160 dp，0 表示自适应。图文可选 `start` 或 `center`。空间不足时封面与文字并排，可选 `top`、`center` 或 `bottom` |
+| 首页横排 `widgets.dock` | `dividerSpacing`、`dividerHeight`、`horizontalPadding` | 分隔线单侧留白 0–24 dp，默认 8。线高 0–64 dp，默认 30，设为 0 隐藏线条。Dock 左右内边距 0–24 dp，默认 12 |
+| 音乐卡 `widgets.music` | `coverPosition`、`textAlign` | 独立封面需根字段 `insetCover: true`。封面默认 `auto`，可选 `left` 固定靠左并为加载中的封面占位。文字默认 `auto` 跟随图文，也可单独设 `start` 或 `center`。收藏键在文字区外 |
+| 音乐卡 `widgets.music` | `trackLayout`、`lyricsHeader` | 默认 `title_artist` 显示歌名和歌手。`title_lyrics` 在「歌名 · 歌手」下方显示当前歌词，`lyrics_title` 交换顺序。暂停、间奏、无有效歌词时恢复默认两行。开启 `lyricsHeader` 可在逐句歌词顶部显示歌曲信息，歌词区低于 112 dp 时自动省略 |
 
-旧版客户端会拒绝未知字段。需要兼容旧版时，先移除新增字段。设置页从侧栏提取静态底色和描边，背景过于透明或文字对比度不足时使用系统配色。
+### 二级页面与音乐卡预览
 
-参考 [星轨 · GT 竖屏](builtin/desktops/gt_vertical.json)。在同一个组件内用 `box` 表示横屏布局，用 `portraitBox` 表示竖屏布局。车机安全区高度大于宽度时自动采用竖屏布局，按 540×960 dp 设计基准计算组件密度。手机预览使用示例车速和航向，车机只展示实时读数。
+参考[静息流光 V2](v3/community/titan_flow_hyperos.json)。在主题根部添加 `page` 时必须同时定义 `sideDock`。编辑器选中侧栏后可以配置二级页面，手机主题详情可切换首页、歌词和设置预览。预览使用示例数据，不会操作播放器。
+
+```json
+"page": {
+  "followSideDock": true,
+  "marginRight": 8,
+  "material": "custom2"
+}
+```
+
+- 左侧从侧栏右边缘加 `gap` 开始。`followSideDock` 默认开启，上下边缘跟随侧栏。关闭后可分别设置 `marginTop`、`marginBottom`。三个边距均为 0–150 的整数，默认 0，上下按安全区高度的千分比计算，右边距按宽度计算。空间不足 240×200 dp 时取消额外留白。
+- `material` 引用已定义的材质，省略时沿用侧栏。设置、全部应用和关于页共用静态材质与主题强调色，保留渐变、高光和内发光，停用大面积动画、模糊、折射、纹理和阴影。全屏投影、导航及触摸区域沿用原尺寸。省略 `page` 时沿用标准页面布局。
+
+参考 [星轨 · GT 竖屏](v3/builtin/desktops/gt_vertical.json)。在同一个组件内用 `box` 表示横屏布局，用 `portraitBox` 表示竖屏布局。车机安全区高度大于宽度时自动采用竖屏布局，按 540×960 dp 设计基准计算组件密度。手机预览使用示例车速和航向，车机只展示实时读数。
 
 ```json
 "map": {"box": [0, 0, 615, 1000], "portraitBox": [16, 196, 968, 433], "radius": 18}
@@ -178,7 +200,7 @@ python tools/theme_catalog.py --check
 
 地图、应用原始画面和全幅专辑封面使用圆角与描边，保留原画面与宿主的文字对比度处理。要突出音乐组件的材质请使用 `insetCover: true`。无效字段、未知组件、越界或错误类型均会被拒绝。
 
-## 自定义材质与壁纸（API 2）
+## 自定义材质与壁纸（API 3）
 
 主题纯色和渐变填充遵循作者设定的颜色和透明度，不再额外叠加昼夜遮罩。如需与地图底色衔接，可将填充设为完全不透明并直接使用目标色。个人壁纸、图片壁纸及内置背景仍保留昼夜遮罩。
 
@@ -186,7 +208,7 @@ python tools/theme_catalog.py --check
 
 材质的 `motion: "sweep"` 沿面板长边移动，横栏从左到右，竖栏从上到下。同一材质可用于两个方向。`sweepWidth` 为长边的百分比，取 5–100 的整数，默认 38。`sweepIntensity` 为 0–1 的峰值透明度，默认 0.13。
 
-将根字段 `api` 设为 2，定义 `materials` 或 `wallpaper`，完整示例见[潮汐 · 琉璃](builtin/desktops/lagoon.json)。组件通过 `"material":"ice"` 引用同名材质。允许在组件上单独覆盖圆角，不与 `finish`、`border`、`day`、`night`、`opacity` 混用。每个主题最多 16 种材质，名称以英文字母开头，长度不超过 40，可用字母、数字、短横线和下划线，每种至少被引用一次。
+将根字段 `api` 设为 3，定义 `materials` 或 `wallpaper`，完整示例见[潮汐 · 琉璃](v3/builtin/desktops/lagoon.json)。组件通过 `"material":"ice"` 引用同名材质。允许在组件上单独覆盖圆角，不与 `finish`、`border`、`day`、`night`、`opacity` 混用。每个主题最多 16 种材质，名称以英文字母开头，长度不超过 40，可用字母、数字、短横线和下划线，每种至少被引用一次。
 
 ```json
 {
@@ -299,6 +321,6 @@ python tools/theme_catalog.py --check
 
 ## 分发与生效
 
-手机「设置 → 车机界面 → 主题商店」打开时请求 main 分支的 `themes/catalog-v2.json`，若返回 404 则回退旧目录 `themes/catalog.json`。旧目录仅包含 API 1 主题。也可手动刷新。预览由目录中的主题参数与模拟数据绘制，实际内容随设备宽高比和数据来源变化。GitHub 原始文件缓存可能延迟可见时间。
+手机「设置 → 车机界面 → 主题商店」打开时请求 main 分支的 `themes/catalog-v3.json`，仅收录 `themes/v3/` 中的 API 3 文件。旧客户端继续使用 `catalog.json` 和 `catalog-v2.json` 以及原目录文件，提交新主题时请勿改动旧目录。也可手动刷新。预览由目录中的主题参数与模拟数据绘制，实际内容随设备宽高比和数据来源变化。GitHub 原始文件缓存可能延迟可见时间。
 
 下载只读取同一仓库下固定路径的 JSON。每个文件最多 32 KiB，目录最多 512 KiB、128 项。App 核对字节数、SHA-256 和预览内容后才保存。校验失败或离线时仍可使用已安装主题。下载或更新后点「保存」选定，下一次投屏连接才读取所选版本。仅更新目录或下载文件不会更换当前选择。昼夜信号、媒体进度和导航继续实时更新。

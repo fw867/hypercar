@@ -33,6 +33,14 @@ import org.json.JSONArray
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
+internal fun NowPlaying.songLabel() = if (artist.isBlank()) title else "$title · $artist"
+
+internal fun CoverLayout.trackLines(title: String, artist: String, lyric: MusicLyric?, music: NowPlaying): Pair<String, String> {
+    if (!wantsLyrics || lyric == null || lyric.interlude || music.title.isBlank()) return title to artist
+    val line = lyric.forPlayer(music)?.takeIf { it.isNotBlank() } ?: return title to artist
+    return if (trackLayout == "lyrics_title") line to music.songLabel() else music.songLabel() to line
+}
+
 /** Only the trusted host can access a player. Reject pending artwork and retired lyric revisions. */
 internal class DesktopMedia(val track: NowPlaying) {
     val cover get() = track.albumArt?.takeUnless { it.isRecycled || track.artworkPending }

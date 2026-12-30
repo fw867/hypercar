@@ -275,7 +275,9 @@ private fun CarHomeContent(
     val projectionInteractive = projection?.allowsInteraction(limits) == true &&
         (!projectionInMusicCard || !limits.musicLists)
     val restrictedVideo = projectedApp?.let { limits.restrictsVideo(it.packageName, projectionInMusicCard) } == true
-    var musicPicker by remember(receiver.session) { mutableStateOf(destination == CarUiDestination.MUSIC) }
+    var musicPicker by remember(receiver.session) {
+        mutableStateOf(destination == CarUiDestination.MUSIC && !limits.musicLists)
+    }
     val menuOpen = apps || settings || about
     val homePage = !menuOpen && destination == null
     val expandedPane = projection != null && !projectionInMusicCard && homePage
@@ -431,7 +433,7 @@ private fun CarHomeContent(
         selection = expanded
     }
     fun openMusicPicker() {
-        if (limits.musicLists) return
+        if (!currentHome() || limits.musicLists || CarReceiverUi.state.value.limits.musicLists) return
         appCatalogRefresh++
         musicPicker = true
     }
@@ -494,6 +496,7 @@ private fun CarHomeContent(
         about = false
     }
     LaunchedEffect(limits) {
+        if (limits.musicLists) musicPicker = false
         if (limits.blockMapApp) MapController.cancelMapGesture()
         io.github.hypercar.session.HyperCarRepo.log("CARUI: limitedUI applied enabled=${limits.enabled} elements=${limits.elements}")
     }
@@ -519,7 +522,7 @@ private fun CarHomeContent(
             leaveVideoForMusic()
         }
         selectProjection(null)
-        musicPicker = request.value == CarUiDestination.MUSIC
+        musicPicker = request.value == CarUiDestination.MUSIC && !CarReceiverUi.state.value.limits.musicLists
         io.github.hypercar.session.HyperCarRepo.log("CARUI: receiver destination=${request.value}")
     }
     LaunchedEffect(receiver.focus, receiver.route, host) {
@@ -578,11 +581,11 @@ private fun CarHomeContent(
       val dockOuterMargin = 10.dp
       val dockBottomMargin = 8.dp
       val appearance = dashboard?.look(slot)
-      val compact = dashboard != null && dashboard[slot].height < 328 * density.density
+      val compact = dashboard != null && MusicCardSpace.compact(dashboard[slot].height / density.density)
       val pane: @Composable (Modifier) -> Unit = { modifier ->
           // A reused home can serve a new receiver. Only the video guard pins the original session.
           MusicCard(receiver.session, music, musicCardApps, displayedPackage, musicLabel, musicIcon,
-              modifier, musicPicker, ::openMusicPicker,
+              modifier, musicPicker, { if (ownsMusicCard()) openMusicPicker() },
               onClosePicker = { musicPicker = false }, limits = limits,
               appearance = appearance,
               compact = compact,
@@ -668,7 +671,7 @@ private fun CarHomeContent(
         CompositionLocalProvider(LocalDockButtonSize provides (dockLook?.buttonSize ?: 60).dp,
             LocalDockOptions provides options) {
             DockItems(bottomDock,
-                dockSurface.padding(horizontal = if (bottomDock) 12.dp else 0.dp, vertical = if (bottomDock) 0.dp else 10.dp),
+                dockSurface.padding(horizontal = if (bottomDock) options.horizontalPadding.dp else 0.dp, vertical = if (bottomDock) 0.dp else 10.dp),
                 placement = options.alignment,
                 evenlySpaced = distributeRail,
             ) { flexibleSpace ->
@@ -680,7 +683,7 @@ private fun CarHomeContent(
                         CarDockStatus(horizontal = false)
                     }
                 } else if (bottomDock && options.statusWidth > 0) {
-                    Row(Modifier.width(options.statusWidth.dp).horizontalScroll(rememberScrollState()),
+                    Row(Modifier.widthIn(min = options.statusWidth.dp),
                         verticalAlignment = Alignment.CenterVertically) { CarDockStatus(horizontal = true) }
                 } else CarDockStatus(horizontal = bottomDock)
                 DockHairlineDivider(horizontal = bottomDock)
@@ -847,7 +850,8 @@ private fun CarHomeContent(
             val appMargin = if (expandedPane && projectingWeChat) 0.dp else 22.dp
             val dockInset = DockSideWidth + dockOuterMargin + if (expandedPane && projectingWeChat) 0.dp else 14.dp
             val pageFrame = if (sidebar != null) {
-                Modifier.inSlot(sidebar.page)
+                val menu = menuOpen && !limits.nonMusicLists && destination == null
+                Modifier.inSlot(if (menu) sidebar.menu else sidebar.page)
             } else if (dashboard != null) Modifier.fillMaxSize() else Modifier.fillMaxSize().absolutePadding(
                 left = if (bottomDock || dockOnRight) appMargin else dockInset,
                 right = if (!bottomDock && dockOnRight) dockInset else appMargin,
@@ -867,15 +871,21 @@ private fun CarHomeContent(
                     val candidates = remember(musicApps, videoApps, customApps) {
                         musicCardCandidates(musicApps, videoApps, customApps)
                     }
-                    CompositionLocalProvider(LocalSettingsDock provides sidebar?.appearance) {
+                    CompositionLocalProvider(LocalSettingsDock provides sidebar?.appearance,
+                        LocalMenuLook provides sidebar?.menuLook) {
                         CarSettingsPage(Modifier.weight(1f), !limits.musicLists, musicApps, candidates) { settings = false }
                     }
                 } else if (about && !limits.nonMusicLists) {
-                    CarAboutPage(Modifier.weight(1f)) { about = false }
+                    CompositionLocalProvider(LocalMenuLook provides sidebar?.menuLook) {
+                        CarAboutPage(Modifier.weight(1f)) { about = false }
+                    }
                 } else if (apps && !limits.nonMusicLists) {
-                    AppsPage(Modifier.weight(1f), mediaApps,
-                        onSettings = { settings = true }, onAbout = { about = true },
-                        onMapSelected = { apps = false }, onMediaSelected = { openMediaApp(it) })
+                    CompositionLocalProvider(LocalMenuLook provides sidebar?.menuLook) {
+                        AppsPage(Modifier.weight(1f), mediaApps,
+                            onSettings = { settings = true }, onAbout = { about = true },
+                            onMapSelected = { apps = false }, onMediaSelected = { openMediaApp(it) })
+                    }
+
                 } else if (expandedPane) {
                     key(projection) {
                         ProjectedMediaPanel(
@@ -997,6 +1007,7 @@ private fun CarDockStatus(horizontal: Boolean) {
 
 @Composable
 private fun DockHairlineDivider(horizontal: Boolean) {
+    val options = LocalDockOptions.current
     val dark = CarDark
     val mid = if (dark) Color.White.copy(alpha = 0.22f) else Color(0xFF1E3A5F).copy(alpha = 0.18f)
     val brush = remember(dark, horizontal) {
@@ -1005,7 +1016,7 @@ private fun DockHairlineDivider(horizontal: Boolean) {
     }
     Box(
         modifier = if (horizontal) {
-            Modifier.padding(horizontal = 8.dp).width(1.dp).height(30.dp).background(brush)
+            Modifier.padding(horizontal = options.dividerSpacing.dp).width(1.dp).height(options.dividerHeight.dp).background(brush)
         } else {
             Modifier.padding(vertical = 7.dp).width(44.dp).height(1.dp).background(brush)
         },
@@ -1459,6 +1470,79 @@ private fun MusicCardLyrics(lyric: MusicLyric?, playing: Boolean, ink: Color) {
     }
 }
 
+internal enum class ProjectedCardToolbar(val insetDp: Int) {
+    NONE(0), INLINE(44), FLOATING(0);
+
+    companion object {
+        fun forApp(pkg: String, automatic: Boolean) = when {
+            automatic -> NONE
+            ShortVideoApps.isSupported(pkg) -> FLOATING
+            else -> INLINE
+        }
+    }
+}
+
+@Composable
+internal fun ProjectedCardFrame(
+    owner: Any,
+    app: MusicApps.Entry,
+    automatic: Boolean,
+    limits: UiLimits,
+    picker: Boolean,
+    pickerButton: FocusRequester,
+    onOpenPicker: () -> Unit,
+    onExpand: (() -> Unit)?,
+    onClose: () -> Unit,
+    content: @Composable (hideVideo: Boolean) -> Unit,
+) = key(owner) {
+    // Retire in-flight toolbar gestures with the old texture, even on a same-app reconnect.
+    val toolbar = ProjectedCardToolbar.forApp(app.packageName, automatic)
+    val floating = toolbar == ProjectedCardToolbar.FLOATING
+    val hideVideo = limits.restrictsVideo(app.packageName, inMusicCard = true)
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        // The texture and its inverse input mapping must see the same full card, even
+        // while limitedUI obscures the video and retains the audio surface.
+        Box(Modifier.fillMaxSize().padding(top = toolbar.insetDp.dp)) { content(hideVideo) }
+        if (toolbar == ProjectedCardToolbar.NONE) return@Box
+        if (floating) {
+            val shade = remember {
+                Brush.verticalGradient(0f to Color(0xC4000000), .42f to Color(0x92000000), 1f to Color.Transparent)
+            }
+            Box(Modifier.fillMaxWidth().height(72.dp).background(shade))
+        }
+        Row(Modifier.fillMaxWidth().height(if (floating) 48.dp else toolbar.insetDp.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            // Only the controls participate in hit testing. The unoccupied title
+            // space and the gradient leave the original gesture with the TextureView.
+            Box(Modifier.weight(1f).padding(end = if (floating) 16.dp else 0.dp)) {
+                val switchWidth = if (floating) Modifier.widthIn(min = 48.dp, max = 152.dp) else Modifier.fillMaxWidth()
+                val switchLabel = if (floating) R.string.car_switch_projected_app else R.string.car_switch_music_source
+                Row(
+                    switchWidth.fillMaxHeight().focusRequester(pickerButton)
+                        .clickable(enabled = !limits.musicLists, onClickLabel = carString(switchLabel), onClick = onOpenPicker)
+                        .padding(start = 12.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    app.icon?.let {
+                        Image(it.asImageBitmap(), null, Modifier.size(24.dp).clip(CircleShape))
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(app.label, color = White, fontSize = 13.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    if (!limits.musicLists) Icon(Icons.Rounded.ExpandMore, null, tint = White, modifier = Modifier.size(18.dp))
+                }
+            }
+            if (onExpand != null) IconButton(onClick = onExpand, enabled = !picker && !limits.nonMusicLists && !hideVideo) {
+                Icon(Icons.Rounded.OpenInFull, carString(R.string.car_expand_projected_app), tint = White,
+                    modifier = Modifier.size(20.dp))
+            }
+            IconButton(onClick = onClose) {
+                Icon(Icons.Rounded.Close, carString(R.string.car_close_app_page), tint = White)
+            }
+        }
+    }
+}
+
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun MusicCard(
@@ -1519,38 +1603,12 @@ private fun MusicCard(
     }
     Box(frame) {
       if (projectedApp != null && projection != null) {
-        val hideVideo = limits.restrictsVideo(projectedApp.packageName, true)
-        Column(Modifier.fillMaxSize().background(Color.Black)) {
-            if (!autoProjected) {
-                Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Row(
-                        Modifier.weight(1f).fillMaxHeight().focusRequester(pickerButton)
-                            .clickable(enabled = !limits.musicLists, onClickLabel = carString(R.string.car_switch_music_source),
-                                onClick = onOpenPicker)
-                            .padding(start = 12.dp, end = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        projectedApp.icon?.let {
-                            Image(it.asImageBitmap(), null, Modifier.size(24.dp).clip(CircleShape))
-                            Spacer(Modifier.width(8.dp))
-                        }
-                        Text(projectedApp.label, color = White, fontSize = 13.sp, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                        if (!limits.musicLists) Icon(Icons.Rounded.ExpandMore, null, tint = White, modifier = Modifier.size(18.dp))
-                    }
-                    if (onExpandProjection != null) IconButton(onClick = onExpandProjection, enabled = !picker && !limits.nonMusicLists && !hideVideo) {
-                        Icon(Icons.Rounded.OpenInFull, carString(R.string.car_expand_projected_app), tint = White,
-                            modifier = Modifier.size(20.dp))
-                    }
-                    IconButton(onClick = onCloseProjection) {
-                        Icon(Icons.Rounded.Close, carString(R.string.car_close_app_page), tint = White)
-                    }
-                }
-            }
-            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+        ProjectedCardFrame(projection, projectedApp, autoProjected, limits, picker, pickerButton, onOpenPicker,
+            onExpandProjection, onCloseProjection) { hideVideo ->
+            BoxWithConstraints(Modifier.fillMaxSize()) {
                 // A fresh texture keeps an old-size buffer from flashing when the card is resized.
                 val cardDensity = LocalDensity.current.density
-                key(projection, constraints.maxWidth, constraints.maxHeight, cardDensity) {
+                key(constraints.maxWidth, constraints.maxHeight, cardDensity) {
                     ProjectedMediaPanel(projection, Modifier.fillMaxSize(), interactive = !picker,
                         hideVideo = hideVideo, showClose = autoProjected && hideVideo,
                         musicCardDensity = cardDensity, onClose = onCloseProjection)
@@ -1566,7 +1624,7 @@ private fun MusicCard(
         val sub = if (insetArt) CarMuted else if (dark) White.copy(alpha = .90f) else Color(0xFF39344B)
         val headerInk = if (insetArt) CarInk else if (headerDark) White else Color(0xFF1B1730)
         val trackStyle = trackTextStyle(etched, dark)
-        Column(Modifier.fillMaxSize().padding(if (compact) 8.dp else 18.dp)) {
+        Column(Modifier.fillMaxSize().padding(MusicCardSpace.padding(compact).dp)) {
             Row(
                 Modifier
                     .clip(RoundedCornerShape(12.dp))
@@ -1603,17 +1661,28 @@ private fun MusicCard(
                 ) { expanded = !expanded }
             } else Modifier
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).then(toggle), contentAlignment = Alignment.BottomStart) {
-                if (showLyrics) {
+                val layout = appearance?.coverLayout ?: CoverLayout()
+                val inlineLyrics = layout.wantsLyrics && music.available && !limits.musicLists && !limits.nonMusicLists && !picker
+                val active = if (showLyrics || inlineLyrics) {
                     if (!lyricsHosted) DesktopLyricSubscription(music)
                     val lyric by MusicBridge.lyric.collectAsStateWithLifecycle()
-                    val active = data.line(lyric)
-                    MusicCardLyrics(active, music.playing, ink)
+                    data.line(lyric)
+                } else null
+                if (showLyrics) {
+                    if (layout.showHeader(maxHeight.value) && music.title.isNotBlank()) {
+                        Column(Modifier.fillMaxSize()) {
+                            Text(music.songLabel(), Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                                color = ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                            Box(Modifier.weight(1f)) { MusicCardLyrics(active, music.playing, ink) }
+                        }
+                    } else MusicCardLyrics(active, music.playing, ink)
                 } else {
-                    val layout = appearance?.coverLayout ?: CoverLayout()
-                    val centered = insetArt && layout.horizontal == "center"
+                    val centered = layout.centered(insetArt)
+
                     // Measure the area left by the app header and playback controls.
                     val requested = layout.size.takeIf { it > 0 }?.dp
-                    val inlineCover = appearance != null && maxHeight < 68.dp + (requested ?: 108.dp)
+                    val inlineCover = appearance != null && layout.inline(maxHeight.value)
                     val inlineSide = minOf(maxHeight, maxWidth * .4f, requested ?: (maxHeight * .82f).coerceIn(46.dp, 108.dp))
                     val placement = when {
                         !insetArt || !inlineCover || layout.vertical == "bottom" -> Arrangement.Bottom
@@ -1631,19 +1700,27 @@ private fun MusicCard(
                         }
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = if (centered) Arrangement.Center else Arrangement.Start) {
-                            if (inlineCover && insetArt && cover != null && !music.artworkPending) {
-                                val image = remember(cover, music.artworkGeneration) { cover.asImageBitmap() }
-                                Image(image, null, Modifier.size(inlineSide).clip(RoundedCornerShape(9.dp)), contentScale = ContentScale.Crop)
+                            if (inlineCover && insetArt && (layout.coverPosition == "left" || cover != null && !music.artworkPending)) {
+                                Box(Modifier.size(inlineSide).clip(RoundedCornerShape(9.dp))) {
+                                    if (cover != null && !music.artworkPending) {
+                                        val image = remember(cover, music.artworkGeneration) { cover.asImageBitmap() }
+                                        Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                    }
+                                }
                                 Spacer(Modifier.width(8.dp))
                             }
-                            Column(Modifier.weight(1f, fill = !centered),
+                            Column(Modifier.weight(1f, fill = layout.independent || !centered),
                                 horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start) {
                                 val title = music.title.ifBlank { carString(R.string.car_music_idle) }
-                                TrackLabel(title, trackStyle, ink, 21.sp, etched, dark, FontWeight.SemiBold)
+                                val artist = music.artist.ifBlank {
+                                    carString(if (music.available) R.string.car_select_track else R.string.car_connect_music)
+                                }
+                                val (first, second) = layout.trackLines(title, artist, active, music)
+                                TrackLabel(first, trackStyle, ink, 21.sp, etched, dark, FontWeight.SemiBold)
                                 Spacer(Modifier.height(4.dp))
-                                TrackLabel(music.artist.ifBlank { if (music.available) carString(R.string.car_select_track) else carString(R.string.car_connect_music) },
-                                    trackStyle, sub, 13.sp, etched, dark)
+                                TrackLabel(second, trackStyle, sub, 13.sp, etched, dark)
                             }
+
                             key(cardOwner, track) {
                                 PlayerButton(if (music.liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                                     if (music.liked) carString(R.string.car_unlike) else carString(R.string.car_like), 26,
@@ -1703,9 +1780,14 @@ private fun MusicCard(
                             size = androidx.compose.ui.geometry.Size(size.width * progress, size.height),
                             cornerRadius = androidx.compose.ui.geometry.CornerRadius(5f))
                     }
+                    // The default Material line height can be much taller than the 10sp
+                    // labels. Use the same time row as the two normal-scale previews.
+                    val timeStyle = if (appearance == null) trackStyle else remember(trackStyle) {
+                        trackStyle.copy(lineHeight = MusicCardSpace.TIME_LINE.sp)
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        TrackLabel(formatTime(position), trackStyle, sub, 10.sp, etched, dark)
-                        TrackLabel(formatTime(music.durationMs), trackStyle, sub, 10.sp, etched, dark)
+                        TrackLabel(formatTime(position), timeStyle, sub, 10.sp, etched, dark)
+                        TrackLabel(formatTime(music.durationMs), timeStyle, sub, 10.sp, etched, dark)
                     }
                     Spacer(Modifier.height(10.dp))
                 }
@@ -1720,7 +1802,7 @@ private fun MusicCard(
                         val action = if (music.playing) KeyEvent.KEYCODE_MEDIA_PAUSE else KeyEvent.KEYCODE_MEDIA_PLAY
                         PlayerButton(if (music.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             if (music.playing) carString(R.string.car_pause) else carString(R.string.car_play),
-                            if (filled) 32 else 40, if (filled) CarBg else ink, touchSize = 52,
+                            if (filled) 32 else 40, if (filled) CarBg else ink, touchSize = MusicCardSpace.CONTROLS,
                             etched = etched && !filled, fill = if (filled) CarAccent else Color.Transparent) {
                             MusicBridge.cardKey(cardOwner, action)
                         }
@@ -1774,7 +1856,9 @@ private fun MusicCard(
                     .verticalScroll(rememberScrollState())
                     .padding(vertical = 8.dp),
             ) {
-                Text(carString(R.string.car_switch_music_source), color = sub, fontSize = 12.sp,
+                val pickerTitle = if (projectedApp != null && ShortVideoApps.isSupported(projectedApp.packageName))
+                    R.string.car_switch_projected_app else R.string.car_switch_music_source
+                Text(carString(pickerTitle), color = sub, fontSize = 12.sp,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 if (installed.isEmpty()) {
                     Text(carString(R.string.car_no_music_sources), color = sub, fontSize = 13.sp,
@@ -1845,6 +1929,7 @@ private fun TrackLabel(
             val edge = if (size == 21.sp) .8.dp else .55.dp
             Text(text, modifier = Modifier.offset(y = if (dark) edge else -edge).clearAndSetSemantics { },
                 color = if (dark) White.copy(alpha = .55f) else Color(0x80051120),
+                lineHeight = style.lineHeight,
                 fontSize = size, fontWeight = weight, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Text(text, style = style, color = color, fontSize = size, fontWeight = weight,
@@ -1943,7 +2028,7 @@ private fun AppsPage(
     onMediaSelected: (MusicApps.Entry) -> Unit,
 ) {
     val context = LocalContext.current
-    Box(modifier.fillMaxWidth().carGlass(22.dp, CarGlass.Page)) {
+    Box(modifier.fillMaxWidth().settingsSurface(22.dp, CarGlass.Page)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(28.dp)) {
             Text(carString(R.string.car_apps), color = CarInk, fontSize = 27.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(28.dp))
@@ -2054,11 +2139,12 @@ private fun AppTile(
     label2: String? = null,
     onClick: () -> Unit,
 ) {
+    val themed = LocalMenuLook.current != null
     Column(Modifier.width(104.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             // 有系统图标时不铺底色：Adaptive Icon 边缘透明，底色会透出来变成"外框"
             Modifier.size(88.dp).carGlassFrame(22.dp, gloss = true)
-                .background(if (bitmap == null) color else Color.Transparent)
+                .background(if (bitmap != null) Color.Transparent else if (themed) CarAccent else color)
                 .clickable(onClickLabel = onClickLabel, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
@@ -2066,7 +2152,7 @@ private fun AppTile(
                 Image(bitmap.asImageBitmap(), label, Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop)
             } else {
-                Icon(icon ?: fallback ?: Icons.Rounded.MusicNote, label, tint = White,
+                Icon(icon ?: fallback ?: Icons.Rounded.MusicNote, label, tint = if (themed && CarDark) Color.Black else White,
                     modifier = Modifier.size(52.dp))
             }
         }

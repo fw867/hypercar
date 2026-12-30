@@ -1,0 +1,9 @@
+{
+  "api": 3,
+  "id": "classic_split",
+  "name": "经典 · 分栏",
+  "author": "HyperCar",
+  "version": 1,
+  "description": "地图与音乐卡并排，玻璃 Dock 跟随驾驶侧和车机布局。拖动分隔条调宽，双击复位。",
+  "style": "liquid"
+}

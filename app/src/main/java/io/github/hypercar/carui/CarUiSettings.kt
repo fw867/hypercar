@@ -29,6 +29,13 @@ internal object DesktopPreferences {
     private const val ACTIVE = "active_theme_v1"
     private const val RATIO = "home_music_ratio"
     private const val REMOVAL = "pending_theme_removal"
+    private const val FALLBACK_NOTICE = "legacy_theme_fallback"
+
+    fun takeFallbackNotice(p: SharedPreferences): Boolean {
+        if (!p.contains(FALLBACK_NOTICE)) return false
+        p.edit().remove(FALLBACK_NOTICE).apply()
+        return true
+    }
 
     // ThemeLibrary serializes removals. Persist intent before changing the other
     // preferences file, so a crash on either side of its commit is distinguishable.
@@ -63,25 +70,40 @@ internal object DesktopPreferences {
         edit.apply()
     }
 
-    fun load(p: SharedPreferences, committedRemoval: () -> String? = { null }, readSplit: () -> ByteArray): DesktopSelection {
+    fun load(p: SharedPreferences, committedRemoval: () -> String? = { null }, readBuiltin: (String) -> ByteArray): DesktopSelection {
         val photo = p.getString("desktop_photo", null)
         val hasSwitch = p.contains(LEGACY_IMMERSIVE)
         // A theme with no widgets may still carry its own wallpaper and colours.
         // Even a theme from an unsupported format must keep its original bytes.
         val selected = p.contains(ACTIVE) || p.contains(STYLE)
-        val pack = runCatching { p.getString(ACTIVE, null)?.let { ThemeFormat.parse(it.toByteArray()) } }.getOrNull()
+        val raw = p.getString(ACTIVE, null)?.toByteArray()
+        val saved = raw?.let { runCatching { ThemeFormat.savedSelection(it) }.getOrNull() }
+        val pack = saved?.pack
         p.getString(REMOVAL, null)?.let { pending ->
             // Only startup can discard an uncommitted intent. Avoid loading the
             // download preferences on normal starts or for a different selection.
-            val removed = pack?.id?.takeIf { it == pending.substringBefore(':') && committedRemoval() == pending }
+            val removed = saved?.id?.takeIf { it == pending.substringBefore(':') && committedRemoval() == pending }
             if (finishRemoval(p, removed, pending)) return DesktopSelection(photo = photo)
+        }
+        // Resolve the removal journal first. Never replace an unknown future format,
+        // or treat a downloaded theme as a bundled asset based on an arbitrary path.
+        if (saved != null && pack == null) {
+            val builtin = saved.id.takeIf { it in bundledIds }
+
+            val id = builtin ?: "classic_split"
+            val fresh = InstalledTheme.bundled(readBuiltin(id))
+            require(!fresh.pack.legacy && fresh.pack.id == id && (builtin != null || fresh.pack.classicSplit))
+            val edit = p.edit().remove(LEGACY_IMMERSIVE).putString(STYLE, fresh.pack.style.id).putString(ACTIVE, fresh.json)
+            if (builtin == null) edit.putString(FALLBACK_NOTICE, id) else edit.remove(FALLBACK_NOTICE)
+            edit.apply()
+            return DesktopSelection(fresh.pack.style, fresh.pack, photo)
         }
         if (!selected) {
             // Builds predating the layout switch could only save a divider width.
             val classic = if (hasSwitch) !p.getBoolean(LEGACY_IMMERSIVE, true) else ratio(p) != null
             if (classic) {
-                val theme = InstalledTheme.bundled(readSplit())
-                require(theme.pack.id == "classic_split" && theme.pack.classicSplit)
+                val theme = InstalledTheme.bundled(readBuiltin("classic_split"))
+                require(!theme.pack.legacy && theme.pack.id == "classic_split" && theme.pack.classicSplit)
                 save(p, theme.pack.style, theme.json)
                 return DesktopSelection(theme.pack.style, theme.pack, photo)
             }
@@ -96,7 +118,7 @@ internal object DesktopPreferences {
 
     fun save(p: SharedPreferences, style: DesktopStyle, json: String?) {
         // Explicit selection or reset also supersedes any deferred upgrade.
-        p.edit().remove(LEGACY_IMMERSIVE).putString(STYLE, style.id).putString(ACTIVE, json).apply()
+        p.edit().remove(LEGACY_IMMERSIVE).remove(FALLBACK_NOTICE).putString(STYLE, style.id).putString(ACTIVE, json).apply()
     }
 }
 
@@ -155,7 +177,7 @@ object CarUiSettings {
         homeMusicRatio = DesktopPreferences.ratio(p)
         nextDesktop = runCatching {
             DesktopPreferences.load(p, { ThemeLibrary.committedRemoval(context) }) {
-                context.assets.open("desktops/classic_split.json").use { it.readThemeBytes(ThemeFormat.MAX_PACK) }
+                context.assets.open("desktops/$it.json").use { it.readThemeBytes(ThemeFormat.MAX_PACK) }
             }
         }.getOrElse {
             android.util.Log.w("HyperCar", "Classic desktop migration deferred", it)
@@ -296,7 +318,10 @@ object CarUiSettings {
         nextDesktop = DesktopSelection(style, photo = nextDesktop.photo)
     }
 
+    @Synchronized internal fun takeFallbackNotice() = prefs?.let(DesktopPreferences::takeFallbackNotice) == true
+
     @Synchronized internal fun applyTheme(theme: InstalledTheme): Boolean {
+        if (theme.pack.legacy) return false
         // A car-side button may still be visible for a frame after removal on the phone.
         if (ThemeLibrary.shelf.value.installed[theme.pack.id] !== theme) return false
         prefs?.let { DesktopPreferences.save(it, theme.pack.style, theme.json) }

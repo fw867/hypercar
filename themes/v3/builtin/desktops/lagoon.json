@@ -1,0 +1,37 @@
+{
+  "api": 3,
+  "id": "lagoon",
+  "name": "潮汐 · 琉璃",
+  "author": "HyperCar",
+  "version": 1,
+  "description": "昼夜渐变壁纸，海盐蓝玻璃与细颗粒纹理。时钟和三日天气位于右侧，音乐窗与 Dock 共用流光描边。",
+  "style": "minimal",
+  "insetCover": true,
+  "horizontalDock": true,
+  "dayAccent": "#01596F",
+  "nightAccent": "#93F3E2",
+  "wallpaper": {
+    "day": {"type":"radial","centerX":80,"centerY":4,"radius":53,"colors":["#FFF4CA","#91E4E3","#578DB8","#C8EDFD"]},
+    "night": {"type":"linear","angle":128,"colors":["#051125","#213968","#0E535D","#081526"]}
+  },
+  "materials": {
+    "tide": {
+      "background": {"type":"linear","angle":115,"colors":["#FFFFFF","#D3F8FF","#FFEEDB"],"nightColors":["#132E43","#062236","#173C46"],"opacity":76},
+      "border": {"colors":["#FFFFFFDF","#B5FCFFD0","#FFFFFF76"],"angle":65,"width":1.5},
+      "radius":26,"blur":14,"refraction":0.55,"texture":"grain","motion":"sweep","speed":2,
+      "highlight":{"angle":85,"intensity":0.13},"innerGlow":{"color":"#89EDF9B0","radius":12}
+    },
+    "mist": {
+      "background":{"color":"#E9FDFF","nightColor":"#071A30","opacity":68},
+      "radius":22,"shadow":6,"texture":"brushed","border":{"color":"#FFFFFF66","width":1}
+    }
+  },
+  "widgets": {
+    "map":{"box":[8,18,596,964],"radius":26,"border":0},
+    "clock":{"box":[614,18,136,170],"material":"mist"},
+    "weather":{"box":[758,18,234,170],"material":"mist","days":3,"icons":true},
+    "music":{"box":[614,209,378,572],"material":"tide"},
+    "app":{"box":[614,18,378,763],"material":"mist"},
+    "dock":{"box":[614,802,378,180],"material":"tide"}
+  }
+}

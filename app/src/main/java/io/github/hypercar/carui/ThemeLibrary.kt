@@ -10,7 +10,7 @@ import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
-private val bundledIds = setOf("liquid", "crystal", "minimal", "aurora", "gt", "gt_vertical", "lagoon", "classic_split")
+internal val bundledIds = setOf("liquid", "crystal", "minimal", "aurora", "gt", "gt_vertical", "lagoon", "classic_split")
 
 internal enum class ThemeSource { BUNDLED, STORE, IMPORTED, UNKNOWN }
 
@@ -89,6 +89,10 @@ internal data class ThemeShelf(
         installed[snapshot.pack.id]?.takeIf { it.json == snapshot.json }?.source ?: ThemeSource.UNKNOWN
 
     // Show the latest usable preview once, even for adaptive or newly updated themes.
+    private fun newer(candidate: DesktopPack, local: InstalledTheme?): Boolean =
+        local == null || (!candidate.legacy && local.pack.legacy) ||
+            (candidate.legacy == local.pack.legacy && candidate.version > local.pack.version)
+
     fun offers(): List<ThemeOffer> {
         val listings = online.associateBy { it.pack.id }
         val ids = linkedSetOf("liquid", "crystal", "minimal")
@@ -96,13 +100,13 @@ internal data class ThemeShelf(
         ids.addAll(listings.keys)
         return ids.mapNotNull { id ->
             val local = installed[id]
-            val download = listings[id]?.takeIf { it.pack.version > (local?.pack?.version ?: 0) }
+            val download = listings[id]?.takeIf { newer(it.pack, local) }
             if (local == null && download == null) null else ThemeOffer(local, download)
         }
     }
 
     fun update(id: String) = online.firstOrNull {
-        it.pack.id == id && it.pack.version > (installed[id]?.pack?.version ?: 0)
+        it.pack.id == id && newer(it.pack, installed[id])
     }
 
     // Offline links prove integrity, not authorship. Never let them replace a
@@ -121,7 +125,7 @@ internal data class ThemeShelf(
 
     fun withLocal(theme: InstalledTheme): ThemeShelf {
         val id = theme.pack.id
-        if ((installed[id]?.pack?.version ?: 0) >= theme.pack.version) return this
+        if (!newer(theme.pack, installed[id])) return this
         return copy(installed = installed + (id to theme))
     }
 
@@ -224,11 +228,9 @@ internal object ThemeLibrary {
     suspend fun refresh(context: Context) = withContext(Dispatchers.IO) {
         initialize(context.applicationContext).await()
         refreshLock.withLock {
-            val index = ThemeFormat.catalog(try {
-                fetch(context, "catalog-v2.json", ThemeFormat.MAX_INDEX)
-            } catch (_: java.io.FileNotFoundException) {
-                fetch(context, "catalog.json", ThemeFormat.MAX_INDEX)
-            })
+            val index = ThemeFormat.catalog(fetch(context, "catalog-v3.json", ThemeFormat.MAX_INDEX))
+            require(index.none { it.pack.legacy })
+
             lock.withLock {
                 ensureActive()
                 content.value = content.value.copy(online = index)
@@ -267,6 +269,7 @@ internal object ThemeLibrary {
     suspend fun importTheme(context: Context, theme: InstalledTheme) = withContext(Dispatchers.IO) {
         initialize(context.applicationContext).await()
         lock.withLock {
+            require(!theme.pack.legacy)
             val next = content.value.acceptImport(theme)
             ensureActive()
             persist(context, theme, next)
@@ -330,7 +333,8 @@ internal object ThemeLibrary {
         val id = listing.pack.id
         val before = content.value
         require(before.update(id) == listing)
-        val path = if (id in bundledIds) "builtin/desktops" else "community"
+        val path = if (id in bundledIds) "v3/builtin/desktops" else "v3/community"
+
         val bytes = fetch(context, "$path/$id.json", listing.size)
         val installed = InstalledTheme.downloaded(listing, bytes)
         lock.withLock {

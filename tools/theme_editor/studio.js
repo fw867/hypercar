@@ -2,6 +2,7 @@
 const $ = (id) => document.getElementById(id),
   canvas = document.querySelector("canvas"),
   dialog = document.querySelector("dialog");
+const THEME_API = Number($("themeApi").querySelector("b").textContent);
 const names = {
   map: "导航地图",
   music: "音乐",
@@ -101,9 +102,11 @@ $("undo").onclick = () => travel(undo, redo);
 $("redo").onclick = () => travel(redo, undo);
 const artAt = (k) =>
   k.startsWith("@") ? theme.illustrations[+k.slice(1)] : null;
+let previewLyrics = false;
 const panel = (k) =>
+  k === "page" ? theme.page :
   k === "sideDock" ? theme.sideDock : artAt(k)?.panel || theme.widgets[k];
-const label = (k) => names[k] || "矢量图 " + (+k.slice(1) + 1);
+const label = (k) => k === "page" ? "二级页面" : names[k] || "矢量图 " + (+k.slice(1) + 1);
 const keys = () => [
   ...Object.keys(theme.widgets),
   ...(theme.sideDock ? ["sideDock"] : []),
@@ -260,6 +263,8 @@ function draw() {
     dark,
     ((dark && images.night) || images.day)?.bitmap,
     density(),
+    false,
+    selected === "music" && previewLyrics,
   );
   const [x, y, a, b] = coords(selected);
   Object.assign($("selection").style, {
@@ -415,7 +420,8 @@ function layers() {
           if (k === "sideDock") {
             const side = clone(theme.widgets.dock);
             delete side.font;
-            delete side.statusWidth;
+            for (const key of ["statusWidth", "dividerSpacing", "dividerHeight", "horizontalPadding"])
+              delete side[key];
             side.gap = 8;
             side.buttonSize = 60;
             side.box = [8, 20, 72, 960];
@@ -639,7 +645,7 @@ function gradient(f, dual) {
   }
 }
 function materialUsers(name) {
-  return keys().filter((k) => panel(k).material === name);
+  return [...keys(), ...(theme.page ? ["page"] : [])].filter((k) => panel(k).material === name);
 }
 function materialTitle(name) {
   return Object.hasOwn(aliases, name) ? aliases[name] + " · " + name : name;
@@ -1102,7 +1108,10 @@ function inspect() {
       if (art) {
         theme.illustrations.splice(+k.slice(1), 1);
         if (!theme.illustrations.length) delete theme.illustrations;
-      } else if (k === "sideDock") delete theme.sideDock;
+      } else if (k === "sideDock") {
+        delete theme.sideDock;
+        delete theme.page;
+      }
       else delete theme.widgets[k];
       selected = pane;
     });
@@ -1139,8 +1148,13 @@ function inspect() {
     field(sizes, "按钮尺寸 (dp)", p, "buttonSize", 60, 48, 88);
     if (p.alignment !== "evenly")
       field(sizes, "间距 (dp)", p, "iconSpacing", horizontal ? 10 : 0, 0, 36);
-    if (horizontal)
-      field(root, "状态区宽度 (dp，0 自动)", p, "statusWidth", 0, 0, 320);
+    if (horizontal) {
+      field(root, "状态区最小宽度 (dp，0 自动)", p, "statusWidth", 0, 0, 320);
+      const dividers = row(root);
+      field(dividers, "分隔线边距 (dp)", p, "dividerSpacing", 8, 0, 24);
+      field(dividers, "线高 (dp)", p, "dividerHeight", 30, 0, 64);
+      field(root, "左右内边距 (dp)", p, "horizontalPadding", 12, 0, 24);
+    }
     toggle("图标玻璃外框", p, "iconFrame", true);
     field(root, "图标圆角 (dp)", p, "iconRadius", 13, 0, 36);
     choice(
@@ -1155,7 +1169,7 @@ function inspect() {
     node(
       root,
       "p",
-      "设置、应用列表、关于和全屏应用共用左侧栏。X、Y 控制左边距和上边距，右侧内容铺满全高。",
+      "设置、全部应用和关于可单独留白。全屏投影始终保留原有尺寸。",
     );
     field(root, "与页面间隙 (dp)", p, "gap", 0, 0, 96);
     choice(
@@ -1166,12 +1180,45 @@ function inspect() {
       (v) => (p.alignment = v),
     );
     node(root, "p", "下边距由 Y 和高度决定。均匀分布时自动分配图标间距。");
+    choice(root, "二级页面", { off: "默认", follow: "与侧栏等高", custom: "自定义留白" },
+      !theme.page ? "off" : theme.page.followSideDock === false ? "custom" : "follow",
+      (v) => {
+        if (v === "off") delete theme.page;
+        else (theme.page ??= {}).followSideDock = v === "follow";
+      });
+    if (theme.page) {
+      if (theme.page.followSideDock === false) {
+        const margins = row(root);
+        field(margins, "上边距 (‰)", theme.page, "marginTop", 0, 0, 150);
+        field(margins, "下边距 (‰)", theme.page, "marginBottom", 0, 0, 150);
+      }
+      field(root, "右边距 (‰)", theme.page, "marginRight", 0, 0, 150);
+      const choices = { "": "沿用侧栏" };
+      for (const key of Object.keys(theme.materials || {})) choices[key] = materialTitle(key);
+      choice(root, "页面材质", choices, theme.page.material ?? "", (v) => {
+        if (v) theme.page.material = v;
+        else delete theme.page.material;
+      });
+      node(root, "p", "页面使用静态材质。留白后空间不足时回退到原尺寸。");
+    }
     btn(root, "返回首页布局", () => select("dock"));
   }
   if (panes.includes(k)) {
-    if (k === "music")
+    if (k === "music") {
       toggle("独立专辑封面", theme, "insetCover", theme.style === "minimal");
+      choice(root, "文字对齐", { auto: "跟随图文", start: "左对齐", center: "文字区居中" },
+        p.textAlign ?? "auto", (v) => (p.textAlign = v));
+      choice(root, "两行内容", { title_artist: "歌名 / 歌手", title_lyrics: "歌曲 / 歌词", lyrics_title: "歌词 / 歌曲" },
+        p.trackLayout ?? "title_artist", (v) => (p.trackLayout = v));
+      toggle("逐句歌词顶部显示歌曲", p, "lyricsHeader");
+      btn(root, previewLyrics ? "预览常规音乐卡" : "预览逐句歌词", () => {
+        previewLyrics = !previewLyrics;
+        refresh();
+      });
+    }
     if (k === "music" && (theme.insetCover ?? theme.style === "minimal")) {
+      choice(root, "封面位置", { auto: "自动", left: "固定靠左" },
+        p.coverPosition ?? "auto", (v) => (p.coverPosition = v));
       field(root, "封面尺寸 (dp，0 自适应)", p, "coverSize", 0, 0, 160);
       choice(
         root,
@@ -1249,11 +1296,13 @@ function output() {
   let result = clone(theme);
   if (result.materials) {
     const used = new Set(keys().map((k) => panel(k).material));
+    if (result.page?.material) used.add(result.page.material);
     for (let k in result.materials)
       if (!used.has(k)) delete result.materials[k];
     if (!Object.keys(result.materials).length) delete result.materials;
   }
-  result.api = result.wallpaper || result.materials || result.sideDock ? 2 : 1;
+  result.api = THEME_API;
+
   return result;
 }
 async function send(url, body) {
@@ -1437,19 +1486,30 @@ function newThemeDialog() {
   };
   choose(portrait);
 }
+// An installed legacy ID remains reserved on the phone until the user removes
+// that installation. Export an independent copy without replacing its files.
+function upgradeLegacyDraft(t) {
+  if (t.api !== 1 && t.api !== 2) return false;
+  t.api = THEME_API;
+  t.id = newId();
+  message(`旧格式已转为 API ${THEME_API} 副本，已生成新 ID。请核对预览后导出，原主题仍保留。`);
+  return true;
+}
 function loadTheme(t, pics = {}, copy = true, size) {
   remember();
   theme = editableTheme(t);
+  previewLyrics = false;
   aliases = {};
   images = pics;
-  if (copy) {
+  const upgraded = upgradeLegacyDraft(theme);
+  if (copy && !upgraded) {
     theme.id = newId();
     theme.version = 1;
     theme.name =
       theme.name.slice(0, 27).replace(/[\ud800-\udbff]$/, "") + " · 副本";
     theme.author = "Studio";
   }
-  if (!t.widgets) message("标准布局已转换为可编辑分栏布局");
+  if (!upgraded && !t.widgets) message("标准布局已转换为可编辑分栏布局");
   selected = pane = "music";
   tab = "panel";
   $("right").scrollTop = 0;
@@ -1513,6 +1573,7 @@ function previewCanvas(budget) {
     ((dark && images.night) || images.day)?.bitmap,
     density(),
     true,
+    selected === "music" && previewLyrics,
   );
   return sample;
 }
@@ -1766,6 +1827,7 @@ async function restoreDraft(d) {
     };
   }
   theme = d.theme;
+  const upgraded = upgradeLegacyDraft(theme);
   images = photos;
   aliases = d.aliases || {};
   pane = panes.includes(d.pane) ? d.pane : "music";
@@ -1773,13 +1835,17 @@ async function restoreDraft(d) {
   dark = !!d.dark;
   resize(d.width, d.height);
   $("draft").textContent = "✓ 草稿已恢复";
+  return upgraded;
 }
 async function start() {
   templates = await (await fetch("/templates")).json();
   $("newTheme").onclick = newThemeDialog;
   try {
     const draft = await send("/draft/read", "{}");
-    if (draft) await restoreDraft(draft);
+    if (draft && await restoreDraft(draft)) {
+      draftReady = true;
+      draftChanged();
+    }
   } catch (err) {
     theme = null;
     message("无法恢复上次草稿 · " + err.message);

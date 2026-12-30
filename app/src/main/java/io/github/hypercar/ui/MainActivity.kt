@@ -148,6 +148,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumedCount.incrementAndGet()
+        if (io.github.hypercar.carui.CarUiSettings.takeFallbackNotice()) {
+            android.widget.Toast.makeText(this, R.string.theme_legacy_fallback, android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onPause() {

@@ -35,6 +35,7 @@ android {
         targetSdk = 34
         versionCode = appVersionCode
         versionName = appVersionName
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -49,7 +50,7 @@ android {
         getByName("main") {
             // libhypercar_core.so 由 `cargo ndk -o app/src/main/jniLibs` 产出
             jniLibs.srcDirs("src/main/jniLibs")
-            assets.srcDir(rootProject.file("themes/builtin"))
+            assets.srcDir(rootProject.file("themes/v3/builtin"))
         }
     }
 
@@ -144,4 +145,10 @@ dependencies {
     // Exercise remote profile parsing with real JSON semantics in local JVM tests.
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+
+    // Exercise Compose hit testing over an AndroidView without a live projection.
+    androidTestImplementation(composeBom)
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

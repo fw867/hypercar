@@ -1,0 +1,57 @@
+{
+  "api": 3,
+  "id": "aurora",
+  "name": "极光 · 旅途",
+  "author": "HyperCar",
+  "version": 2,
+  "description": "独立地图与玻璃音乐窗紧凑分屏，搭配横向 Dock、时钟、三天天气和同步歌词。",
+  "style": "minimal",
+  "dayAccent": "#175786",
+  "nightAccent": "#83E4FF",
+  "horizontalDock": true,
+  "insetCover": true,
+  "widgets": {
+    "map": {
+      "box": [0, 0, 615, 1000],
+      "border": 0,
+      "radius": 0
+    },
+    "dock": {
+      "box": [624, 811, 367, 180],
+      "finish": "glass",
+      "radius": 24,
+      "opacity": 85
+    },
+    "music": {
+      "box": [624, 185, 367, 516],
+      "finish": "glass",
+      "radius": 24,
+      "opacity": 85
+    },
+    "app": {
+      "box": [624, 12, 367, 782],
+      "radius": 18
+    },
+    "clock": {
+      "box": [624, 12, 128, 155],
+      "finish": "clear",
+      "border": 0,
+      "radius": 0,
+      "font": 110
+    },
+    "weather": {
+      "box": [761, 12, 230, 155],
+      "finish": "clear",
+      "border": 0,
+      "radius": 0,
+      "days": 3,
+      "icons": true
+    },
+    "lyrics": {
+      "box": [624, 718, 367, 78],
+      "finish": "clear",
+      "border": 0,
+      "font": 92
+    }
+  }
+}

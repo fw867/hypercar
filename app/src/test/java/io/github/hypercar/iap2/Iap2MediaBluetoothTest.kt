@@ -1800,6 +1800,31 @@ class Iap2MediaBluetoothTest {
         assertEquals(live, resolve(address)?.credential)
     }
 
+    @Test fun unusableHotspotIsNotReportedAsMissingOrPublishedOnLateReplay() {
+        val invalid = "q".repeat(64)
+        val start = Iap2Csm.encode(0x4301, Iap2Csm.group(1,
+            Iap2Csm.string(0, "rejected-ap"), Iap2Csm.string(1, invalid),
+            Iap2Csm.string(3, "192.168.5.2"), Iap2Csm.u8(4, 2)) + Iap2Csm.u32(2, 7000))
+        val channel = Channel(wifiReply = wifiCredentials("rejected-ap", invalid) + start)
+        val lines = mutableListOf<String>()
+        val reports = mutableListOf<CarPlayEndpoint>()
+        val sender = Iap2SenderSession(channel, lines::add, onEndpoint = reports::add,
+            profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
+        assertTrue(sender.run(30_000).ssid.isNullOrEmpty())
+        assertTrue(lines.any { "已收到 0x4301" in it && "未取得可用端点" in it })
+        for (id in listOf("0x5703", "0x4301")) {
+            assertTrue(lines.any { id in it && "unsupported_passphrase_length" in it })
+        }
+        assertTrue(reports.isEmpty())
+        channel.queue += start
+        channel.queue += wifiCredentials("valid-ap")
+        channel.endWhenEmpty = true
+        sender.pumpIncomingForever()
+        assertEquals("valid-ap", reports.single().ssid)
+        assertTrue(reports.single().ipAddresses.isEmpty())
+        assertFalse(lines.any { invalid in it || "rejected-ap" in it || "仍回调端点" in it })
+    }
+
     @Test fun unsupportedSecurityNeverPublishesOrReplacesTheCurrentRoute() {
         val peer = "00:11:22:33:44:55"
         val history = Iap2WifiCredentialHistory().forReceiver(peer)

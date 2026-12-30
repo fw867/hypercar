@@ -5,10 +5,10 @@ function themeBudget(theme, sidebar = false) {
     animated = 0,
     layers = 0,
     motions = 0;
-  function account(key, p, art) {
+  function account(key, p, art, material = theme.materials?.[p.material]) {
     const area = (b) => (b ? b[2] * b[3] : 0);
     const size = Math.max(area(p.box), area(p.portraitBox));
-    const m = theme.materials?.[p.material];
+    const m = material;
     let cost = 0;
     if (m) {
       cost = 1;
@@ -54,7 +54,19 @@ function themeBudget(theme, sidebar = false) {
     }
   }
   if (sidebar) {
-    if (theme.sideDock) account("sideDock", theme.sideDock);
+    const rail = theme.sideDock;
+    if (rail) account("sideDock", rail);
+    if (rail && theme.page) {
+      const raw = theme.materials?.[theme.page.material ?? rail.material];
+      const m = raw && { ...raw, motion: null, blur: 0, refraction: 0, shadow: 0, texture: "none" };
+      const area = ([, , w, h]) => w * h;
+      const size = Math.max(area(rail.box), area(rail.portraitBox || rail.box));
+      const before = passes;
+      account("page", { ...rail, finish: rail.finish === "clear" ? "clear" : "matte",
+        box: [0, 0, 1000, 1000], portraitBox: null }, null, m);
+      const cost = passes - before;
+      covered = Math.max(cost * 1000000, covered - cost * size);
+    }
   } else {
     for (const [key, p] of Object.entries(theme.widgets || {})) account(key, p);
     for (const art of theme.illustrations || []) account(null, art.panel, art);
@@ -138,7 +150,61 @@ function fillPaint(c, f, w, h, dark) {
   colors.forEach((color, i) => g.addColorStop(i / (colors.length - 1), color));
   return g;
 }
-function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
+// Mirror MusicCardSpace at the editor's normal font scale, including the
+// compact padding breakpoint and the playback controls below the lyrics.
+function musicBounds(p, inset, w, h, dp) {
+  const pad = (h < 328 * dp ? 8 : 18) * dp;
+  const top = pad + 36 * dp;
+  const free = Math.max(0, h - 2 * pad - (36 + 51 + 52) * dp);
+  const bottom = top + free;
+  const width = Math.max(dp, w - 2 * pad);
+  const inline = inset && (p.coverPosition === "left" || free < (68 + (p.coverSize || 108)) * dp);
+  const side = Math.min(inline ? width * .4 : width,
+    inline ? free : Math.max(0, free - 68 * dp),
+    p.coverSize ? p.coverSize * dp : inline ? Math.max(46 * dp, Math.min(free * .82, 108 * dp)) : free);
+  const half = Math.max(side, 48 * dp) / 2;
+  const center = !inline ? bottom - 24 * dp : p.contentVertical === "top" ? top + half :
+    p.contentVertical === "bottom" ? bottom - half : top + free / 2;
+  const x = inline ? pad : (w - side) / 2;
+  const y = inline ? center - side / 2 : top + (free - 48 * dp - side) / 2;
+  const left = inline ? pad + side + 8 * dp : pad;
+  const labelWidth = Math.max(dp, w - pad - left - 44 * dp);
+  const centered = p.textAlign === "center" ||
+    (inset && (!p.textAlign || p.textAlign === "auto") && p.contentAlign === "center");
+  return { pad, top, bottom, width, center, side, x, y, labelWidth, centered,
+    labelX: left + (centered ? labelWidth / 2 : 0), header: !!p.lyricsHeader && free >= 112 * dp };
+}
+
+function readablePage(page, material, dark) {
+  const fill = material?.background;
+  if (!fill && page.finish === "clear") return false;
+  const colors = fill
+    ? ((dark && (fill.nightColors || (fill.nightColor && [fill.nightColor]))) || fill.colors || [fill.color])
+    : [dark ? page.night || "#101926" : page.day || "#f4f8ff"];
+  const opacity = fill ? fill.opacity ?? 100 : page.finish === "solid" ? 100 : page.opacity ?? 86;
+  return colors.every((hex) => {
+    if (!/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(hex)) return false;
+    const channel = (i) => {
+      const s = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return s <= .04045 ? s / 12.92 : ((s + .055) / 1.055) ** 2.4;
+    };
+    const light = .2126 * channel(1) + .7152 * channel(3) + .0722 * channel(5);
+    const alpha = hex.length === 9 ? parseInt(hex.slice(7), 16) / 255 : 1;
+    return alpha * opacity >= 50 && (light > .45) !== dark;
+  });
+}
+
+function menuBounds(page, rail, gap, W, H, dp) {
+  const [x, y, w, h] = rail, left = x + w + Math.round(gap * dp);
+  const follow = page.followSideDock !== false;
+  const top = follow ? y : Math.floor(H * (page.marginTop ?? 0) / 1000);
+  const bottom = follow ? y + h : H - Math.floor(H * (page.marginBottom ?? 0) / 1000);
+  const width = W - left - Math.floor(W * (page.marginRight ?? 0) / 1000);
+  return width >= 240 * dp && bottom - top >= 200 * dp
+    ? [left, top, width, bottom - top] : [left, 0, W - left, H];
+}
+
+function paint(canvas, theme, boxes, dark, image, dp, simplified = false, lyrics = false) {
   const c = canvas.getContext("2d"),
     W = canvas.width,
     H = canvas.height,
@@ -151,10 +217,10 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
     c.roundRect(x, y, w, h, r);
     c.fill();
   }
-  function text(s, x, y, size, color = ink, weight = 500, max = W) {
+  function text(s, x, y, size, color = ink, weight = 500, max = W, align = "center") {
     c.fillStyle = color;
     c.font = weight + " " + size + 'px "Segoe UI","Microsoft Yahei",sans-serif';
-    c.textAlign = "center";
+    c.textAlign = align;
     c.textBaseline = "middle";
     c.fillText(s, x, y, max);
   }
@@ -321,7 +387,26 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
     rect(0, 0, W, H, 0, fillPaint(c, layer, W, H, dark));
     c.globalAlpha = 1;
   }
-  if (boxes[0]?.[0] === "sideDock") {
+  if (boxes[0]?.[0] === "sideDock" && theme.page) {
+    const side = theme.sideDock, rail = boxes[0][2];
+    const gap = side.gap ?? 0;
+    const valid = rail[2] >= Math.max(86, side.buttonSize ?? 60) * dp && rail[3] >= 200 * dp &&
+      W - rail[0] - rail[2] - Math.round(gap * dp) >= 240 * dp;
+    if (!valid) {
+      const margin = Math.ceil(10 * dp);
+      const fallback = [margin, margin, Math.ceil(88 * dp), H - 2 * margin];
+      boxes = [["sideDock", { ...theme.widgets.dock, buttonSize: 60, alignment: "start", iconSpacing: 0 }, fallback]];
+    }
+    const custom = valid && !simplified;
+    const frame = menuBounds(custom ? theme.page : { followSideDock: false },
+      boxes[0][2], valid ? gap : 0, W, H, dp);
+    const page = theme.page.material ? { material: theme.page.material } : side;
+    const look = custom && readablePage(page, theme.materials?.[page.material], dark)
+      ? { ...page, finish: page.finish === "solid" ? "solid" : "matte" }
+      : { finish: "matte", radius: 22, border: 0, day: "#f6fbff", night: "#142338" };
+    if (frame[2] > 0) boxes = [...boxes, ["page", look, frame]];
+
+  } else if (boxes[0]?.[0] === "sideDock") {
     const [x, , w] = boxes[0][2],
       left = x + w + Math.round((theme.sideDock.gap ?? 0) * dp),
       width = W - left;
@@ -372,7 +457,8 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
     c.save();
     c.translate(x, y);
     const material = theme.materials?.[source.material],
-      m = simplified ? null : material,
+      m = simplified ? null : key === "page" && material
+        ? { ...material, shadow: 0, texture: "none", motion: null, blur: 0, refraction: 0 } : material,
       p = simplified ? simplifiedPanel(source, material) : source,
       r =
         (source.radius ??
@@ -448,6 +534,17 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
       c.restore();
     } else
       switch (key) {
+        case "page":
+          text("设置", w * 0.13, h * 0.12, 24 * dp, ink, 600, w * 0.2);
+          for (let i = 0; i < 4; i++) {
+            c.globalAlpha = i === 0 ? 0.12 : 0.05;
+            rect(w * 0.02, h * (0.23 + i * 0.18), w * 0.22, h * 0.14, 14 * dp, accent);
+            rect(w * 0.27, h * (0.06 + i * 0.23), w * 0.7, h * 0.19, 16 * dp, accent);
+            c.globalAlpha = 1;
+            text(["音乐与视频", "导航", "外观", "语音"][i], w * 0.13, h * (0.3 + i * 0.18),
+              17 * dp, i === 0 ? accent : ink, 500, w * 0.19);
+          }
+          break;
         case "map":
           map(w, h);
           break;
@@ -490,95 +587,41 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
           break;
         }
         case "music": {
-          const inset = theme.insetCover ?? theme.style === "minimal",
-            color = inset ? ink : "white";
-          let center = w * 0.5,
-            titleY = h * 0.3,
-            artistY = h * 0.47,
-            labelWidth = w * 0.52;
-          if (inset) {
-            const start = 42 * dp,
-              bottom = h * 0.63,
-              free = Math.max(dp, bottom - start);
-            const compact = free < (68 + (p.coverSize || 108)) * dp,
-              centered = p.contentAlign === "center";
-            const a = Math.min(
-              compact ? w * 0.4 : w,
-              compact ? free : Math.max(dp, free - 68 * dp),
-              p.coverSize
-                ? p.coverSize * dp
-                : compact
-                  ? Math.min(108 * dp, free * 0.82)
-                  : free,
-            );
-            const x = compact
-              ? centered
-                ? Math.max(8 * dp, (w - a - 196 * dp) / 2)
-                : 8 * dp
-              : (w - a) / 2;
-            const y = compact
-              ? start +
-                (free - a) *
-                  (p.contentVertical === "top"
-                    ? 0
-                    : p.contentVertical === "bottom"
-                      ? 1
-                      : 0.5)
-              : start + (free - a - 52 * dp) / 2;
-            labelWidth = compact ? Math.max(dp, w - x - a - 64 * dp) : w * 0.7;
-            center = compact
-              ? x + a + 10 * dp + Math.min(labelWidth / 2, 88 * dp)
-              : centered
-                ? w * 0.5
-                : w * 0.37;
-            titleY = compact ? y + a / 2 - 9 * dp : bottom - 35 * dp;
-            artistY = titleY + 23 * dp;
-            c.save();
-            c.beginPath();
-            c.roundRect(x, y, a, a, a * 0.12);
-            c.clip();
-            landscape(x, y, a, a);
-            c.restore();
-          } else {
+          const inset = theme.insetCover ?? theme.style === "minimal";
+          const color = inset || lyrics ? ink : "white";
+          const b = musicBounds(p, inset, w, h, dp);
+          const song = "Midnight Drive · Neon Valley", lyric = "风从远方吹来";
+          const pair = p.trackLayout === "title_lyrics" ? [song, lyric] :
+            p.trackLayout === "lyrics_title" ? [lyric, song] : ["Midnight Drive", "Neon Valley"];
+          if (!inset) {
             landscape(0, 0, w, h);
-            rect(0, 0, w, h, 0, "#10142669");
+            rect(0, 0, w, h, 0, lyrics ? (dark ? "#101426db" : "#ffffffdb") : "#10142669");
           }
-          text(
-            "Midnight Drive",
-            center,
-            titleY,
-            inset ? 21 * dp : s * 0.112,
-            color,
-            650,
-            labelWidth,
-          );
-          text(
-            "Neon Valley",
-            center,
-            artistY,
-            inset ? 13 * dp : s * 0.075,
-            color,
-            400,
-            labelWidth,
-          );
-          rect(w * 0.08, h * 0.69, w * 0.84, s * 0.015, 4, "#8a99b17a");
-          rect(
-            w * 0.08,
-            h * 0.69,
-            w * 0.38,
-            s * 0.015,
-            4,
-            inset ? accent : color,
-          );
-          text(
-            "◀◀       ❚❚       ▶▶",
-            w * 0.5,
-            h * 0.85,
-            s * 0.09,
-            color,
-            600,
-            w * 0.85,
-          );
+          if (lyrics) {
+            if (b.header) text(song, w / 2, b.top + 9 * dp, 14 * dp, ink, 600, b.width);
+            const start = b.top + (b.header ? 22 * dp : 0);
+            const step = (b.bottom - start) / 5;
+            if (step > 0) ["沿着路灯", "掠过海岸", lyric, "穿过静静的夜", "向前走"].forEach((line, i) =>
+              text(line, w / 2, start + (i + .5) * step, Math.min(step * .9, (i === 2 ? 20 : 14) * dp),
+                i === 2 ? accent : ink, 500, b.width));
+          } else {
+            if (inset && b.side > 0) {
+              c.save();
+              c.beginPath();
+              c.roundRect(b.x, b.y, b.side, b.side, b.side * .12);
+              c.clip();
+              landscape(b.x, b.y, b.side, b.side);
+              c.restore();
+            }
+            const align = b.centered ? "center" : "left";
+            text(pair[0], b.labelX, b.center - 10 * dp, 21 * dp, color, 650, b.labelWidth, align);
+            text(pair[1], b.labelX, b.center + 12 * dp, 13 * dp, color, 400, b.labelWidth, align);
+            text("♡", w - b.pad - 22 * dp, b.center, 24 * dp, color);
+          }
+          rect(b.pad, b.bottom + 16 * dp, b.width, 4 * dp, 4, "#8a99b17a");
+          rect(b.pad, b.bottom + 16 * dp, b.width * .45, 4 * dp, 4, accent);
+          text("◀◀       ❚❚       ▶▶", w / 2, h - b.pad - 26 * dp, 20 * dp, color, 600, b.width);
+
           break;
         }
         case "sideDock":
@@ -588,15 +631,26 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
           const b = Math.min(s, (p.buttonSize ?? 60) * dp),
             end = icons.length - 1;
           let gap = (p.iconSpacing ?? (horizontal ? 10 : 0)) * dp;
-          const status = horizontal ? (p.statusWidth || 204) * dp : 86 * dp;
-          const padding = (horizontal ? 12 : 10) * dp;
+          const status = horizontal ? Math.max(p.statusWidth ?? 0, 204) * dp : 86 * dp;
+          const padding = (horizontal ? (p.horizontalPadding ?? 12) : 10) * dp;
+          const divider = (horizontal ? 1 + 2 * (p.dividerSpacing ?? 8) : 15) * dp;
+          if (horizontal) {
+            const half = Math.min(h, (p.dividerHeight ?? 30) * dp) / 2;
+            const right = w - padding - b - divider / 2;
+            c.save();
+            c.globalAlpha = 0.22;
+            for (const x of [padding + status + divider / 2, right]) {
+              if (x <= right && half > 0) line([[x, h / 2 - half], [x, h / 2 + half]], ink, dp);
+            }
+            c.restore();
+          }
           const free = Math.max(
             0,
             (horizontal ? w : h) -
               2 * padding -
               status -
               icons.length * b -
-              30 * dp,
+              2 * divider,
           );
           // A vertical rail contains status, two separators and the buttons.
           const even = p.alignment === "evenly";
@@ -611,6 +665,12 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
                 : p.alignment === "end"
                   ? rest
                   : 0);
+          if (horizontal) {
+            c.save();
+            c.beginPath();
+            c.rect(padding, 0, Math.max(0, w - 2 * padding - b - divider), h);
+            c.clip();
+          }
           text(
             horizontal ? "09:41    ▴ 5G    86%" : "09:41",
             horizontal ? offset + status / 2 : w / 2,
@@ -620,6 +680,7 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
             600,
             horizontal ? status : w * 0.9,
           );
+          if (horizontal) c.restore();
           if (!horizontal)
             text(
               "5G   86%",
@@ -634,7 +695,7 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
             let a =
               offset +
               status +
-              15 * dp +
+              divider +
               b / 2 +
               j * b +
               (even ? j + 2 : Math.min(j, end - 1)) * gap;
@@ -642,7 +703,7 @@ function paint(canvas, theme, boxes, dark, image, dp, simplified = false) {
               a = horizontal
                 ? w - padding - b / 2
                 : a + 15 * dp + (even ? gap : 0);
-            else if (horizontal && a + b / 2 > w - padding - b - 12 * dp)
+            else if (horizontal && a + b / 2 > w - padding - b - divider)
               return;
             const cx = horizontal ? a : w / 2,
               cy = horizontal ? h / 2 : a;

@@ -45,23 +45,28 @@ private enum class SettingsSection(val title: Int, val icon: androidx.compose.ui
     DRIVER(R.string.car_driver_side, Icons.Rounded.DirectionsCar),
 }
 
+internal val LocalMenuLook = staticCompositionLocalOf<WidgetBox?> { null }
 internal val LocalSettingsDock = staticCompositionLocalOf<WidgetBox?> { null }
 
 // Sample the sidebar palette once per composition. Never replay blur or
 // animated materials for every item in a scrolling settings list.
 @Composable
-private fun Modifier.settingsSurface(radius: androidx.compose.ui.unit.Dp, style: CarGlass): Modifier {
-    val dock = LocalSettingsDock.current ?: return carGlass(radius, style)
+internal fun Modifier.settingsSurface(radius: androidx.compose.ui.unit.Dp, style: CarGlass): Modifier {
+    val menu = LocalMenuLook.current
+    val dock = menu ?: LocalSettingsDock.current ?: return carGlass(radius, style)
     val dark = CarDark
     fun ThemeFill.tint(): Color {
         val color = (if (dark) night else colors).first()
         return color.copy(alpha = color.alpha * opacity / 100f)
     }
     val base = dock.material?.background?.tint() ?: dock.panelTint(dark)
-    if (base.alpha < .5f || (base.luminance() > .45f) == dark) return carGlass(radius, style)
+    if (menu != null) {
+        if (!remember(menu, dark) { menu.readablePage(dark) }) return carGlass(radius, style)
+    } else if (base.alpha < .5f || (base.luminance() > .45f) == dark) return carGlass(radius, style)
+    if (menu != null && style == CarGlass.Page) return widgetSurface(menu)
     val accent = CarAccent
     val tint = when (style) {
-        CarGlass.Selected -> androidx.compose.ui.graphics.lerp(base, accent, .2f)
+        CarGlass.Selected -> androidx.compose.ui.graphics.lerp(base, accent, if (menu == null) .2f else .12f)
         CarGlass.Group -> androidx.compose.ui.graphics.lerp(base, accent, .06f)
         else -> base
     }
@@ -71,6 +76,9 @@ private fun Modifier.settingsSurface(radius: androidx.compose.ui.unit.Dp, style:
     val panel = clip(shape).background(tint)
     return if (width <= 0f) panel else panel.border(width.dp, edge, shape)
 }
+
+@Composable
+private fun menuAccent(default: Color) = if (LocalMenuLook.current != null) CarAccent else default
 
 @Composable
 fun CarSettingsPage(
@@ -307,7 +315,7 @@ private fun AppearanceSettings() {
         FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val shelf by ThemeLibrary.shelf.collectAsState()
-            shelf.installed.values.forEach { installed ->
+            shelf.installed.values.filterNot { it.pack.legacy }.forEach { installed ->
                 val pack = installed.pack
                 val label = when {
                     pack.id == pack.style.id -> carString(pack.style.label)
@@ -374,7 +382,7 @@ private fun WallpaperPicker() {
                         .clip(RoundedCornerShape(12.dp))
                         .border(
                             width = if (selected) 2.dp else 1.dp,
-                            color = if (selected) Color(0xFF2F80ED) else CarMuted.copy(alpha = .25f),
+                            color = if (selected) menuAccent(Color(0xFF2F80ED)) else CarMuted.copy(alpha = .25f),
                             shape = RoundedCornerShape(12.dp),
                         )
                         .background(CarMuted.copy(alpha = .12f)),
@@ -401,17 +409,19 @@ private fun WallpaperPicker() {
                     if (selected) {
                         Box(
                             Modifier.align(Alignment.TopEnd).padding(6.dp).size(20.dp)
-                                .clip(CircleShape).background(Color(0xFF2F80ED)),
+                                .clip(CircleShape).background(menuAccent(Color(0xFF2F80ED))),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(Icons.Rounded.Check, carString(R.string.car_selected), tint = Color.White, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Check, carString(R.string.car_selected),
+                                tint = if (LocalMenuLook.current != null && CarDark) Color.Black else Color.White,
+                                modifier = Modifier.size(18.dp))
                         }
                     }
                 }
                 Spacer(Modifier.height(5.dp))
                 Text(
                     carString(wallpaper.labelRes),
-                    color = if (selected) Color(0xFF2F80ED) else CarMuted,
+                    color = if (selected) menuAccent(Color(0xFF2F80ED)) else CarMuted,
                     fontSize = 12.sp,
                     maxLines = 1,
                 )
@@ -446,8 +456,11 @@ private fun SettingSwitch(
         }
         val base = LocalAppPalette.current
         val style = LocalDesktopStyle.current
-        val palette = remember(base, style) {
-            if (style == DesktopStyle.LIQUID) base else style.palette(base.dark).let {
+        val look = LocalMenuLook.current
+        val accent = CarAccent
+        val palette = remember(base, style, look, accent) {
+            if (look != null) base.copy(accent = accent, onAccent = if (base.dark) Color.Black else Color.White)
+            else if (style == DesktopStyle.LIQUID) base else style.palette(base.dark).let {
                 base.copy(accent = it.accent, onAccent = it.background, secondaryText = it.muted)
             }
         }
@@ -468,7 +481,7 @@ private fun MusicDefaultRow(
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(Icons.Rounded.MusicNote, null, tint = Color(0xFF8B6CFF), modifier = Modifier.size(28.dp))
+        Icon(Icons.Rounded.MusicNote, null, tint = menuAccent(Color(0xFF8B6CFF)), modifier = Modifier.size(28.dp))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(carString(R.string.car_default_music), color = CarInk, fontSize = 16.sp)

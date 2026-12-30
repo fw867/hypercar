@@ -65,6 +65,8 @@ internal fun readThemeJson(bytes: ByteArray, catalog: Boolean = false): JSONObje
     }
 }
 
+internal class LegacyThemeFormat : IllegalArgumentException("Unsupported legacy theme")
+
 internal object ThemeTransfer {
     private const val PREFIX = "hypercar://theme/v1/"
     const val MAX_LINK = 45000
@@ -74,7 +76,7 @@ internal object ThemeTransfer {
     // Also accept plain JSON from theme authors without a signing or registration step.
     fun fromFile(bytes: ByteArray): InstalledTheme {
         if (bytes.size >= 4 && bytes[0].toInt() == 80 && bytes[1].toInt() == 75) {
-            return ThemeArchive.unpack(bytes) { ref, data -> ThemeArchive.decode(data, ThemeImages.MAX_SIDE, ref).recycle() }
+            return ThemeArchive.unpack(bytes, forImport = true) { ref, data -> ThemeArchive.decode(data, ThemeImages.MAX_SIDE, ref).recycle() }
         }
         require(bytes.size in 1..MAX_LINK)
         val text = bytes.decodeToString(throwOnInvalidSequence = true)

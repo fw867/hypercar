@@ -70,7 +70,7 @@ fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
  * 依赖 `dev.rikka.shizuku:api:13.1.5`；`newProcess` 走 `IShizukuService` binder
  * （与 cardeck `shizuku/Shizuku.kt` 同款做法）。
  *
- * **主线程守卫**：每条 exec 都是 `newProcess` + 进程等待，正常 ~100ms、超时上限可达数秒；
+ * **主线程守卫**：常驻只读查询和单次命令都可能阻塞在 Binder 或管道上；
  * cardeck 两次真机 ANR 的共同根因就是主线程 Shell.exec。这里检测到主线程调用时先记日志、
  * 再断言抛 [IllegalStateException]——调用方必须切到后台（如 Dispatchers.IO / Bg.run）。
  *
@@ -99,8 +99,19 @@ object ShizukuTools {
     internal val grantFlow = authorization.grantFlow
     val isReady get() = authorization.grantedBroker != null
     internal val currentGrant get() = authorization.currentGrant
+    private val shellPool = PersistentShellPool<ShizukuAuthorization.Grant>(
+        current = { currentGrant },
+        verify = { verifyGrant() === it },
+        cleanup = java.util.concurrent.Executor { task -> scope.launch { task.run() } },
+    ) { grant ->
+        val service = IShizukuService.Stub.asInterface(grant.binder as IBinder)
+        ShizukuShellProcess(service.newProcess(arrayOf("sh"), null, null))
+    }
 
     fun init(app: android.app.Application) {
+        // Also covers revocation/regrant on one Binder. A delayed collector always
+        // consults the live grant, so it cannot retire a newly authorized session.
+        scope.launch { grantFlow.collect { shellPool.retireStale() } }
         // A single process listener never retains a screen or delivers an old
         // dialog result to another request. The broker, not grantResult, decides.
         Shizuku.addRequestPermissionResultListener { code, _ ->
@@ -203,6 +214,14 @@ object ShizukuTools {
         if (ShellDeadline.requiresAdmission(command)) {
             return execEffect(command, timeoutMs, canStart, trackLaunch = false)
         }
+        val read = ShellRead.parse(command)
+        if (read != null) {
+            val grant = currentGrant ?: return ExecResult(-1, "", "Shizuku 未就绪")
+            val result = ShellDeadline.read(timeoutMs) { remaining, active, lease ->
+                shellPool.execute(grant, read, remaining, lease) { active() && canStart?.invoke() != false && active() }
+            }
+            return if (currentGrant === grant) result else ExecResult(-1, "", "Shizuku 授权已变更")
+        }
         return ShellDeadline.run(timeoutMs) { remaining, active ->
             doExec(command, timeoutMs, { active() && canStart?.invoke() != false && active() }, remaining)
         }
@@ -236,7 +255,14 @@ object ShizukuTools {
         val grant = currentGrant ?: return null
         val command = if (scanResults) "timeout 2 cmd wifi list-scan-results" else "timeout 2 cmd wifi status"
         fun valid() = currentGrant === grant && current()
-        return wifiReader.read(3_000L, ::valid) { doExec(command, 3_000L, ::valid) }
+        val read = checkNotNull(ShellRead.parse(command))
+        val started = System.nanoTime()
+        fun remaining() = 3_000L - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        return wifiReader.read(3_000L, ::valid) {
+            ShellDeadline.read(remaining()) { _, active, lease ->
+                shellPool.execute(grant, read, ::remaining, lease) { active() && valid() && active() }
+            }
+        }
     }
 
     /** 主线程守卫：记录并断言，绝不放行到进程等待。 */
@@ -255,6 +281,8 @@ object ShizukuTools {
         return doExec(command, 2_000)
     }
 
+    // Single-use path. In particular, mutateSetting's canStart consumes its only
+    // admission ticket. Never pass it to the pool's repeatable validity checks.
     private fun doExec(command: String, timeoutMs: Long, canStart: (() -> Boolean)? = null,
                        remaining: () -> Long = { timeoutMs }, sendPermit: ((OutputStream) -> ExecResult?)? = null): ExecResult {
         val binder = rikka.shizuku.Shizuku.getBinder()
@@ -289,6 +317,27 @@ object ShizukuTools {
             ExecResult(-1, "", "命令执行失败：${t.message ?: t.javaClass.simpleName}")
         }
     }
+
+    private class ShizukuShellProcess(private val remote: moe.shizuku.server.IRemoteProcess) : ShellProcess {
+        @Volatile override lateinit var stdin: OutputStream
+        @Volatile override lateinit var stdout: InputStream
+        @Volatile override lateinit var stderr: InputStream
+
+        override fun openPipes(current: () -> Boolean) {
+            check(current())
+            stdin = ParcelFileDescriptor.AutoCloseOutputStream(remote.outputStream)
+            check(current())
+            stdout = ParcelFileDescriptor.AutoCloseInputStream(remote.inputStream)
+            check(current())
+            stderr = ParcelFileDescriptor.AutoCloseInputStream(remote.errorStream)
+        }
+
+        override fun isAlive(): Boolean = remote.alive()
+
+        override fun destroy() {
+            runCatching { remote.destroy() }
+        }
+    }
 }
 
 internal class ShellDispatchCancelled(val cancellation: CancellationException) :
@@ -305,11 +354,15 @@ internal sealed interface ShellMutation {
 // Binder transactions cannot reliably be interrupted. Never wait for a stuck transaction or
 // its cleanup in the caller's coroutine, nor allow a backlog to create unbounded workers.
 internal object ShellDeadline {
-    private val workers = ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS, ArrayBlockingQueue(32),
-        java.util.concurrent.ThreadFactory { task -> Thread(task, "HyperCar-shell").apply { isDaemon = true } }
+    private fun workers(name: String) = ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS, ArrayBlockingQueue(32),
+        java.util.concurrent.ThreadFactory { task -> Thread(task, name).apply { isDaemon = true } }
     ).apply { allowCoreThreadTimeOut(true) }
 
-    // Keep read-only stack queries, diagnostics and audio polling on the original path.
+    // A blocked broker and readers waiting for a lease must not starve one-shot
+    // commands (including map appearance changes). Both queues remain bounded.
+    private val commandWorkers = workers("HyperCar-shell")
+    private val readWorkers = workers("HyperCar-shell-read")
+
     fun requiresAdmission(command: String) = command.startsWith("am ") && command != "am stack list" ||
         command.startsWith("wm set-") || command.startsWith("input ")
 
@@ -387,7 +440,21 @@ internal object ShellDeadline {
         }
     }
 
-    suspend fun run(timeoutMs: Long, block: (() -> Long, () -> Boolean) -> ExecResult): ExecResult {
+    suspend fun read(timeoutMs: Long, block: (() -> Long, () -> Boolean, ShellReadLease) -> ExecResult): ExecResult {
+        val lease = ShellReadLease()
+        return try {
+            runOn(readWorkers, timeoutMs) { remaining, active -> block(remaining, active, lease) }
+        } finally {
+            // A cancelled caller cannot wait for a stuck Binder or pipe to return.
+            lease.cancel()
+        }
+    }
+
+    suspend fun run(timeoutMs: Long, block: (() -> Long, () -> Boolean) -> ExecResult) =
+        runOn(commandWorkers, timeoutMs, block)
+
+    private suspend fun runOn(workers: ThreadPoolExecutor, timeoutMs: Long,
+                              block: (() -> Long, () -> Boolean) -> ExecResult): ExecResult {
         val started = System.nanoTime()
         fun left() = timeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
         val timeout = ExecResult(-1, "", "命令超时")

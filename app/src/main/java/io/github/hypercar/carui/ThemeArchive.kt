@@ -37,7 +37,7 @@ internal object ThemeArchive {
             wall.put(mode, JSONObject().put("image", file).put("sha256", ThemeFormat.hash(data)).put("bytes", data.size))
             assets[file] = data
         }
-        obj.put("api", 2).put("wallpaper", wall)
+        obj.put("api", maxOf(2, obj.getInt("api"))).put("wallpaper", wall)
         val key = ThemeFormat.hash(obj.toString().toByteArray()).take(20)
         val prefix = if (theme.pack.classicSplit) "photo_classic_split_" else "photo_"
         obj.put("id", prefix + key).put("version", 1)
@@ -101,7 +101,7 @@ internal object ThemeArchive {
         return entries.values.toList()
     }
 
-    fun unpack(bytes: ByteArray, validate: (ThemePicture, ByteArray) -> Unit): InstalledTheme {
+    fun unpack(bytes: ByteArray, forImport: Boolean = false, validate: (ThemePicture, ByteArray) -> Unit): InstalledTheme {
         // Only store in memory. Never resolve an archive member name as a filesystem path.
         val expected = directory(bytes)
         val entries = mutableMapOf<String, ByteArray>()
@@ -126,6 +126,9 @@ internal object ThemeArchive {
         val pictures = pack.pictures
         require(entries.keys == pictures.map { it.name }.toSet())
         for (ref in pictures) checkPicture(ref, entries.getValue(ref.name))
+        // The store rejects legacy packages. Check their integrity but never
+        // allocate a decoded wallpaper just to tell the user to update.
+        if (forImport && pack.legacy) throw LegacyThemeFormat()
         for (ref in pictures) validate(ref, entries.getValue(ref.name))
         return InstalledTheme(pack, data.decodeToString(), entries)
     }

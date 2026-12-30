@@ -1,9 +1,40 @@
 package io.github.hypercar.carui
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-internal data class SideDockLayout(val rail: DisplayRect, val page: DisplayRect, val appearance: WidgetBox)
+internal data class SideDockLayout(val rail: DisplayRect, val page: DisplayRect, val appearance: WidgetBox,
+    val menu: DisplayRect = page, val menuLook: WidgetBox? = null)
+
+// Only settings, apps and about use the inset frame. Projection, dialer and
+// navigation keep the original viewport and input coordinates.
+internal fun PageOptions.menuRect(rail: DisplayRect, page: DisplayRect, density: Float): DisplayRect {
+    val top = if (followSideDock) rail.y else page.height * marginTop / 1000
+    val bottom = if (followSideDock) rail.bottom else page.height - page.height * marginBottom / 1000
+    val width = page.width - page.right * marginRight / 1000
+    return if (width >= 240 * density && bottom - top >= 200 * density)
+        DisplayRect(page.x, top, width, bottom - top) else page
+}
+
+// Bound the cost of a large menu background. Keep the gradient, highlight,
+// inner rim and glow, without another full-screen blur or animation clock.
+internal fun PageOptions.menuLook(rail: WidgetBox): WidgetBox {
+    val spec = material ?: rail.material
+    return rail.copy(finish = if (rail.finish == PanelFinish.GLASS) PanelFinish.MATTE else rail.finish,
+        material = spec?.copy(blur = 0, refraction = 0f, motion = null,
+        shadow = 0, texture = "none"), radius = material?.radius ?: rail.radius)
+}
+
+// A page can span the whole text area. Checking only the first stop could
+// leave the opposite side of a gradient unreadable in one of the two modes.
+internal fun WidgetBox.readablePage(dark: Boolean): Boolean {
+    fun readable(color: Color, opacity: Int) =
+        color.alpha * opacity >= 50f && (color.luminance() > .45f) != dark
+    val fill = material?.background ?: return readable(panelTint(dark), 100)
+    return (if (dark) fill.night else fill.colors).all { readable(it, fill.opacity) }
+}
 
 // Both rectangles are relative to the receiver's safe area. Never let an
 // unsuitable sidebar on a different aspect ratio obscure the page or its controls.
@@ -19,9 +50,11 @@ internal fun DesktopPack.sideDockLayout(width: Int, height: Int, density: Float)
     if (rail.height <= 0 || width - rail.right < 240 * density) return null
     val left = rail.right + if (custom != null) gap else 0
     val page = DisplayRect(left, 0, width - left, height)
-    return SideDockLayout(rail, page, if (custom != null) requireNotNull(sideDock)
+    val look = if (custom != null) requireNotNull(sideDock)
         else if (home.buttonSize == 60 && home.dockOptions == DockOptions()) home
-        else home.copy(buttonSize = 60, dockOptions = DockOptions()))
+        else home.copy(buttonSize = 60, dockOptions = DockOptions())
+    val menu = this.page?.takeIf { custom != null && !simplifySidebar }
+    return SideDockLayout(rail, page, look, menu?.menuRect(rail, page, density) ?: page, menu?.menuLook(look))
 }
 
 /**

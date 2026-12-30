@@ -43,10 +43,39 @@ internal fun DisplayRect.inCanvas(w: Int, h: Int): DisplayRect {
 internal data class DockOptions(
     val gap: Int = 0, val alignment: String = "start", val iconSpacing: Int? = null,
     val iconRadius: Int? = null, val iconFrame: Boolean = true, val iconFit: String = "crop",
-    val statusWidth: Int = 0,
+    val statusWidth: Int = 0, val dividerSpacing: Int = 8, val dividerHeight: Int = 30,
+    val horizontalPadding: Int = 12,
 )
 
-internal data class CoverLayout(val size: Int = 0, val horizontal: String = "start", val vertical: String = "center")
+internal data class CoverLayout(
+    val size: Int = 0, val horizontal: String = "start", val vertical: String = "center",
+    val coverPosition: String = "auto", val textAlign: String = "auto",
+    val trackLayout: String = "title_artist", val lyricsHeader: Boolean = false,
+) {
+    fun showHeader(spaceDp: Float) = lyricsHeader && spaceDp >= 112f
+    fun inline(spaceDp: Float) = coverPosition == "left" || spaceDp < 68f + (size.takeIf { it > 0 } ?: 108)
+    val independent get() = coverPosition == "left" || textAlign != "auto"
+    val wantsLyrics get() = trackLayout != "title_artist"
+    fun centered(inset: Boolean) = textAlign == "center" || textAlign == "auto" && inset && horizontal == "center"
+}
+
+// Standard-density preview of the native card. The receiver uses measured
+// constraints so a larger system font can still reduce the space available.
+internal object MusicCardSpace {
+    fun compact(heightDp: Float) = heightDp < 328f
+    fun padding(compact: Boolean) = if (compact) 8 else 18
+    const val APP_ROW = 36
+    const val CONTROLS = 52
+    const val TIME_LINE = 14
+    const val PROGRESS = 27 + TIME_LINE + 10
+    fun available(heightDp: Float) =
+        (heightDp - padding(compact(heightDp)) * 2 - APP_ROW - PROGRESS - CONTROLS).coerceAtLeast(0f)
+}
+
+internal data class PageOptions(
+    val followSideDock: Boolean, val marginTop: Int, val marginBottom: Int, val marginRight: Int,
+    val material: PanelMaterial?,
+)
 
 internal data class WidgetBox(
     val x: Int, val y: Int, val width: Int, val height: Int,
@@ -74,14 +103,16 @@ internal data class DesktopPack(
     val illustrations: List<ThemeIllustration> = emptyList(),
     val wallpaper: ThemeWallpaper? = null,
     val sideDock: WidgetBox? = null,
+    val page: PageOptions? = null, val api: Int = 1,
 ) {
+    val legacy get() = api < 3
     val supportsPortrait get() = widgets[DesktopSlot.MAP]?.portraitBox != null
     // A native split has no fixed coordinates. Keep API 1 catalogs readable by older clients.
     // The id selects geometry only, never the theme's source or import permissions.
     val classicSplit get() = widgets.isEmpty() && (id == "classic_split" || id.startsWith("photo_classic_split_"))
     internal val simplifyHome = ThemeRenderBudget.exceeds(widgets, illustrations)
     internal val simplifySidebar = sideDock != null &&
-        ThemeRenderBudget.exceeds(mapOf(DesktopSlot.DOCK to sideDock), emptyList())
+        ThemeRenderBudget.exceeds(mapOf(DesktopSlot.DOCK to sideDock), emptyList(), page)
     val simplifiedEffects get() = simplifyHome || simplifySidebar
 
     fun canCollapse(slot: DesktopSlot, portrait: Boolean = false): Boolean {
@@ -172,13 +203,15 @@ internal object ThemeFormat {
     }
 
     private fun widget(o: JSONObject, slot: DesktopSlot?, materials: Map<String, PanelMaterial>,
-                       sidebar: Boolean = false): WidgetBox {
+                       sidebar: Boolean = false, enhanced: Boolean = false): WidgetBox {
+        val musicExtras = if (enhanced) setOf("coverPosition", "textAlign", "trackLayout", "lyricsHeader") else emptySet()
+        val dockExtras = if (enhanced) setOf("dividerSpacing", "dividerHeight", "horizontalPadding") else emptySet()
         val allowed = when (slot) {
             DesktopSlot.APP -> fields + "collapseHandle"
-            DesktopSlot.MUSIC -> fields + setOf("collapseHandle", "coverSize", "contentAlign", "contentVertical")
+            DesktopSlot.MUSIC -> fields + musicExtras + setOf("collapseHandle", "coverSize", "contentAlign", "contentVertical")
             DesktopSlot.WEATHER -> fields + setOf("days", "icons")
             DesktopSlot.SPEED, DesktopSlot.COMPASS -> fields + "dial"
-            DesktopSlot.DOCK -> if (sidebar) dockFields - "font" + setOf("gap", "alignment") else dockFields + "statusWidth"
+            DesktopSlot.DOCK -> if (sidebar) dockFields - "font" + setOf("gap", "alignment") else dockFields + "statusWidth" + dockExtras
             null -> fields - "font"
             else -> fields
         }
@@ -205,9 +238,12 @@ internal object ThemeFormat {
                 if (o.has("iconSpacing")) o.number("iconSpacing", 0..36) else null,
                 if (o.has("iconRadius")) o.number("iconRadius", 0..36) else null,
                 o.flag("iconFrame", true), o.choice("iconFit", "crop", "fit"),
-                o.number("statusWidth", 0..320, 0)),
+                o.number("statusWidth", 0..320, 0), o.number("dividerSpacing", 0..24, 8),
+                o.number("dividerHeight", 0..64, 30), o.number("horizontalPadding", 0..24, 12)),
             CoverLayout(o.number("coverSize", 0..160, 0), o.choice("contentAlign", "start", "center"),
-                o.choice("contentVertical", "center", "top", "bottom")))
+                o.choice("contentVertical", "center", "top", "bottom"),
+                o.choice("coverPosition", "auto", "left"), o.choice("textAlign", "auto", "start", "center"),
+                o.choice("trackLayout", "title_artist", "title_lyrics", "lyrics_title"), o.flag("lyricsHeader", false)))
     }
 
     private fun JSONObject.choice(key: String, default: String, vararg alternatives: String) =
@@ -247,10 +283,16 @@ internal object ThemeFormat {
     }
 
     private fun pack(o: JSONObject): DesktopPack {
-        val v2 = o.number("api", 1..2) == 2
+        val api = o.number("api", 1..3)
         val extensions = setOf("materials", "wallpaper", "sideDock")
-        o.only(if (v2) header + extensions else header)
-        if (v2) require(extensions.any(o::has))
+        o.only(when (api) {
+            1 -> header
+            2 -> header + extensions
+            else -> header + extensions + "page"
+        })
+        if (api == 2) require(extensions.any(o::has))
+
+
         val materials = if (o.has("materials")) MaterialFormat.parse(o.getJSONObject("materials")) else emptyMap()
         val wallpaper = if (o.has("wallpaper")) MaterialFormat.wallpaper(o.getJSONObject("wallpaper")) else null
         val style = DesktopStyle.entries.first { it.id == o.text("style", 16) }
@@ -258,13 +300,21 @@ internal object ThemeFormat {
             val obj = o.getJSONObject("widgets")
             obj.keys().asSequence().associate { key ->
                 val slot = DesktopSlot.entries.first { it.name.lowercase() == key }
-                slot to widget(obj.getJSONObject(key), slot, materials)
+                slot to widget(obj.getJSONObject(key), slot, materials, enhanced = api == 3)
             }.also { require(it.keys.containsAll(mandatory)) }
         }
         val art = illustrations(o, widgets, materials)
         val sideDock = if (o.has("sideDock")) {
             require(widgets.isNotEmpty())
             widget(o.getJSONObject("sideDock"), DesktopSlot.DOCK, materials, sidebar = true)
+        } else null
+        val page = if (o.has("page")) {
+            require(sideDock != null)
+            val p = o.getJSONObject("page")
+            p.only(setOf("followSideDock", "marginTop", "marginBottom", "marginRight", "material"))
+            PageOptions(p.flag("followSideDock", true), p.number("marginTop", 0..150, 0),
+                p.number("marginBottom", 0..150, 0), p.number("marginRight", 0..150, 0),
+                if (p.has("material")) materials.getValue(p.text("material", 40)) else null)
         } else null
         val homePanels = widgets.values + art.map { it.panel }
         // The sidebar replaces the desktop, so it never runs concurrently with home effects.
@@ -273,18 +323,39 @@ internal object ThemeFormat {
         if (panels.any { it.portraitBox != null }) {
             require(mandatory.all { widgets.getValue(it).portraitBox != null })
         }
-        require(materials.values.all { m -> panels.any { it.material === m } })
+        require(materials.values.all { m -> page?.material === m || panels.any { it.material === m } })
         return DesktopPack(o.text("id", 40).also { require(identifier.matches(it)) },
             o.text("name", 32), o.text("author", 48), o.number("version", 1..999999),
             o.text("description", 180), style, widgets, o.flag("horizontalDock", false),
             o.flag("insetCover", style == DesktopStyle.MINIMAL),
             o.color("dayAccent", style.day.accent, false), o.color("nightAccent", style.night.accent, true),
-            art, wallpaper, sideDock)
+            art, wallpaper, sideDock, page, api)
+    }
+
+    private fun document(bytes: ByteArray): JSONObject {
+        require(bytes.size in 1..MAX_PACK)
+        return readThemeJson(bytes)
+    }
+
+    // Migration only needs the reserved ID, even if an old widget has
+    // since been retired. Never evaluate old materials or read their assets.
+    data class SavedSelection(val id: String, val pack: DesktopPack?)
+
+    fun savedSelection(bytes: ByteArray): SavedSelection {
+        val obj = document(bytes)
+        val api = obj.number("api", 1..3)
+        val id = obj.text("id", 40).also { require(identifier.matches(it)) }
+        return SavedSelection(id, if (api == 3) pack(obj) else null)
     }
 
     fun parse(bytes: ByteArray): DesktopPack {
-        require(bytes.size in 1..MAX_PACK)
-        return pack(readThemeJson(bytes))
+        val obj = document(bytes)
+        return try {
+            pack(obj)
+        } catch (error: Exception) {
+            if ((obj.opt("api") as? Int ?: 0) in 1..2) throw LegacyThemeFormat()
+            throw error
+        }
     }
 
     fun catalog(bytes: ByteArray): List<ThemeListing> {

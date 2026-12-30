@@ -60,7 +60,7 @@ internal object ThemeRenderBudget {
         }
     }
 
-    fun exceeds(widgets: Map<DesktopSlot, WidgetBox>, art: List<ThemeIllustration>): Boolean {
+    fun exceeds(widgets: Map<DesktopSlot, WidgetBox>, art: List<ThemeIllustration>, page: PageOptions? = null): Boolean {
         if (art.sumOf { it.layers.size } > MAX_LAYERS) return true
         var passes = 0
         var covered = 0L
@@ -75,6 +75,15 @@ internal object ThemeRenderBudget {
         }
         for ((slot, panel) in widgets) account(panel, slot == DesktopSlot.MAP || slot == DesktopSlot.APP)
         for (drawing in art) account(drawing.panel, false, drawing)
+        if (page != null) {
+            val rail = widgets.getValue(DesktopSlot.DOCK)
+            val menuCost = page.menuLook(rail).passes(false)
+            // In either orientation the rail and the page never overlap. Reserve the
+            // entire remaining safe area, even when the theme asks for margins.
+            val maxRail = maxOf(rail.width * rail.height, rail.portraitBox?.let { it.width * it.height } ?: 0)
+            covered = maxOf(menuCost * SCREEN, covered + menuCost * (SCREEN - maxRail))
+            passes += menuCost
+        }
         return passes > MAX_PASSES || covered > 8 * SCREEN || animated > SCREEN
     }
 }
@@ -93,5 +102,8 @@ internal fun DesktopPack.forRendering(): DesktopPack {
         illustrations = if (simplifyHome) emptyList() else illustrations,
         widgets = if (simplifyHome) widgets.mapValues { it.value.simplified() } else widgets,
         sideDock = if (simplifySidebar) sideDock?.simplified() else sideDock,
+        // The copy recomputes its budget. Drop the menu override as a whole so
+        // it cannot regain custom margins once the costly rail is simplified.
+        page = if (simplifySidebar) null else page,
     )
 }

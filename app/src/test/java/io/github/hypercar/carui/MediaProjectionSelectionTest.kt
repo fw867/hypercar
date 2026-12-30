@@ -33,6 +33,22 @@ class MediaProjectionSelectionTest {
 
     private val app = MusicApps.Entry("com.ss.android.ugc.aweme", "Douyin", null)
 
+    @Test fun onlyManuallyOpenedShortVideoCardsFloatTheToolbar() {
+        for (pkg in ShortVideoApps.packages + listOf("com.tencent.qqmusic", "example.custom")) {
+            val automatic = ProjectedCardToolbar.forApp(pkg, automatic = true)
+            assertEquals(ProjectedCardToolbar.NONE, automatic)
+            assertEquals(0, automatic.insetDp)
+            val manual = ProjectedCardToolbar.forApp(pkg, automatic = false)
+            if (pkg in ShortVideoApps.packages) {
+                assertEquals(ProjectedCardToolbar.FLOATING, manual)
+                assertEquals(0, manual.insetDp)
+            } else {
+                assertEquals(ProjectedCardToolbar.INLINE, manual)
+                assertEquals(44, manual.insetDp)
+            }
+        }
+    }
+
     @Test fun moreAppsUsesFullCanvasThenReusesTheLaunchAtThemedCardDensity() {
         val phone = PhoneProjectionSize(1208, 2624, 480)
         for (pkg in listOf("com.luna.music", app.packageName, "example.custom")) {

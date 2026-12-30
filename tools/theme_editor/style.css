@@ -37,6 +37,16 @@ header {
   height: 62px;
   border-bottom: 1px solid var(--line);
 }
+#themeApi {
+  flex: none;
+  white-space: nowrap;
+  color: var(--mint);
+  background: #172f48;
+  border: 1px solid #34536d;
+  border-radius: 6px;
+  padding: 1px 7px;
+  font: 600 12px/1.6 "Segoe UI", sans-serif;
+}
 strong {
   font-size: 18px;
   letter-spacing: -0.4px;

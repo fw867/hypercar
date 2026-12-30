@@ -1,4 +1,4 @@
-﻿@file:Suppress("DEPRECATION")   // Icons.Rounded.ArrowBack 建议换 AutoMirrored 版，本文件暂保留
+@file:Suppress("DEPRECATION")   // Icons.Rounded.ArrowBack 建议换 AutoMirrored 版，本文件暂保留
 package io.github.hypercar.carui
 
 import android.graphics.Bitmap
@@ -40,7 +40,7 @@ fun CarAboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
     Column(
         modifier
             .fillMaxWidth()
-            .carGlass(22.dp, CarGlass.Page)
+            .settingsSurface(22.dp, CarGlass.Page)
             .verticalScroll(rememberScrollState())
             .padding(26.dp),
     ) {
@@ -54,7 +54,7 @@ fun CarAboutPage(modifier: Modifier = Modifier, onBack: () -> Unit) {
 
         Spacer(Modifier.height(18.dp))
         Column(
-            Modifier.fillMaxWidth().carGlass(18.dp, CarGlass.Group).padding(24.dp),
+            Modifier.fillMaxWidth().settingsSurface(18.dp, CarGlass.Group).padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             icon?.let {

@@ -28,6 +28,7 @@
     <string name="car_duration_minutes">%1$d min</string>
     <string name="car_resize_cards">Drag to resize cards. Double-tap to reset.</string>
     <string name="car_switch_music_source">Switch music source</string>
+    <string name="car_switch_projected_app">Switch projected app</string>
     <string name="car_open_in_music_card">Open in music card</string>
     <string name="car_expand_projected_app">Expand projected app</string>
     <string name="car_map_fullscreen">Open fullscreen map</string>
@@ -288,6 +289,11 @@
     <string name="theme_preview_night">Night preview</string>
     <string name="theme_save_selection">Select theme</string>
     <string name="theme_selected_name">Selected · %1$s</string>
+    <string name="theme_legacy">Legacy format</string>
+    <string name="theme_legacy_update">Your installed copy uses an older format. This preview shows the update. Download and select it to apply it on the next connection.</string>
+    <string name="theme_legacy_hint">This theme uses an older format. Download an update or re-export it with the latest Theme Studio.</string>
+    <string name="theme_legacy_export">This file is for migration only. Open it in the latest Theme Studio and export a new copy before importing or sharing. Existing wallpaper images are included.</string>
+    <string name="theme_legacy_fallback">Your previous theme is outdated. Classic Split is now selected. Your saved theme is still available.</string>
     <string name="theme_preview_only">Previews only. Your day and night settings stay the same.</string>
     <string name="theme_layout_stock">Collapse the music or app panel to see more of the map.</string>
     <string name="theme_layout_fixed">Panels stay open in this theme.</string>

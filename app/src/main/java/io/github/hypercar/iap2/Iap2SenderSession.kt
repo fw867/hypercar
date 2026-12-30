@@ -633,6 +633,8 @@ class Iap2SenderSession internal constructor(
                     "（清单不完整不能反证「不支持」；车机对未声明消息通常照常处理）",
             )
         }
+        // 0x4301 may arrive in either wait and still fail validation.
+        var receivedStartSession = false
         val wifiFromExchange: Iap2Messages.WifiConfiguration? =
             if (!legacyWifiExchange) {
                 null
@@ -653,6 +655,7 @@ class Iap2SenderSession internal constructor(
                         return@expectAnyOrNull true
                     }
                     if (frame.messageId == Iap2MessageIds.CARPLAY_START_SESSION) {
+                        receivedStartSession = true
                         val reported = Iap2Messages.parseStartSession(frame.body)
                         val start = resolveStartSessionWhileWaiting(frame, reported) ?: return@expectAnyOrNull false
                         if (!id85 || start.wirelessAp != null) return@expectAnyOrNull true
@@ -678,12 +681,12 @@ class Iap2SenderSession internal constructor(
                         wireless = if (eaOnlyBootstrap) WirelessGreeting.OMIT else WirelessGreeting.FIRST,
                         lincolnLegacyBootstrap = lincolnLegacyBootstrap,
                     )
-                    log("iap2 0x5703 1.5s 未到——强制重发设备状态问候，继续等待")
+                    log("iap2 1.5s 内未取得可用的 0x5703——强制重发设备状态问候，继续等待")
                     parsed = awaitCredentials(rescueDeadline(wifiDeadline, WIFI_RESCUE_RETRY_MILLIS))
                 }
                 if (parsed == null && stillExpectsLegacyWifi()) {
                     send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
-                    log("iap2 0x5702 重发一次（首次仅链路 ACK）")
+                    log("iap2 0x5702 重发一次（仍无可用热点参数）")
                     parsed = awaitCredentials(wifiDeadline)
                 }
                 if (peerIdentification !== wifiIdentity && waitsForCarPlayWindow()) {
@@ -697,9 +700,9 @@ class Iap2SenderSession internal constructor(
                     if (!stillExpectsLegacyWifi()) {
                         log("iap2 新声明切换到 0x4300/0x4301")
                     } else if (peerIdentification?.let(::usesBoxLegacyWifiBootstrap) == true) {
-                        log("iap2 旧式 0x5703 尚未到达，继续保活探测")
+                        log("iap2 尚无可用的旧式 0x5703，继续保活探测")
                     } else {
-                        log("iap2 0x5703 未在窗口内到达——改走 0x4300/0x4301（新版协议自带 AP 信息）")
+                        log("iap2 窗口内未取得可用的 0x5703——改走 0x4300/0x4301（新版协议自带 AP 信息）")
                     }
                     null
                 } else if (parsed.messageId == Iap2MessageIds.CARPLAY_START_SESSION) {
@@ -769,6 +772,7 @@ class Iap2SenderSession internal constructor(
                 null
             } else {
                 expectAnyOrNull(setOf(Iap2MessageIds.CARPLAY_START_SESSION), minOf(deadline, nanoTime() + startSessionWindow)) {
+                    receivedStartSession = true
                     resolveStartSessionWhileWaiting(it) != null
                 }
             }
@@ -783,7 +787,9 @@ class Iap2SenderSession internal constructor(
                 // 2 分 35 秒（cardeck 2026-10-18 日志）。措辞保留「稍后可能补发」的预期。
                 val latestDeclaresStartSession = peerIdentification?.declaresSend(Iap2MessageIds.CARPLAY_START_SESSION)
                 log(
-                    if (latestDeclaresStartSession == true) {
+                    if (receivedStartSession) {
+                        "iap2 已收到 0x4301，未取得可用端点，继续等待有效报文"
+                    } else if (latestDeclaresStartSession == true) {
                         "iap2 0x4301 在 ${startSessionWindow / 1_000_000_000}s 窗口内未到" +
                             "（车机声明会发——可能稍后补发，保活期间收到会重新回调端点）"
                     } else if (latestDeclaresStartSession == false) {
@@ -1313,12 +1319,13 @@ class Iap2SenderSession internal constructor(
             log("iap2 rx=0x5703 ignored: superseded hotspot credentials")
             return null
         }
-        return reported.takeIf { canUseConfiguration(resolved) }
+        return reported.takeIf { canUseConfiguration(resolved, frame.messageId) }
     }
 
-    private fun canUseConfiguration(configuration: Iap2Messages.WifiConfiguration?): Boolean {
+    private fun canUseConfiguration(configuration: Iap2Messages.WifiConfiguration?, messageId: Int): Boolean {
         if (configuration == null || wifiSecuritySupported(configuration.securityType, configuration.passphrase)) return true
-        log("iap2 Wi-Fi credentials ignored: unsupported hotspot security or password format (security=${configuration.securityType})")
+        val reason = io.github.hypercar.net.CarWifiJoinPolicy.rejectionReason(configuration.securityType, configuration.passphrase)
+        log("iap2 rx=0x${messageId.toString(16)} Wi-Fi credentials ignored: reason=$reason security=${configuration.securityType}")
         return false
     }
 
@@ -1326,7 +1333,7 @@ class Iap2SenderSession internal constructor(
         publishEndpoint {
             if (channel.linkGeneration != linkGeneration) return@publishEndpoint null
             val configuration = wifiHistory.resolveLegacy(reported, wifi) ?: return@publishEndpoint null
-            if (!canUseConfiguration(configuration)) return@publishEndpoint null
+            if (!canUseConfiguration(configuration, Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION)) return@publishEndpoint null
             val sameHotspot = wifi?.let {
                 it.matchesCredentials(configuration) &&
                     configuration.bssid == it.bssid &&
@@ -1363,7 +1370,7 @@ class Iap2SenderSession internal constructor(
     ): Iap2Messages.StartSession? {
         if (waitingForRestoredLegacyCredentials() || bmwWifiSwitchAwaitingDeclaration()) return null
         val start = reported?.let { wifiHistory.resolve(it, wifi) }
-            ?.takeIf { canUseConfiguration(it.credential) }?.start
+            ?.takeIf { canUseConfiguration(it.credential, frame.messageId) }?.start
         if (start?.hasTransportData() == true) return start
         logStartSessionFields(frame)
         log("iap2 rx=0x4301 ignored while waiting: invalid, empty or retired endpoint")
@@ -1387,7 +1394,7 @@ class Iap2SenderSession internal constructor(
         val accepted = publishEndpoint {
             if (channel.linkGeneration != linkGeneration) return@publishEndpoint null
             val resolved = wifiHistory.resolve(parsed, previousWifi) ?: return@publishEndpoint null
-            if (!resolved.start.hasTransportData() || !canUseConfiguration(resolved.credential)) return@publishEndpoint null
+            if (!resolved.start.hasTransportData() || !canUseConfiguration(resolved.credential, frame.messageId)) return@publishEndpoint null
             if (profile.id == HeadUnitProfiles.BMW_ID85.id && previous?.ipAddresses?.isNotEmpty() == true &&
                 parsed.ipAddresses.isEmpty() && parsed.airPlayPort > 0) {
                 val credentials = resolved.credential
@@ -1421,6 +1428,8 @@ class Iap2SenderSession internal constructor(
                 }
             }
         }
+        // A rejected late report did not publish a new endpoint. Preserve phase one's existing fallback.
+        if (!accepted && !phase1) return null
         val endpoint = endpointOf(lastStartSession, wifi)
         if (accepted) {
             val current = checkNotNull(lastStartSession)

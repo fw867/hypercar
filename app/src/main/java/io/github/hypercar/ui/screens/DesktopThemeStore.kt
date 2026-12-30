@@ -164,15 +164,19 @@ internal class DesktopPreviewLayout(layout: CarHomeArrangement, split: Boolean) 
     val mapRight = if (!split) right else if (layout.mapOnRight) right - 7f else cardLeft - 7f
 }
 
+// Effects may be simplified, but the home geometry stays the same. Use the
+// same reference size for the scene picker and the preview itself.
+internal fun DesktopPack.hasPreviewLayout(): Boolean =
+    if (supportsPortrait) resolve(540, 960, 1f).isNotEmpty()
+    else resolve(1280, 480, 1f).isNotEmpty()
+
 /** Synthetic route and album. No live map, media session or extra virtual display. */
 @Composable
 internal fun DesktopPreview(source: DesktopPack, night: Boolean,
-    pending: Map<String, ByteArray> = emptyMap(), compact: Boolean = false) {
+    pending: Map<String, ByteArray> = emptyMap(), compact: Boolean = false,
+    scene: ThemeScene = ThemeScene.HOME) {
     val pack = remember(source) { source.forRendering() }
-    val custom = remember(pack) {
-        if (pack.supportsPortrait) pack.resolve(540, 960, 1f).isNotEmpty()
-        else pack.resolve(1280, 480, 1f).isNotEmpty()
-    }
+    val custom = remember(source) { source.hasPreviewLayout() }
     val style = pack.style
     val colors = pack.palette(night)
     val display by CarDisplayLayout.state.collectAsState()
@@ -182,7 +186,7 @@ internal fun DesktopPreview(source: DesktopPack, night: Boolean,
     val dial = remember(pack, night) { if (pack.widgets.values.any { it.gtDial }) GtDial(night) else null }
     val icons = listOf(colors.accent, Color(0xFF2DAA89), Color(0xFFEA6C50), Color(0xFF517DFF), colors.ink)
     val portrait = custom && pack.supportsPortrait
-    val canvasW = if (portrait) 180 else 360
+    val canvasW = if (portrait) 180 else if (custom) 400 else 360
     val canvasH = if (portrait) 320 else 150
     val wall = pack.wallpaper?.layer(night)
     val bitmap = previewWallpaper(wall, pending, if (compact) 256 else 480)
@@ -198,8 +202,9 @@ internal fun DesktopPreview(source: DesktopPack, night: Boolean,
                 val h = (image.height * ratio).toInt()
                 drawImage(image, dstOffset = IntOffset((canvasW - w) / 2, (canvasH - h) / 2), dstSize = IntSize(w, h))
             }
-            if (wall != null) drawRect(if (night) Color.Black.copy(.22f) else Color.White.copy(.10f), size = area)
+            if (wall != null && wall.fill == null) drawRect(if (night) Color.Black.copy(.22f) else Color.White.copy(.10f), size = area)
             if (custom) {
+                if (scene == ThemeScene.MENU && previewMenu(pack, night, canvasW, canvasH)) return@scale
                 pack.illustrations.forEachIndexed { i, art ->
                     val rect = art.panel.rect(canvasW, canvasH)
                     inset(rect.x.toFloat(), rect.y.toFloat(), size.width - rect.right, size.height - rect.bottom) {
@@ -216,7 +221,7 @@ internal fun DesktopPreview(source: DesktopPack, night: Boolean,
                             cornerRadius = corner, style = Stroke(panel.border * .5f))
                     }
                 }
-                previewWidgets(pack, night, dial, canvasW, canvasH)
+                previewWidgets(pack, night, dial, canvasW, canvasH, scene)
                 return@scale
             }
             fun panel(x: Float, y: Float, w: Float, h: Float, color: Color, r: Float) {
@@ -280,7 +285,8 @@ private fun DrawScope.previewPlayer(style: DesktopStyle, night: Boolean, w: Floa
     }
 }
 
-private fun DrawScope.previewWidgets(pack: DesktopPack, night: Boolean, instrument: GtDial?, canvasW: Int, canvasH: Int) {
+private fun DrawScope.previewWidgets(pack: DesktopPack, night: Boolean, instrument: GtDial?, canvasW: Int, canvasH: Int,
+                                     scene: ThemeScene) {
     val colors = pack.palette(night)
     for (slot in listOf(DesktopSlot.MAP, DesktopSlot.ALBUM, DesktopSlot.CLOCK, DesktopSlot.WEATHER,
         DesktopSlot.SPEED, DesktopSlot.COMPASS, DesktopSlot.LYRICS, DesktopSlot.MUSIC, DesktopSlot.DOCK)) {
@@ -290,15 +296,19 @@ private fun DrawScope.previewWidgets(pack: DesktopPack, night: Boolean, instrume
         val h = rect.height.toFloat()
         translate(rect.x.toFloat(), rect.y.toFloat()) {
             clipRect(0f, 0f, w, h) {
-                val corner = CornerRadius(widget.radius * .29f)
-                val material = widget.material?.let { PanelPaint(it, Size(w, h), night, widget.radius, .29f) }
+                val unit = if (pack.supportsPortrait) 1f / 3 else canvasW / 1280f
+                val corner = CornerRadius(widget.radius * unit)
+                val material = widget.material?.let { PanelPaint(it, Size(w, h), night, widget.radius, unit) }
                 if (material != null) material.behind(this)
                 else drawRoundRect(widget.panelTint(night), size = Size(w, h), cornerRadius = corner)
                 if (widget.gtDial && instrument != null) {
                     instrument.draw(this, w, h, slot, if (slot == DesktopSlot.SPEED) 68 else 45, widget.font)
                 } else when (slot) {
                     DesktopSlot.MAP -> previewRoute(night, w / 2f, h, w)
-                    DesktopSlot.MUSIC -> if (h < 102f) {
+                    DesktopSlot.MUSIC -> if (!pack.legacy && (pack.insetCover || widget.coverLayout.independent ||
+                        widget.coverLayout.wantsLyrics || scene == ThemeScene.LYRICS)) {
+                        previewTrack(pack, widget, night, w, h, scene == ThemeScene.LYRICS)
+                    } else if (h < 102f) {
                         val side = minOf(h * .35f, w * .25f)
                         val start = Offset(w * .08f, h * .21f)
                         drawRoundRect(Brush.linearGradient(listOf(Color(0xFFFFAD72), Color(0xFF963766)),
@@ -314,7 +324,9 @@ private fun DrawScope.previewWidgets(pack: DesktopPack, night: Boolean, instrume
                             scale(factor, pivot = Offset.Zero) { previewPlayer(pack.style, night, 109f, pack) }
                         }
                     }
-                    DesktopSlot.DOCK -> repeat(5) { i ->
+                    DesktopSlot.DOCK -> if (pack.api == 3 && pack.horizontalDock) {
+                        previewDock(pack, widget, night, w, h)
+                    } else repeat(5) { i ->
                         val f = (i + .5f) / 5f
                         val p = if (pack.horizontalDock) Offset(w * f, h / 2) else Offset(w / 2, h * f)
                         drawCircle(listOf(colors.accent, Color(0xFF19AE81), Color(0xFFED764F),
