@@ -108,7 +108,7 @@ class WifiJoiner(
      * 无 Shizuku 或 ROM 不支持静默选择时，首次可能需要系统确认。
      *
      * @param ssid 热点名（可能含空格/中文）。
-     * @param psk  热点密码；空=开放热点；WEP 形态返回 [JoinResult.Unsupported]。
+     * @param psk  热点密码，或 64 位十六进制的 WPA2 原始密钥；空=开放热点；WEP 形态返回 [JoinResult.Unsupported]。
      */
     internal suspend fun joinCarHotspotSilently(ssid: String, psk: String,
         verifiedFallback: suspend (allowShell: Boolean) -> Network? = { null },
@@ -355,10 +355,15 @@ class WifiJoiner(
                     setPreferredChannelsFrequenciesMhz(intArrayOf(frequency))
                 when (security) {
                     CarWifiJoinPolicy.Security.OPEN -> Unit
-                    CarWifiJoinPolicy.Security.WPA2 -> setWpa2Passphrase(psk)
+                    CarWifiJoinPolicy.Security.WPA2 -> setWpa2Passphrase(RawWpaKey.builderPassphrase(psk))
                     CarWifiJoinPolicy.Security.WPA3 -> setWpa3Passphrase(psk)
                 }
-            }.build()
+            }.build().let { RawWpaKey.applyTo(it, psk) }
+            if (specifier == null) {
+                diagnose("raw_wpa_key_unsupported sdk=${android.os.Build.VERSION.SDK_INT}")
+                lastFailureReason = "热点名称或密码无法构造有效入网请求；保留现有连接"
+                return@withContext JoinResult.Unsupported
+            }
 
             // app 专属网络：只能加 TRANSPORT_WIFI + specifier，
             // 不能声明 NET_CAPABILITY_INTERNET（车机热点本就无外网，且 specifier 网络不允许）。
@@ -982,7 +987,7 @@ class WifiJoiner(
             return try {
                 WifiNetworkSpecifier.Builder().apply {
                     setSsid(ssid)
-                    if (passphrase.isNotEmpty()) setWpa2Passphrase(passphrase)
+                    if (passphrase.isNotEmpty()) setWpa2Passphrase(RawWpaKey.builderPassphrase(passphrase))
                 }.build()
                 true
             } catch (_: IllegalArgumentException) { false }

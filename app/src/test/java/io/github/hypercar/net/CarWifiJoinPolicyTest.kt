@@ -6,7 +6,7 @@ import org.junit.Test
 class CarWifiJoinPolicyTest {
     @Test fun unsupportedCredentialsReportOnlyTheReasonAndKeepTheExistingLimits() {
         for (size in listOf(7, 64)) {
-            val password = "a".repeat(size)
+            val password = "q".repeat(size)
             assertNull(CarWifiJoinPolicy.security(2, password))
             assertEquals("unsupported_passphrase_length", CarWifiJoinPolicy.rejectionReason(2, password))
         }
@@ -16,6 +16,17 @@ class CarWifiJoinPolicyTest {
         assertEquals("missing_passphrase", CarWifiJoinPolicy.rejectionReason(2, ""))
         assertEquals("unsupported_security", CarWifiJoinPolicy.rejectionReason(1, ""))
         assertEquals("unsupported_by_device", CarWifiJoinPolicy.rejectionReason(4, "valid-pass"))
+    }
+
+    @Test fun rawWpa2KeyIsAcceptedWhereverAWpa2PassphraseIs() {
+        val key = "0123456789abcdef".repeat(4)
+        for (declared in listOf(null, 0, 2, 3))
+            assertEquals(CarWifiJoinPolicy.Security.WPA2, CarWifiJoinPolicy.security(declared, key))
+        assertNull(CarWifiJoinPolicy.security(4, key))
+        assertEquals("raw_key_for_wpa3", CarWifiJoinPolicy.rejectionReason(4, key))
+        for (declared in listOf(1, 99)) assertNull(CarWifiJoinPolicy.security(declared, key))
+        for (password in listOf(key + "0", key.dropLast(1) + "g"))
+            assertEquals("unsupported_passphrase_length", CarWifiJoinPolicy.rejectionReason(2, password))
     }
 
     @Test fun secondaryStationNeedsEvidenceThatTheShellPickerHasNotSelectedAnAp() {

@@ -18,6 +18,8 @@ internal object CarWifiJoinPolicy {
     private fun invalidCredential(declared: Int?, password: String): String? = when {
         declared == 1 || declared != null && declared !in 0..4 -> "unsupported_security"
         password.isEmpty() -> if (declared == null || declared == 0) null else "missing_passphrase"
+        // WPA3-Personal derives its key from the passphrase; the raw WPA2 key cannot replace it.
+        RawWpaKey.matches(password) -> if (declared == 4) "raw_key_for_wpa3" else null
         password.length !in 8..63 -> "unsupported_passphrase_length"
         else -> null
     }
@@ -30,7 +32,7 @@ internal object CarWifiJoinPolicy {
         invalidCredential(declared, password) != null -> null
         password.isEmpty() -> Security.OPEN
         declared == 4 -> Security.WPA3
-        else -> Security.WPA2 // legacy 0-with-password and WPA2/WPA3 transition keep WPA2
+        else -> Security.WPA2 // legacy 0-with-password, raw keys and WPA2/WPA3 transition keep WPA2
     }
 
     // The unqualified legacy channel number is not enough to infer a 6 GHz band.

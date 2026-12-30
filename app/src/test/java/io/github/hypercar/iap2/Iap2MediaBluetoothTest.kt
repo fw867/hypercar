@@ -1825,6 +1825,18 @@ class Iap2MediaBluetoothTest {
         assertFalse(lines.any { invalid in it || "rejected-ap" in it || "仍回调端点" in it })
     }
 
+    @Test fun rawWpaKeyIsPublishedUnchangedAndStaysOutOfTheLog() {
+        val key = "0123456789abcdef".repeat(4)
+        val channel = Channel(wifiReply = wifiCredentials("raw-key-ap", key))
+        val lines = mutableListOf<String>()
+        val reports = mutableListOf<CarPlayEndpoint>()
+        val sender = Iap2SenderSession(channel, lines::add, onEndpoint = reports::add,
+            profile = HeadUnitProfiles.WINPLAY, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
+        assertEquals("raw-key-ap", sender.run(10_000).ssid)
+        assertEquals(key, reports.last().passphrase)
+        assertFalse(lines.any { key in it || "credentials ignored" in it })
+    }
+
     @Test fun unsupportedSecurityNeverPublishesOrReplacesTheCurrentRoute() {
         val peer = "00:11:22:33:44:55"
         val history = Iap2WifiCredentialHistory().forReceiver(peer)
