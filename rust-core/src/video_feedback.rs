@@ -107,12 +107,28 @@ impl FeedbackTarget {
     }
 }
 
+// Shared only by the visible scenes of one granted stream. A new showUI,
+// even on the same TCP connection, starts a separate timing observation.
+#[derive(Debug)]
+pub(crate) struct InstrumentActivation {
+    show: std::time::Instant,
+    revision: u64,
+    positive: AtomicBool,
+}
+
+impl InstrumentActivation {
+    pub(crate) fn new(show: std::time::Instant, revision: u64) -> Arc<Self> {
+        Arc::new(Self { show, revision, positive: AtomicBool::new(false) })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct InstrumentTarget {
     pub stream_id: u64,
     display: Arc<str>,
     pub source: (u64, u64),
     grant: Option<Weak<AtomicBool>>,
+    activation: Option<Arc<InstrumentActivation>>,
 }
 
 impl InstrumentTarget {
@@ -120,8 +136,13 @@ impl InstrumentTarget {
     // The frame loop alone owns this token, from a successful write to withdrawal.
     pub fn publish(p: &mut Pipeline, rtsp: u64, stream_id: u64, display: &str, source: (u64, u64),
         grant: Option<&Arc<AtomicBool>>) -> Option<Arc<Self>> {
+        Self::publish_timed(p, rtsp, stream_id, display, source, grant, None)
+    }
+
+    pub(crate) fn publish_timed(p: &mut Pipeline, rtsp: u64, stream_id: u64, display: &str, source: (u64, u64),
+        grant: Option<&Arc<AtomicBool>>, activation: Option<Arc<InstrumentActivation>>) -> Option<Arc<Self>> {
         if p.control_trace_id != Some(rtsp) || grant.is_some_and(|g| !g.load(Ordering::Acquire)) { return None; }
-        let target = Arc::new(Self { stream_id, display: Arc::from(display), source,
+        let target = Arc::new(Self { stream_id, display: Arc::from(display), source, activation,
             grant: grant.map(Arc::downgrade) });
         p.instrument_video = Arc::downgrade(&target);
         Some(target)
@@ -156,19 +177,32 @@ impl FeedbackTrace {
             Report::Feedback => ("CLUSTER-FEEDBACK", &mut self.last_instrument),
             Report::Metrics => ("CLUSTER-METRICS", &mut self.last_metrics),
         };
-        if previous.as_ref().is_some_and(|(last, at)|
-            last.ptr_eq(requested) && now_ms.saturating_sub(*at) < 10_000) { return None; }
+        let throttled = previous.as_ref().is_some_and(|(last, at)|
+            last.ptr_eq(requested) && now_ms.saturating_sub(*at) < 10_000);
         // Do not extend the sender lifetime while parsing a late reply.
-        let (id, display, (card, scene)) = requested.upgrade().map(|t| (t.stream_id, t.display.clone(), t.source))?;
+        let (id, display, (card, scene), activation) = requested.upgrade()
+            .map(|t| (t.stream_id, t.display.clone(), t.source, t.activation.clone()))?;
+        if throttled {
+            // Throttle log output, not detection. A short show may have only
+            // one positive report, immediately after an empty or zero poll.
+            let timing = activation.as_ref()?;
+            if timing.positive.load(Ordering::Relaxed) || body.is_empty() { return None; }
+        }
         let stats = stats_for(body, id, 111, Some(&display), report);
-        {
+        let positive = stats.rfps.is_some_and(|fps| fps > 0.0);
+        if throttled && !positive { return None; }
+        let first_positive = {
             let p = pipeline.lock();
             if p.control_trace_id != Some(rtsp) || !p.instrument_video.ptr_eq(requested) ||
                 !requested.upgrade().is_some_and(|t| t.selected()) { return None; }
-        }
+            positive && activation.as_ref().is_some_and(|timing| !timing.positive.swap(true, Ordering::Relaxed))
+        };
+        if throttled && !first_positive { return None; }
+        let timing = activation.as_ref().map(|t| format!(" revision={} show_to_report_ms={} first_positive_rfps={first_positive}",
+            t.revision, t.show.elapsed().as_millis())).unwrap_or_default();
         *previous = Some((requested.clone(), now_ms));
         let field = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into());
-        Some(format!("{tag}: RTSP#{rtsp} CSeq={cseq} type=111 streamConnectionID={id} card={card} scene={scene} stats={} rfps={} ltnc={} body={}B container={} rows={} monoMs={now_ms} receiver_display=unknown",
+        Some(format!("{tag}: RTSP#{rtsp} CSeq={cseq} type=111 streamConnectionID={id} card={card} scene={scene} stats={} rfps={} ltnc={} body={}B container={} rows={} monoMs={now_ms}{timing} receiver_display=unknown",
             stats.state, field(stats.rfps), field(stats.latency), body.len(), stats.container, stats.rows))
     }
 
@@ -222,6 +256,47 @@ mod tests {
 
     fn feedback(rows: Vec<(Value, Value)>) -> Vec<u8> {
         bplist::encode(&Value::dict(vec![("statsDictionary", Value::Dict(rows))]))
+    }
+
+    #[test]
+    fn id85_first_positive_rate_is_visible_after_zero_but_not_after_stop() {
+        let pipeline = Mutex::new(Pipeline::new());
+        pipeline.lock().control_trace_id = Some(3);
+        let grant = Arc::new(AtomicBool::new(true));
+        let timing = InstrumentActivation::new(std::time::Instant::now(), 8);
+        let target = InstrumentTarget::publish_timed(&mut pipeline.lock(), 3, 7, "ic", (1, 1),
+            Some(&grant), Some(timing.clone())).unwrap();
+        let requested = Arc::downgrade(&target);
+        let mut trace = FeedbackTrace::default();
+        let body = |rate| bplist::encode(&Value::dict(vec![("7", Value::dict(vec![
+            ("stty", Value::int(111)), ("rfps", Value::int(rate))]))]));
+        let zero = trace.instrument_metrics(&pipeline, &requested, 3, 1, &body(0), 10).unwrap();
+        assert!(zero.contains("first_positive_rfps=false"));
+        assert!(trace.instrument_metrics(&pipeline, &requested, 3, 2, &body(0), 11).is_none());
+        let positive = trace.instrument_metrics(&pipeline, &requested, 3, 3, &body(3), 12).unwrap();
+        assert!(positive.contains("revision=8 show_to_report_ms=") && positive.contains("first_positive_rfps=true"));
+        assert!(trace.instrument_metrics(&pipeline, &requested, 3, 4, &body(3), 13).is_none());
+        assert!(trace.instrument_metrics(&pipeline, &requested, 3, 5, &body(3), 2010).is_none());
+        grant.store(false, Ordering::Release);
+        assert!(trace.instrument_metrics(&pipeline, &requested, 3, 6, &body(3), 10510).is_none());
+    }
+
+    #[test]
+    fn id85_late_positive_cannot_consume_the_current_scenes_first_report() {
+        let pipeline = Mutex::new(Pipeline::new());
+        pipeline.lock().control_trace_id = Some(3);
+        let timing = InstrumentActivation::new(std::time::Instant::now(), 9);
+        let publish = |scene| InstrumentTarget::publish_timed(&mut pipeline.lock(), 3, 7, "ic", (1, scene),
+            None, Some(timing.clone())).unwrap();
+        let old = publish(1);
+        let new = publish(2);
+        let mut trace = FeedbackTrace::default();
+        let body = feedback(vec![(Value::str("7"), Value::dict(vec![
+            ("stty", Value::int(111)), ("rfps", Value::int(5))]))]);
+        assert!(trace.instrument(&pipeline, &Arc::downgrade(&new), 3, 1, &[], 10).is_some());
+        assert!(trace.instrument(&pipeline, &Arc::downgrade(&old), 3, 2, &body, 11).is_none());
+        let live = trace.instrument(&pipeline, &Arc::downgrade(&new), 3, 3, &body, 12).unwrap();
+        assert!(live.contains("first_positive_rfps=true"));
     }
 
     #[test]

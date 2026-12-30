@@ -89,6 +89,8 @@ internal object ShellInstrumentMap {
             if (!ShellCarWithMap.currentXiaomiAmap(source, false, onWindowLost)) return null
             return io.github.hypercar.carui.InstrumentMapWindow(token, uid / 100_000)
         }
+        if (direct && source?.boundCarPlusMap == true)
+            return ShellCarWithMap.captureCarPlusWindow(context, source, onWindowLost)
         // System CarLife+ needs two full sections, each with its own capture budget.
         val displays = (if (source?.systemMapWindow == true) ShellCarWithMap.systemWindowDump("displays")
             else windowDump("displays", direct)) ?: return null

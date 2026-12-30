@@ -167,6 +167,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub system_carlife_source: bool,
     #[serde(default)]
+    pub samsung_carlife_diagnostics: bool,
+    #[serde(default)]
     pub xiaomi_carwith: bool,
     #[serde(default)]
     pub system_carlife_call_audio: bool,

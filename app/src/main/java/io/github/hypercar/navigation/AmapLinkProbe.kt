@@ -28,6 +28,9 @@ internal object AmapLinkProbe {
         reader.bind(mapStarted) // A real map launch renews an exhausted startup retry budget.
     }
     @Synchronized fun stop() { active?.close(); active = null }
+    @Synchronized fun onSystemGuidance(claim: () -> Boolean) {
+        active?.takeUnless { it.diagnosticOnly }?.offerGuidance(claim)
+    }
     /** DUMP-protected diagnostics exercise exactly the production binding implementation. */
     @Synchronized fun startForDebug(context: Context) {
         if (active != null) { HyperCarRepo.log("HUD-DEBUG: 已在运行"); return }
@@ -44,7 +47,8 @@ internal object AmapLinkProbe {
         private val state = LinkBindingState()
         private var current: Attempt? = null // main thread
         private val pendingFds = java.util.concurrent.ConcurrentHashMap.newKeySet<ParcelFileDescriptor>()
-        private val retry = Runnable { bind() }
+        private val retry = Runnable { bindOnMain(false, false) }
+        private var startupRetryAt = 0L
         private var count = 0
         private var fdCount = 0
         private var nextGuidanceLogAt = 0L
@@ -57,11 +61,23 @@ internal object AmapLinkProbe {
             try { worker.execute { if (!closed) runCatching(task).onFailure { log("error=${it.javaClass.simpleName}") } } }
             catch (_: RejectedExecutionException) { }
         }
-        fun bind(mapStarted: Boolean = false) { main.post {
-            if (closed || current != null) return@post
-            main.removeCallbacks(retry)
+        fun bind(mapStarted: Boolean = false) {
+            main.post { bindOnMain(mapStarted, false) }
+        }
+        fun offerGuidance(claim: () -> Boolean) {
+            if (sourceUid >= 0 && state.offerGuidance(claim)) main.post { bindOnMain(false, true) }
+        }
+        private fun bindOnMain(mapStarted: Boolean, guidance: Boolean) {
+            if (closed || current != null) return
             if (mapStarted) state.mapStarted()
-            val token = state.begin() ?: run { log("binding stopped after 8 failures; check map startup/关联启动 permission"); return@post }
+            val token = if (guidance) {
+                state.beginForGuidance() ?: return
+            } else state.begin() ?: run {
+                log("startup retries exhausted; check map startup/关联启动 permission")
+                return
+            }
+            if (!guidance) startupRetryAt = 0L
+            main.removeCallbacks(retry)
             // Older builds wrote a raw route sample. Do not create a replacement,
             // even for a diagnostic binding. No relative path if storage is unavailable.
             if (count == 0) queue {
@@ -69,23 +85,28 @@ internal object AmapLinkProbe {
                     java.io.File(dir, "hud-link-capture.json").delete()
                 }
             }
-            if (sourceUid < 0) { log("map not installed"); return@post }
+            if (sourceUid < 0) { log("map not installed"); return }
             val attempt = Attempt(token)
             current = attempt
             val intent = Intent("com.autonavi.minimap.service.NAVIGATION_SERVICE").setComponent(
                 ComponentName("com.autonavi.minimap", "com.amap.bundle.wearable.connect.glass.AmapLinkService"))
             attempt.bound = runCatching { context.bindService(intent, attempt.connection, Context.BIND_AUTO_CREATE) }
                 .onFailure { log("bind error=${it.javaClass.simpleName}") }.getOrDefault(false)
-            log("bind=${attempt.bound} attempt=${state.attempts} ownUid=${android.os.Process.myUid()}")
+            log("bind=${attempt.bound} attempt=${state.attempts} ownUid=${android.os.Process.myUid()} " +
+                "trigger=${if (guidance) "system_guidance" else "startup"}")
             if (attempt.bound) main.postDelayed(attempt.watchdog, 10_000)
             else retry(attempt, "not accepted; waiting for map/关联启动 permission")
-        } }
+        }
         private fun retry(attempt: Attempt, reason: String) {
             if (closed || current !== attempt) return
-            log("$reason; rebind in ${state.retryDelayMillis}ms")
             attempt.retire(); current = null
+            // An extra guidance attempt must not push back an existing startup timer.
+            val now = android.os.SystemClock.uptimeMillis()
+            if (startupRetryAt == 0L) startupRetryAt = now + state.retryDelayMillis
+            log("$reason; rebind in ${(startupRetryAt - now).coerceAtLeast(0L)}ms")
             main.removeCallbacks(retry)
-            main.postDelayed(retry, state.retryDelayMillis)
+            main.postAtTime(retry, startupRetryAt)
+            bindOnMain(false, true)
         }
         private inner class Attempt(private val token: Long) {
             private val payload = LinkPayload(
@@ -202,7 +223,7 @@ internal object AmapLinkProbe {
                     log("registered=$accepted; awaiting actual guidance, registration is not HUD output")
                     main.post {
                         if (!alive()) return@post
-                        if (accepted) { state.registered(token); main.removeCallbacks(watchdog) }
+                        if (accepted) { state.registered(token); startupRetryAt = 0L; main.removeCallbacks(watchdog) }
                         else retry(this, "registration not accepted")
                     }
                     // Documented read-only commands: refresh key guidance and query structure.

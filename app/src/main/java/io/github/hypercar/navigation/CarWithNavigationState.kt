@@ -36,6 +36,7 @@ internal class CarWithNavigationState {
     private var counter = 0L
     private var token = 0L
     private var routeGeneration: Long? = null
+    private var lastLinkRetryRoute: Long? = null
     private var missingSince: Long? = null
     private val guidanceMissing get() = missingSince != null
     private var replaySampledAt: Long? = null
@@ -243,6 +244,26 @@ internal class CarWithNavigationState {
         if (replaySampledAt == null && !guidanceMissing && routeGeneration != null)
             store.snapshot(now)?.takeIf { it.routeGeneration == routeGeneration } else null
     @Synchronized fun ownedRouteGeneration(now: Long): Long? = routeGeneration.takeIf { replayCurrent(now) }
+
+    // A replay, a change of road or another distance update is not a new navigation start.
+    @Synchronized fun linkRetryCandidate(now: Long): Long? {
+        val route = routeGeneration ?: return null
+        if (route == lastLinkRetryRoute || !linkRetryCurrent(route, now)) return null
+        return route
+    }
+
+    // Commit only when the reader can actually start a bind on the main thread.
+    @Synchronized fun claimLinkRetry(sourceToken: Long, route: Long, now: Long): Boolean {
+        if (!accepts(sourceToken) || linkRetryCandidate(now) != route) return false
+        lastLinkRetryRoute = route
+        return true
+    }
+
+    @Synchronized fun linkRetryCurrent(route: Long, now: Long): Boolean {
+        if (routeGeneration != route || !allowsAmapLink() || now - sourceAt !in 0L..5_000L) return false
+        val turn = liveGatewayTurn(now) ?: return false
+        return turn.hasTurn() && (turn.distanceMeters ?: 0L) > 0L
+    }
 
     private fun NavigationCue.hasTurn() = isUsableInstrumentGuidance() && distanceMeters != null
 

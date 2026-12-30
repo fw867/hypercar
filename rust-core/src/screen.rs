@@ -243,6 +243,7 @@ struct M2ProPreview {
 pub struct ScreenSender {
     instrument_map: bool,
     instrument_connection: Option<u64>,
+    instrument_config_at: Option<std::time::Instant>,
     instrument_tcp_elapsed: Duration,
     last_instrument_idr: Option<tokio::time::Instant>,
     instrument_idr_gap_ms: Option<u128>,
@@ -339,6 +340,7 @@ impl ScreenSender {
             cipher,
             frame_counter: 0,
             instrument_map: false,
+            instrument_config_at: None,
             instrument_connection: None, last_instrument_idr: None, instrument_idr_gap_ms: None,
             instrument_tcp_elapsed: Duration::ZERO,
             instrument_probe: None,
@@ -394,6 +396,19 @@ impl ScreenSender {
     }
 
     pub(crate) fn mark_instrument_map(&mut self) { self.instrument_map = true; }
+
+    pub(crate) fn instrument_config_at(&self) -> Option<std::time::Instant> {
+        self.instrument_config_at
+    }
+
+    // Arm the existing checked config + IDR path. Never write from the showUI
+    // callback or restart the socket's frame counter.
+    pub(crate) fn rearm_instrument_config(&mut self) {
+        if self.instrument_map && self.config_sent {
+            self.replay_config = true;
+            self.waiting_idr = true;
+        }
+    }
 
     pub(crate) fn set_instrument_connection(&mut self, connection: i64) {
         self.instrument_connection = Some(connection as u64);
@@ -984,6 +999,7 @@ impl ScreenSender {
         wire.extend_from_slice(avcc);
         self.invalidate_touch_config();
         if !self.write_video_record(&wire, scope, None).await? { return Ok(false); }
+        if self.instrument_map { self.instrument_config_at = Some(std::time::Instant::now()); }
         if let Some((trace, id)) = &self.carwith_startup {
             trace.written(*id, false, tokio::time::Instant::now());
         }
@@ -2148,7 +2164,19 @@ mod tests {
         let report = sender.diagnostics();
         assert!(report.contains("conn=336 ") && report.contains("acked_bytes=") && report.contains("outq_bytes="));
         assert!(report.contains("idr_gap_ms=-1 "));
+        let config_at = sender.instrument_config_at().unwrap();
+        sender.rearm_instrument_config();
+        assert!(!sender.send_instrument_map_while(&idr, 3_500, &|_| None, Duration::from_millis(750)).await.unwrap());
+        assert_eq!(sender.instrument_config_at(), Some(config_at));
+        assert_eq!(sender.frame_counter, 1);
         assert!(sender.send_instrument_map_while(&idr, 4_000, &|write| Some(write()), Duration::from_millis(750)).await.unwrap());
+        for opcode in [OP_CONFIG, OP_FRAME] {
+            tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut header)).await.unwrap().unwrap();
+            assert_eq!(header[4], opcode);
+            body.resize(u32::from_le_bytes(header[..4].try_into().unwrap()) as usize, 0);
+            peer.read_exact(&mut body).await.unwrap();
+        }
+        assert!(crate::crypto::chacha_open(&key, &nonce64(1), &body, &header).is_ok());
         assert!(sender.instrument_idr_gap_ms.is_some());
     }
 

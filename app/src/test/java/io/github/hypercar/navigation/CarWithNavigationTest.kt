@@ -5,6 +5,54 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarWithNavigationTest {
+    @Test fun linkRetryNeedsAFreshLiveTurnOnTheSameRouteAndMap() {
+        val state = CarWithNavigationState()
+        val token = state.begin()
+        val cue = requireNotNull(CarWithCueMapper.map(2, 2, 33, "测试路"))
+        assertTrue(state.update(token, cue, 10, replaySampledAt = 9))
+        assertNull(state.linkRetryCandidate(10))
+        assertTrue(state.update(token, cue.copy(distanceMeters = 0), 11))
+        assertNull(state.linkRetryCandidate(11))
+        assertTrue(state.update(token, cue, 12))
+        val first = requireNotNull(state.linkRetryCandidate(12))
+        assertTrue(state.update(token, cue.copy(distanceMeters = 20), 13))
+        assertEquals(first, state.linkRetryCandidate(13))
+        assertFalse(state.claimLinkRetry(token + 1, first, 13))
+        assertTrue(state.claimLinkRetry(token, first, 13))
+        assertNull(state.linkRetryCandidate(13))
+        assertTrue(state.linkRetryCurrent(first, 13))
+        assertFalse(state.linkRetryCurrent(first, 5014))
+        assertTrue(state.update(token, cue, 6010, startsRoute = true))
+        assertFalse(state.linkRetryCurrent(first, 6010))
+        val second = requireNotNull(state.linkRetryCandidate(6010))
+        state.observeMap(MapProvider.BAIDU.packageName, 6011)
+        assertFalse(state.linkRetryCurrent(second, 6011))
+        assertFalse(state.claimLinkRetry(token, second, 6011))
+        assertNull(state.linkRetryCandidate(6011))
+        state.begin()
+        assertFalse(state.linkRetryCurrent(second, 6012))
+    }
+
+    @Test fun lastStartupBindFailureRechecksPendingTurnWithoutSpendingAStaleClaim() {
+        val route = CarWithNavigationState()
+        val reader = LinkBindingState()
+        val token = route.begin()
+        val cue = requireNotNull(CarWithCueMapper.map(2, 2, 33, "测试路"))
+        repeat(7) { reader.invalidate(reader.begin()!!) }
+        val last = reader.begin()!!
+        assertTrue(route.update(token, cue, 1))
+        val first = requireNotNull(route.linkRetryCandidate(1))
+        assertFalse(reader.offerGuidance { route.claimLinkRetry(token, first, 5002) })
+        assertNull(reader.beginForGuidance())
+        reader.invalidate(last)
+        assertNull(reader.beginForGuidance())
+        assertTrue(route.update(token, cue, 5003))
+        assertEquals(first, route.linkRetryCandidate(5003))
+        assertTrue(reader.offerGuidance { route.claimLinkRetry(token, first, 5003) })
+        assertNotNull(reader.beginForGuidance())
+        assertNull(route.linkRetryCandidate(5003))
+    }
+
     @Test fun verifiedAppChangeRetiresOldTurnButNotLayoutOrFirstDiscovery() {
         val state = CarWithNavigationState()
         val token = state.begin()

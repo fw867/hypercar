@@ -9,6 +9,9 @@ import io.github.hypercar.settings.SettingsStore
 
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
 internal object CarLifeSourcePolicy {
+    fun samsungAudioDiagnostics(source: String, manufacturer: String): Boolean =
+        source == "system_carlife" && manufacturer.equals("samsung", ignoreCase = true)
+
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
     fun nativeTrackKey(source: String, usage: Int) =
         (usage == 0xB5 || usage == 0xB6) && isGateway(source)

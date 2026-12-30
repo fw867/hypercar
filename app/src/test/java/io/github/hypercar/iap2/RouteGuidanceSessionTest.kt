@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.core.HudGuidanceStatus
 import io.github.hypercar.navigation.AmapAutoNavigationState
 import io.github.hypercar.navigation.BaiduGuidance
 import io.github.hypercar.navigation.BaiduRoute
@@ -13,6 +14,80 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RouteGuidanceSessionTest {
+    @Test fun hft1StatusOnlyWithdrawalCannotHideATripWhoseEtaJustArrived() {
+        val session = RouteGuidanceSession(hft1 = true) {}
+        session.declareReceiveSupport(true, maneuverTextLimits = mapOf(
+            7 to Iap2Messages.GuidanceTextLimits(null, null, null, maneuverCapacity = 0)))
+        session.handle(start(7))
+        var live = cue.copy(estimatedArrivalEpochSeconds = null)
+        val pending = session.queuedUpdates(0, true, live, liveCue = { true to live }).single()
+        assertArrayEquals(byteArrayOf(0), fields(pending.frame)[1])
+        assertTrue(pending.canStart())
+        live = cue
+        assertFalse(pending.liveSourceAllowsFirstWrite!!.invoke())
+        session.refreshLaneSource(true, live)
+        assertFalse(pending.canStart())
+        pending.onDiscarded!!.invoke()
+        assertArrayEquals(byteArrayOf(1), fields(session.updates(1, true, live).single())[1])
+    }
+
+    @Test fun hft1StatusOnlySubscriptionCannotActivateJunctionOnlyGuidance() {
+        val session = RouteGuidanceSession(hft1 = true) {}
+        session.declareReceiveSupport(true, maneuverTextLimits = mapOf(
+            7 to Iap2Messages.GuidanceTextLimits(null, null, null, maneuverCapacity = 0)))
+        session.handle(start(7))
+        val partial = cue.copy(remainingDistanceMeters = null, estimatedArrivalEpochSeconds = null)
+        assertArrayEquals(byteArrayOf(0), fields(session.updates(0, true, partial).single())[1])
+        assertEquals(HudGuidanceStatus.WAIT_TRIP, session.hudStatus)
+        session.handle(start(8))
+        val packets = session.updates(1000, true, partial)
+        assertEquals(1, packets.count { it.messageId == 0x5202 })
+        assertArrayEquals(byteArrayOf(1), fields(packets.last())[1])
+    }
+
+    @Test fun hft1CanPublishOnlyTheKnownJunctionWithoutInventingTripFields() {
+        val turn = cue.copy(maneuver = 50, distanceMeters = 33, nextRoad = "测试路",
+            estimatedArrivalEpochSeconds = null, remainingDistanceMeters = null, routeGeneration = 7)
+        val session = RouteGuidanceSession(hft1 = true) {}
+        assertTrue(session.updates(0, true, turn).isEmpty())
+        session.handle(start(7))
+        val packets = session.updates(1000, true, turn)
+        assertEquals(listOf(0x5202, 0x5201), packets.map { it.messageId })
+        assertArrayEquals(byteArrayOf(50), fields(packets.first())[3])
+        assertEquals("测试路", fields(packets.first()).getValue(4).dropLast(1).toByteArray().decodeToString())
+        val status = fields(packets.last())
+        assertArrayEquals(byteArrayOf(1), status[1])
+        assertArrayEquals(Iap2Csm.u32Bytes(33), status[10])
+        assertTrue((5..9).none { it in status })
+        val complete = turn.copy(estimatedArrivalEpochSeconds = 2_000_000, remainingDistanceMeters = 3500)
+        val upgraded = session.updates(2000, true, complete).single { it.messageId == 0x5201 }
+        assertArrayEquals(Iap2Csm.u32Bytes(3500), fields(upgraded)[7])
+        // Losing totals clears the receiver cache before resuming junction-only guidance.
+        assertArrayEquals(byteArrayOf(0), fields(session.updates(3000, true, turn).single())[1])
+        assertEquals(listOf(0x5202, 0x5201), session.updates(4000, true, turn).map { it.messageId })
+        assertArrayEquals(byteArrayOf(0), fields(session.updates(5000, true, null).single())[1])
+    }
+
+    @Test fun hft1PartialGuidanceNeedsARealTurnAndCannotSurviveRouteRetirement() {
+        val turn = cue.copy(remainingDistanceMeters = null, estimatedArrivalEpochSeconds = null, routeGeneration = 7)
+        for (bad in listOf(turn.copy(maneuver = null), turn.copy(distanceMeters = null),
+                turn.copy(distanceMeters = 0), turn.copy(instruction = ""))) {
+            val session = RouteGuidanceSession(hft1 = true) {}
+            session.handle(start(7))
+            assertArrayEquals(byteArrayOf(0), fields(session.updates(0, true, bad).single())[1])
+        }
+        val session = RouteGuidanceSession(hft1 = true) {}
+        session.declareReceiveSupport(true, maneuverSupported = false)
+        session.handle(start(7))
+        assertArrayEquals(byteArrayOf(0), fields(session.updates(0, true, turn).single())[1])
+        session.declareReceiveSupport(true, maneuverSupported = true)
+        var live = turn
+        val queued = session.queuedUpdates(1000, true, turn, liveCue = { true to live })
+        assertEquals(2, queued.size)
+        live = turn.copy(routeGeneration = 8)
+        assertTrue(queued.none { it.liveSourceAllowsFirstWrite!!.invoke() })
+    }
+
     @Test fun invalidPreviewDistanceCannotWrapOrHideThePrimaryRoad() {
         for (meters in listOf(-3L, 0x1_0000_0000L)) {
             val session = RouteGuidanceSession(ccnc = true) {}

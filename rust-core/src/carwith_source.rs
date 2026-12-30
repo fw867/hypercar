@@ -340,7 +340,8 @@ fn prepare_source(
     if owner==0 || owner<=slot.newest {return Err("stale CarWith source owner".into());}
     slot.current=None;slot.newest=owner;
     let system=cfg.system_carlife_source;
-    let stop = Arc::new(stop.with_source_attempt(owner).with_first_frame_policy(system, &cfg.head_unit_profile));
+    let stop = Arc::new(stop.with_source_attempt(owner, system && cfg.samsung_carlife_diagnostics)
+        .with_first_frame_policy(system, &cfg.head_unit_profile));
     // Cached display values are INIT hints. The AirPlay session confirms the live display.
     let cached = if cfg.carwith_cached_canvas && !system {
         crate::carlife::ReceiverDisplay {

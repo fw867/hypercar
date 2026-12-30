@@ -406,8 +406,8 @@ impl DialStop {
         Self { system_first_frame_reset: system && profile == "bmw_id9", ..self }
     }
 
-    pub(crate) fn with_source_attempt(self, source_attempt: u64) -> Self {
-        Self { diagnostic_phase: Arc::new(DiagnosticPhase { source_attempt, ..DiagnosticPhase::default() }), ..self }
+    pub(crate) fn with_source_attempt(self, source_attempt: u64, samsung_media: bool) -> Self {
+        Self { diagnostic_phase: Arc::new(DiagnosticPhase { source_attempt, samsung_media, ..DiagnosticPhase::default() }), ..self }
     }
 
     pub(crate) fn initial_launch_finished(&self) {
@@ -639,6 +639,7 @@ impl DeferredSourceReopen {
 pub(crate) struct DiagnosticPhase {
     streaming: AtomicBool,
     pub(crate) source_attempt: u64,
+    samsung_media: bool,
     // A prepared source can outlive the engine that first attached to it.
     pub(crate) startup: Mutex<std::sync::Weak<crate::rtsp::CarWithStartup>>,
 }
@@ -859,6 +860,7 @@ impl CarLifeHub {
             let mut native_canvas_fallback = false;
             let mut deferred_reopen = DeferredSourceReopen::default();
             let mut round_number = 0u64;
+            let mut previous_media_dialect = None;
             let mut dial_cycles = 0u64;
             let mut dial_since = cold_start;
             loop {
@@ -995,6 +997,11 @@ impl CarLifeHub {
                     round.enable_mic_prepare();
                 }
                 round_number += 1;
+                if stop.diagnostic_phase.samsung_media {
+                    crate::emit_hid_log(&format!("CARWITH-MEDIA: stage=cmd_connected attempt={} round={round_number} previous={previous_media_dialect:?} protocol={:?} bootMs={}",
+                        stop.diagnostic_phase.source_attempt, config.dialect, crate::timing::elapsed_realtime_millis()));
+                    previous_media_dialect = Some(config.dialect);
+                }
                 if encrypted_source && !automatic {
                     emit_log(&format!("CARWITH-START: stage=channels_ready attempt={} round={round_number} cycles={dial_cycles} elapsed_ms={}",
                         stop.diagnostic_phase.source_attempt, dial_since.elapsed().as_millis()));
@@ -1788,6 +1795,10 @@ async fn handle_media_client(
     static NEXT_AUDIO_LANE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let audio_lane = (!is_video).then(|| NEXT_AUDIO_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let media_lane = audio_lane.filter(|_| matches!(kind, MediaKind::Media));
+    let samsung_media = diagnostic_phase.samsung_media && media_lane.is_some();
+    let media_round = if samsung_media {
+        encryption.as_ref().map(|s| s.lock().diagnostic_round).unwrap_or(0)
+    } else { 0 };
     let voice_trace = media_lane.and_then(|_| encryption.as_ref()?.lock().voice_trace.clone());
     let mut voice_media = channel_diagnostics::VoiceMedia::default();
     // Keep the pause on this socket, including while a new engine attaches to the source.
@@ -1810,6 +1821,9 @@ async fn handle_media_client(
                 diagnostic_phase.source_attempt, crate::timing::elapsed_realtime_millis()));
         }
     };
+    if samsung_media {
+        log_media_marker(format_args!("rx=OPEN round={media_round}"));
+    }
     let mut diagnostics = tokio::time::interval(Duration::from_secs(5));
     diagnostics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1911,6 +1925,14 @@ async fn handle_media_client(
                 let state = state.lock();
                 if (service_type == VIDEO_DATA && (!state.started || retired_encoder == Some(state.encoder_epoch))) ||
                     (state.is_system_plain() && matches!(service_type, MEDIA_DATA | TTS_DATA) && !state.media_ready()) {
+                    drop(state);
+                    if samsung_media && service_type == MEDIA_DATA {
+                        channel_stats.not_ready += 1;
+                        if channel_stats.not_ready == 1 {
+                            log_media_marker(format_args!("rx=beforeReady round={media_round} frame={} bytes={}",
+                                channel_stats.frames, payload.len()));
+                        }
+                    }
                     continue;
                 }
                 state.encoder_epoch
@@ -2108,6 +2130,12 @@ async fn handle_media_client(
                             let before = channel_stats.nonzero_samples;
                             let signal = channel_stats.observe_audio_data(tts, service_type, &payload);
                             if !tts && service_type == MEDIA_DATA && !payload.is_empty() {
+                                if samsung_media {
+                                    if let Some(epoch) = channel_stats.take_first_media_epoch() {
+                                        log_media_marker(format_args!("rx=firstPCM round={media_round} epoch={epoch} frame={} bytes={} rate={rate} channels={channels} nonzero={} paused={media_paused} beforeReady={}",
+                                            channel_stats.frames, payload.len(), channel_stats.nonzero_samples > before, channel_stats.not_ready));
+                                    }
+                                }
                                 if let Some((key, now)) = voice_read {
                                     if let Some(marker) = voice_media.observe(key, now, channel_stats.nonzero_samples > before) {
                                         log_media_marker(format_args!("{marker} paused={media_paused}"));

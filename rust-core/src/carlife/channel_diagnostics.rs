@@ -160,14 +160,24 @@ pub(super) struct Stats {
     pub awaiting_signal_after: Option<&'static str>,
     level: crate::audio_levels::PcmLevel,
     media_scope: Option<MediaScope>,
+    first_pcm_epoch: Option<u64>,
 }
 impl Stats {
     pub fn has_pcm_window(&self) -> bool { !self.level.is_empty() }
 
     pub fn begin_media(&mut self, attempt: u64, lane: u64, rate: u32, channels: u8, now_ms: u64) {
+        self.first_pcm_epoch = None;
         self.media_scope = Some(MediaScope {
             attempt, lane, epoch: 0, state: "socket", rate, channels, window_start_ms: now_ms,
         });
+    }
+
+    // Bound startup tracing even when a sender repeatedly initializes the same lane.
+    pub(super) fn take_first_media_epoch(&mut self) -> Option<u64> {
+        let epoch = self.media_scope.as_ref()?.epoch;
+        if epoch >= 16 || self.first_pcm_epoch == Some(epoch) { return None; }
+        self.first_pcm_epoch = Some(epoch);
+        Some(epoch)
     }
 
     pub fn media_boundary(&mut self, state: &'static str, rate: u32, channels: u8, now_ms: u64) {
@@ -337,6 +347,20 @@ mod tests {
         assert_eq!(stats.pcm(&[1, 0]), Some("RESUME"));
         assert_eq!(stats.pcm(&[1, 0]), None);
     }
+    #[test]
+    fn samsung_first_pcm_is_once_per_epoch_and_bounded_per_lane() {
+        let mut stats = Stats::default();
+        assert_eq!(stats.take_first_media_epoch(), None);
+        stats.begin_media(1, 2, 44_100, 2, 100);
+        for epoch in 0..=16 {
+            assert_eq!(stats.take_first_media_epoch(), (epoch < 16).then_some(epoch));
+            assert_eq!(stats.take_first_media_epoch(), None);
+            stats.media_boundary("init", 44_100, 2, 101 + epoch);
+        }
+        stats.begin_media(1, 3, 44_100, 2, 200);
+        assert_eq!(stats.take_first_media_epoch(), Some(0));
+    }
+
     #[test]
     fn media_ingress_windows_are_bound_to_lane_format_and_transport_epoch() {
         let mut stats = Stats::default();

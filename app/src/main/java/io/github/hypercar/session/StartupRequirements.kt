@@ -40,10 +40,15 @@ object StartupRequirements {
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 true
             }.getOrDefault(false)
+            HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=samsung_wireless submitted=$opened")
             if (opened) return true
         }
         val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: return false
-        return runCatching { context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+        val submitted = runCatching { context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+        if (CarLifeSourcePolicy.samsungAudioDiagnostics("system_carlife", android.os.Build.MANUFACTURER)) {
+            HyperCarRepo.log("SYSTEM-CARLIFE: user_entry=launcher submitted=$submitted")
+        }
+        return submitted
     }
 
     internal fun launcher(context: Context, pkg: String) = runCatching {

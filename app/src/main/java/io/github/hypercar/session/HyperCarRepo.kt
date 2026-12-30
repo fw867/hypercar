@@ -418,11 +418,17 @@ object HyperCarRepo {
                 }
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
                     private val audioOrigin = AudioScheduling.Origin(attempt, callbackOwner, assessmentSource)
+                    private val samsungAudio = CarLifeSourcePolicy.samsungAudioDiagnostics(assessmentSource, android.os.Build.MANUFACTURER)
+
+                    private fun scopedModes(line: String): String =
+                        if (samsungAudio && line.startsWith("MODES: ") && " audio=" in line)
+                            "$line attempt=$attempt engine=$callbackOwner source=system_carlife"
+                        else line
                     override fun onPipeline(json: String) = rustListener.acceptPipeline(json, bmwHandoff,
                         if (iap2Profile?.id == HeadUnitProfiles.HONDA_HFT1_ID)
                             io.github.hypercar.iap2.WifiIap2Bridge.hudStatus(callbackOwner) else null)
                     override fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) {
-                        audioOrigin.forward(mediaLog, line, eventWallMs)
+                        audioOrigin.forward(mediaLog, scopedModes(line), eventWallMs)
                     }
 
                     override fun prepareBmwPhoneKey(usage: Int, receivedMs: Long): Runnable? {
@@ -599,7 +605,7 @@ object HyperCarRepo {
                             return
                         }
                         if (MediaDiagnosticLog.queuesNativeLine(line)) {
-                            mediaLog.offer(line)
+                            mediaLog.offer(scopedModes(line))
                             return
                         }
                         if (!line.startsWith("AUDIO-UDP-DROP: ")) {
@@ -1398,6 +1404,7 @@ object HyperCarRepo {
     }
     internal val systemCarLifeBmwHudTripAllowed: Boolean get() = carLifeLinkTripAllowed &&
         CarLifeSourcePolicy.roundedHudTrip(sessionCarSource, headUnitProfile)
+    internal val systemCarLifeLinkAllowed: Boolean get() = sessionSystemCarLife && carLifeLinkTripAllowed
     internal val carWithBmwHudTripContinuityAllowed: Boolean get() = carWithHudNavigationAllowed && sessionCarSource == "carwith"
     internal val carPlusLinkTripAllowed: Boolean get() = carLifeLinkTripAllowed && sessionCarSource == "carwith" &&
         carWithEntries.provider(connectionAttemptId) == CarWithSourceProvider.Oppo
@@ -10621,10 +10628,12 @@ object HyperCarRepo {
         val guardedCache = cached.takeIf { guarded }
         val cachedMaxFps = cached?.maxFps?.takeUnless { guarded }
         val systemEngine = if (systemCarLife) StartupRequirements.systemCarLifePackage(context) else null
+        val samsungAudio = systemCarLife && CarLifeSourcePolicy.samsungAudioDiagnostics(sessionCarSource, android.os.Build.MANUFACTURER)
         val honor = systemCarLife && CarLifeSourcePolicy.recoverHonorFirstFrame(sessionCarSource, headUnitProfile,
             android.os.Build.MANUFACTURER, systemEngine)
         if (systemCarLife) {
             connectionDiagnostics.systemCarLifeSource(diagnosticId, systemEngine)
+            if (samsungAudio) log("SYSTEM-CARLIFE: attempt=$diagnosticId samsung_audio_trace=true external_entry=unverified")
             log("CARLIFE-SOURCE: attempt=$diagnosticId source=$sessionCarSource engine=${systemEngine ?: "unknown"} " +
                 "profile=${headUnitProfile.id} first_sync_reset=${headUnitProfile.id == HeadUnitProfiles.BMW_ID9.id} honor_hint=$honor")
         }
@@ -10632,6 +10641,7 @@ object HyperCarRepo {
         carWithEntries.configureTrackKeys(diagnosticId, systemEngine)
         config.put("width", width).put("height", height)
             .put("carwith_cached_canvas", cached != null && !guarded)
+            .put("samsung_carlife_diagnostics", samsungAudio)
             .put("carwith_cached_max_fps", cachedMaxFps)
             .put("carlife_receiver_theme", CarLifeSourcePolicy.receiverTheme(sessionCarSource, provider))
             .put("carwith_recover_missing_first_frame", if (systemCarLife) honor
@@ -10771,7 +10781,12 @@ object HyperCarRepo {
                     if (pending()) log("SYSTEM-CARLIFE: attempt=$attempt manager unavailable, keep dialing 7240")
                     null
                 } else {
-                    { ctx.startActivity(page) }
+                    {
+                        ctx.startActivity(page)
+                        if (page.component?.packageName == samsungCarLifePage.packageName) {
+                            log("SYSTEM-CARLIFE: attempt=$attempt automatic_entry=samsung_wireless submitted=true")
+                        }
+                    }
                 }
             }
         } catch (cancelled: CancellationException) {

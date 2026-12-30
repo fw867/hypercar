@@ -180,7 +180,7 @@ internal class WifiIap2Protocol(
         RouteGuidanceSession.ReceiverTripCache() else null
     private val includeJunctionGeometry = profileId == "audi_mib3"
     private fun newNavigationSession() = RouteGuidanceSession(hudReplayHistory, receiverTripCache, includeJunctionGeometry,
-        ccnc = profileId == HeadUnitProfiles.HYUNDAI_CCNC_ID, log = log)
+        ccnc = profileId == HeadUnitProfiles.HYUNDAI_CCNC_ID, hft1 = hft1, log = log)
     private var navigation = newNavigationSession()
     private val destination = Iap2DestinationSession(log) { destinationTransportCurrent(outputGeneration) }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,

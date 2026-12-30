@@ -4,6 +4,8 @@ import io.github.hypercar.spike.activeCarWithMapDisplay
 import io.github.hypercar.spike.carWithMapIdentity
 import io.github.hypercar.spike.carWithForeground
 import io.github.hypercar.spike.carPlusMapWindow
+import io.github.hypercar.spike.CarPlusCombinedQuery
+import io.github.hypercar.spike.carPlusCaptureProof
 import io.github.hypercar.spike.completeCarPlusDump
 import io.github.hypercar.spike.carPlusWriteProof
 import io.github.hypercar.spike.carPlusProofDump
@@ -116,6 +118,78 @@ class CarWithMapDisplaySelectionTest {
 
     private val cardFocus = display(10248, false).replace("abc10248 u0 com.miui.carlink/com.carwith.launcher.MainActivity",
         "1234 u0 com.oplus.ocar/.Launcher")
+
+    private fun combinedCarPlusDump(host: String = colorOsCarWindow, map: String = colorOsUcar(10248),
+        ime: Boolean = false) = listOf("WINDOW MANAGER DISPLAY CONTENTS", display(0, true), display(10247, false),
+            display(10248, true, ime), host, map, "mGlobalConfiguration={}").joinToString("\n").lines()
+
+    private fun selectCombined(displays: List<String>, windows: List<String>) =
+        carPlusMapWindow(listOf(colorOsMain, colorOsMap), displays, windows, 10124, { 10314 })
+
+    @Test fun carPlusCombinedSnapshotsAreIndependentForCaptureAndWrite() {
+        val source = requireNotNull(colorOsSelect())
+        val reader = CarPlusCombinedQuery()
+        var calls = 0
+        fun read(lines: List<String>) = reader.read(source, 240, { 10L }, {
+            assertEquals("visible", it)
+            calls++
+            lines
+        }, ::selectCombined)?.first
+        assertEquals(source, read(combinedCarPlusDump()))
+        assertEquals(source, read(combinedCarPlusDump()))
+        val replaced = read(combinedCarPlusDump(host = colorOsCarWindow.replace("1234", "bbbb")))
+        assertEquals("bbbb", replaced?.carPlusHostToken)
+        assertNotEquals(source, replaced)
+        assertEquals(3, calls)
+        assertNull(reader.read(source.copy(id = 0), 240, { 10L }, { error("phone display") }, ::selectCombined))
+    }
+
+    @Test fun carPlusCombinedProofRejectsIncompleteAmbiguousOrExpiredScenes() {
+        val source = requireNotNull(colorOsSelect())
+        val windowsOnly = combinedCarPlusDump().dropWhile { "Window #1 Window{" !in it }
+        for ((invalid, delay) in listOf(windowsOnly to 30_000L, combinedCarPlusDump().dropLast(1) to 2_000L,
+                (combinedCarPlusDump() + "DUMP TIMEOUT") to 2_000L,
+                combinedCarPlusDump(ime = true) to 250L, combinedCarPlusDump(host = "") to 250L,
+                combinedCarPlusDump(map = colorOsUcar(0)) to 250L,
+                combinedCarPlusDump(map = colorOsUcar(10248) + "\n" + colorOsUcar(10247)) to 250L)) {
+            val reader = CarPlusCombinedQuery()
+            assertNull(reader.read(source, 240, { 0L }, { invalid }, ::selectCombined))
+            assertNull(reader.read(source, delay + 120, { delay - 1 }, { throw AssertionError("use full sections") }, ::selectCombined))
+            assertEquals(source, reader.read(source, delay + 120, { delay }, { combinedCarPlusDump() }, ::selectCombined)?.first)
+        }
+        var now = 0L
+        val reader = CarPlusCombinedQuery()
+        assertNull(reader.read(source, 120, { now }, { now = 120; combinedCarPlusDump() },
+            { _, _ -> error("late dump") }))
+        val replacement = source.copy(carPlusHostToken = "bbbb")
+        assertEquals(replacement, reader.read(replacement, 240, { now },
+            { combinedCarPlusDump(host = colorOsCarWindow.replace("1234", "bbbb")) }, ::selectCombined)?.first)
+        now = 2000
+        assertNull(reader.read(source, 2240, { now }, { combinedCarPlusDump() }, { displays, windows ->
+            now = 2240
+            selectCombined(displays, windows)
+        }))
+    }
+
+    @Test fun carPlusCaptureUsesOneDeadlineAndOnlyRetiresOnFreshWindowEvidence() {
+        val source = requireNotNull(colorOsSelect())
+        for (expireAt in 1..4) {
+            var stage = 0
+            assertNull(carPlusCaptureProof(source, { stage < expireAt },
+                combined = { stage++; null }, query = { stage++; listOf("section") },
+                select = { _, _ -> stage++; null }, onWindowLost = { error("timeout cannot retire a window") }))
+            assertEquals(expireAt, stage)
+        }
+        var lost = 0
+        val displays = listOf(display(0, true), display(10247, false), display(10248, true)).joinToString("\n").lines()
+        val windows = listOf(colorOsCarWindow, colorOsUcar(10248)).joinToString("\n").lines()
+        assertNotNull(carPlusCaptureProof(source, { true }, { null },
+            { if (it == "displays") displays else windows }, ::selectCombined, { lost++ }))
+        val replacement = windows.map { it.replace("1234", "bbbb") }
+        assertNull(carPlusCaptureProof(source, { true }, { null },
+            { if (it == "displays") displays else replacement }, ::selectCombined, { lost++ }))
+        assertEquals(1, lost)
+    }
 
     @Test fun carPlusWriteMustRecheckBothWindowsAndIgnoreLateResultsAfterRebinding() {
         val service = Any()

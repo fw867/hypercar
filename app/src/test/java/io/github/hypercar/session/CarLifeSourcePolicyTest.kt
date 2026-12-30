@@ -7,6 +7,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CarLifeSourcePolicyTest {
+    @Test fun samsungAudioDiagnosticsAreLimitedToSystemCarLife() {
+        assertTrue(CarLifeSourcePolicy.samsungAudioDiagnostics("system_carlife", "Samsung"))
+        assertFalse(CarLifeSourcePolicy.samsungAudioDiagnostics("system_carlife", "HONOR"))
+        for (source in listOf("carwith", "car_ui", "car_plus")) {
+            assertFalse(CarLifeSourcePolicy.samsungAudioDiagnostics(source, "samsung"))
+        }
+    }
+
     @Test fun carPlusWechatRequiresOptInAndBmwKeysRequireTheRealProfile() {
         val oppo = CarWithSourceProvider.Oppo
         val id = HeadUnitProfiles.BMW_ID85.id

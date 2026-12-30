@@ -169,6 +169,15 @@ internal fun projectedWindows(inTime: () -> Boolean = { true },
         inTime() && result.none { "DUMP TIMEOUT" in it }
     }
     val lines = section("visible-apps") ?: return null
+    return combinedWindows(lines) {
+        // Some releases only include windows. Read both original sections afresh.
+        val displays = section("displays") ?: return null
+        val windows = section("windows") ?: return null
+        ProjectedWindows(displays, windows)
+    }
+}
+
+private inline fun combinedWindows(lines: List<String>, unsupported: () -> ProjectedWindows?): ProjectedWindows? {
     val boundary = lines.indexOfFirst { it.isWindowHeader() }
     if (boundary > 0 && lines.first().startsWith("WINDOW MANAGER DISPLAY CONTENTS")) {
         // Keep complete lines (including Xiaomi's joined display headers).
@@ -183,10 +192,57 @@ internal fun projectedWindows(inTime: () -> Boolean = { true },
             displays.none { "mCurrentFocus=" in it }) return null
         return ProjectedWindows(displays, lines.subList(boundary, end))
     }
-    // Some releases only include windows. Read both original sections afresh.
-    val displays = section("displays") ?: return null
-    val windows = section("windows") ?: return null
-    return ProjectedWindows(displays, windows)
+    return unsupported()
+}
+
+// Cache only a short negative capability hint. Capture, post-capture and TCP
+// verification must each observe a new snapshot, even on a static card.
+internal class CarPlusCombinedQuery {
+    private data class Backoff(val until: Long, val window: CarWithMapIdentity?)
+    @Volatile private var backoff: Backoff? = null
+
+    fun read(source: CarWithMapIdentity, deadline: Long, now: () -> Long,
+        query: (String) -> List<String>?,
+        select: (List<String>, List<String>) -> Pair<CarWithMapIdentity, InstrumentMapWindow>?
+    ): Pair<CarWithMapIdentity, InstrumentMapWindow>? {
+        val started = now()
+        if (!source.boundCarPlusMap || started >= deadline) return null
+        val wait = backoff
+        if (wait != null && started < wait.until && (wait.window == null || wait.window == source)) return null
+        // Include visible non-app windows as well. ColorOS may use a system
+        // display with a separate Car+ host token alongside the UCar activity.
+        val lines = try { query("visible") } catch (_: Exception) { null }
+        fun expired(): Boolean {
+            if (now() < deadline) return false
+            // The original per-section reads may fit even on ROMs where the
+            // combined dump times out. Back off only the optional fast path.
+            backoff = Backoff(started + 2_000L, source)
+            return true
+        }
+        if (expired()) return null
+        var windowsOnly = false
+        val dump = lines?.takeIf(::completeCarPlusDump)?.let { snapshot ->
+            combinedWindows(snapshot) {
+                // Only a complete windows-only response is evidence of a ROM limitation.
+                val firstWindow = snapshot.indexOfFirst { it.isWindowHeader() }
+                windowsOnly = firstWindow >= 0 &&
+                    snapshot.indexOfLast { it.trimStart().startsWith("mGlobalConfiguration=") } > firstWindow &&
+                    snapshot.none { "Display: mDisplayId=" in it }
+                null
+            }
+        }
+        if (expired()) return null
+        val result = dump?.let { select(it.displays, it.windows) }
+        if (expired()) return null
+        // A ROM may omit the host or the display section. Recheck with the
+        // original full queries; never splice half a dump into another one.
+        if (result == null) backoff = when {
+            windowsOnly -> Backoff(started + 30_000L, null)
+            dump == null -> Backoff(started + 2_000L, source)
+            else -> Backoff(started + 250L, source) // IME, overlapping windows or a temporarily hidden host
+        }
+        return result
+    }
 }
 
 internal fun xiaomiMapDisplay(candidates: List<CarWithMapIdentity>, displays: List<String>,
@@ -541,22 +597,46 @@ internal object ShellCarWithMap {
         return null
     }
 
+    private val carPlusCombined = CarPlusCombinedQuery()
+
+    private fun currentCarPlusPair(context: Context, displays: List<String>, windows: List<String>):
+        Pair<CarWithMapIdentity, InstrumentMapWindow>? {
+        val (api, service) = manager()
+        return verifiedCarPlusWindow(context, candidates(api, service, CarWithSourceProvider.Oppo.packageName),
+            displays, windows)
+    }
+
+    private fun combinedCarPlusWindow(context: Context, source: CarWithMapIdentity, deadline: Long) =
+        carPlusCombined.read(source, deadline, SystemClock::elapsedRealtime,
+            { ShellInstrumentMap.binderWindowDump(it, deadline) },
+            { displays, windows -> currentCarPlusPair(context, displays, windows) })
+
+    private fun carPlusSection(section: String, deadline: Long) =
+        carPlusProofDump({ SystemClock.elapsedRealtime() < deadline },
+            { ShellInstrumentMap.binderWindowDump(section, deadline) },
+            { carPlusShell.read(deadline, SystemClock::elapsedRealtime) { ShellInstrumentMap.shellWindowDump(section, it) } })
+
+    internal fun captureCarPlusWindow(context: Context, source: CarWithMapIdentity,
+        onWindowLost: () -> Unit): InstrumentMapWindow? {
+        val deadline = SystemClock.elapsedRealtime() + 120L
+        return carPlusCaptureProof(source, { SystemClock.elapsedRealtime() < deadline },
+            combined = { combinedCarPlusWindow(context, source, deadline) },
+            query = { carPlusSection(it, deadline) },
+            select = { displays, windows -> currentCarPlusPair(context, displays, windows) },
+            onWindowLost = onWindowLost)
+    }
+
     fun matchesWindow(context: Context, source: CarWithMapIdentity): Boolean {
         if (source.boundCarPlusMap) {
             // The card can remain alive behind a fullscreen map. Re-select on
             // the verifier worker, with a single budget below the native 300 ms.
             val deadline = SystemClock.elapsedRealtime() + 240L
+            val combined = combinedCarPlusWindow(context, source, deadline)
+            if (combined != null) return combined.first == source && matches(context, source) &&
+                SystemClock.elapsedRealtime() < deadline
             return carPlusWriteProof(source, { SystemClock.elapsedRealtime() < deadline },
-                query = { section ->
-                    carPlusProofDump({ SystemClock.elapsedRealtime() < deadline },
-                        { ShellInstrumentMap.binderWindowDump(section, deadline) },
-                        { carPlusShell.read(deadline, SystemClock::elapsedRealtime) { ShellInstrumentMap.shellWindowDump(section, it) } })
-                },
-                select = { displays, windows ->
-                    val (api, service) = manager()
-                    val hosts = candidates(api, service, CarWithSourceProvider.Oppo.packageName)
-                    verifiedCarPlusWindow(context, hosts, displays, windows)?.first
-                },
+                query = { carPlusSection(it, deadline) },
+                select = { displays, windows -> currentCarPlusPair(context, displays, windows)?.first },
                 stillBound = { matches(context, source) })
         }
         if (source.contentWindow || source.systemMapWindow)
@@ -799,12 +879,35 @@ internal inline fun carPlusProofDump(inTime: () -> Boolean, binder: () -> List<S
     return null
 }
 
+private inline fun carPlusSections(inTime: () -> Boolean, query: (String) -> List<String>?): ProjectedWindows? {
+    if (!inTime()) return null
+    val displays = query("displays")?.takeIf(::completeCarPlusDump) ?: return null
+    if (!inTime()) return null
+    val windows = query("windows")?.takeIf(::completeCarPlusDump) ?: return null
+    return if (inTime()) ProjectedWindows(displays, windows) else null
+}
+
+// One budget per observation, including fallback. A timeout is a missed frame,
+// not proof that the previous window has gone away.
+internal inline fun carPlusCaptureProof(source: CarWithMapIdentity, inTime: () -> Boolean,
+    combined: () -> Pair<CarWithMapIdentity, InstrumentMapWindow>?, query: (String) -> List<String>?,
+    select: (List<String>, List<String>) -> Pair<CarWithMapIdentity, InstrumentMapWindow>?,
+    onWindowLost: () -> Unit): InstrumentMapWindow? {
+    if (!source.boundCarPlusMap || !inTime()) return null
+    val selected = combined() ?: run {
+        val dump = carPlusSections(inTime, query) ?: return null
+        select(dump.displays, dump.windows)
+    }
+    if (!inTime()) return null
+    if (selected != null && selected.first == source) return selected.second
+    onWindowLost()
+    return null
+}
+
 internal inline fun carPlusWriteProof(source: CarWithMapIdentity, inTime: () -> Boolean,
     query: (String) -> List<String>?, select: (List<String>, List<String>) -> CarWithMapIdentity?,
     stillBound: () -> Boolean): Boolean {
-    if (!source.boundCarPlusMap || !inTime()) return false
-    val displays = query("displays")?.takeIf(::completeCarPlusDump) ?: return false
-    if (!inTime()) return false
-    val windows = query("windows")?.takeIf(::completeCarPlusDump) ?: return false
-    return inTime() && select(displays, windows) == source && inTime() && stillBound() && inTime()
+    if (!source.boundCarPlusMap) return false
+    val dump = carPlusSections(inTime, query) ?: return false
+    return select(dump.displays, dump.windows) == source && inTime() && stillBound() && inTime()
 }

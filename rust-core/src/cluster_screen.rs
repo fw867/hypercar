@@ -25,6 +25,8 @@ const BMW_FIRST_IDR_WINDOW: Duration = Duration::from_secs(3);
 const STOP_RECORD_DRAIN: Duration = Duration::from_millis(100);
 const SHOW_UI_WAIT_AFTER_SETUP: Duration = Duration::from_millis(500);
 const ID85_MAP_RETURN_DELAY: Duration = Duration::from_millis(500);
+const ID85_RETURN_CAPTURE_LEAD: Duration = Duration::from_millis(250);
+const PROBE_IDLE_AFTER: Duration = Duration::from_secs(2);
 // Two 5 FPS frame intervals plus time to write the configuration and live IDR.
 const ID85_LIVE_IDR_BUDGET: Duration = Duration::from_millis(500);
 const PROBE_HANDOFF_GRACE: Duration = Duration::from_millis(50);
@@ -964,13 +966,17 @@ impl Request {
         self.grant_since.map(|at| at + BMW_FIRST_IDR_WINDOW)
     }
 
-    fn delay_map_return(&self, display: &Display, session: &ScreenSession) -> bool {
+    fn id85_first_delivery(&self, display: &Display, session: &ScreenSession) -> bool {
         let params = &session.params;
         // The motorcycle profile shares ID8.5's wire name, and desktop receivers
         // may use the BMW display UUID. Neither uses the MGU decoder.
-        self.returning_after_stop && self.has_live_grant() && self.first_idr_deadline(display).is_some() &&
+        self.has_live_grant() && self.first_idr_deadline(display).is_some() &&
             params.head_unit_profile == "bmw_id85" && !params.skip_bluetooth_handoff &&
             !params.desktop_receiver && !session.software_receiver
+    }
+
+    fn delay_map_return(&self, display: &Display, session: &ScreenSession) -> bool {
+        self.returning_after_stop && self.id85_first_delivery(display, session)
     }
 
     fn request_first_idr_recovery(&mut self, received_at: Instant) -> bool {
@@ -1001,6 +1007,12 @@ fn id85_return_hold(setup_at: Instant, deadline: Option<Instant>) -> Duration {
         end.saturating_duration_since(setup_at)
             .saturating_sub(ID85_LIVE_IDR_BUDGET).min(ID85_MAP_RETURN_DELAY)
     })
+}
+
+fn id85_return_schedule(setup_at: Instant, deadline: Option<Instant>) -> (Instant, Instant) {
+    let hold = id85_return_hold(setup_at, deadline);
+    let send_at = setup_at + hold;
+    (send_at - hold.min(ID85_RETURN_CAPTURE_LEAD), send_at)
 }
 
 // Only a validated, on-time return allocation gets a delivery budget. Anchor
@@ -1390,6 +1402,7 @@ impl Ingress {
             self.trace_selection(command, body, "stage_target");
             return;
         }
+        let mut stop_timing = None;
         let result = match &mut *self.state.lock() {
             IngressState::Waiting(entries) => {
                 if !first_request() { return; }
@@ -1414,7 +1427,12 @@ impl Ingress {
                         latest[index] = Some(selection);
                         if request.send_if_modified(|desired| {
                             let same_grant = desired.display_index == Some(index) && desired.has_live_grant();
+                            let started = desired.grant_since;
                             let changed = selection.apply_to_display(index, desired);
+                            if changed && same_grant && selection.stop_ui && same_uuid(&id, BMW_IC_UUID) {
+                                stop_timing = started.map(|show| (desired.show_revision,
+                                    received_at.saturating_duration_since(show), desired.first_idr_written.load(Ordering::Acquire)));
+                            }
                             let recover = same_grant && selection.map_options.is_some() &&
                                 if same_uuid(&id, BMW_IC_UUID) { desired.request_first_idr_recovery(received_at) }
                                 else { desired.request_stream_retry(received_at) };
@@ -1429,6 +1447,10 @@ impl Ingress {
             _ => "instrument_unavailable",
         };
         self.trace_selection(command, body, result);
+        if let Some((revision, elapsed, idr)) = stop_timing {
+            crate::emit_log(&format!("CLUSTER: BMW stopUI revision={revision} show_to_stop_ms={} first_idr_written={idr} receiver_display=unknown",
+                elapsed.as_millis()));
+        }
     }
 
     #[cfg(test)]
@@ -3213,7 +3235,7 @@ async fn probe_instrument_first_frame<S: MapSource>(display: &Display, session: 
             let _probe_feedback = written_probe.as_ref().and_then(|frame|
                 InstrumentTarget::publish(&mut session.params.pipeline.lock(), trace, conn as u64,
                     &display.uuid, (bound_card, frame.scene), None));
-            match tokio::time::timeout(Duration::from_secs(2), selection.wait_for(selection_changed)).await {
+            match tokio::time::timeout(PROBE_IDLE_AFTER, selection.wait_for(selection_changed)).await {
                 Ok(Ok(request)) => request.clone(),
                 Ok(Err(_)) => return Ok("session closed after IDR"),
                 Err(_) => {
@@ -3542,12 +3564,22 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
     let bmw_instrument = same_uuid(&display.uuid, BMW_IC_UUID);
     async {
         let mut return_setup_at = None;
+        let mut return_not_before = None;
         let mut delivery_deadline = first_deadline;
         let (sender, first, connection) = match start {
             StreamStart::Probe { .. } => {
                 let allocation = pending_cleanup.as_mut().ok_or("missing probe allocation")?;
                 let sender = allocation.sender_until_teardown.as_deref_mut().ok_or("missing probe socket")?;
                 sender.set_ownership(grant.clone());
+                if overlap.is_none() && rx.borrow().id85_first_delivery(display, session) {
+                    if let Some(age) = grant_since.zip(sender.instrument_config_at())
+                        .and_then(|(show, config)| show.checked_duration_since(config))
+                        .filter(|age| *age >= PROBE_IDLE_AFTER) {
+                        sender.rearm_instrument_config();
+                        crate::emit_log(&format!("CLUSTER-PROBE: RTSP#{} ID8.5 resume connection={} revision={show_revision} config_age_ms={} awaiting VideoConfig + live IDR",
+                            session.control.trace_id(), allocation.connection, age.as_millis()));
+                    }
+                }
                 (sender, None, allocation.connection)
             }
             StreamStart::Setup { first, .. } => {
@@ -3655,11 +3687,12 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 if delay_map_return {
                     // Anchor the hold to SETUP 200. TCP connect time counts, and
                     // repeated showUI/options/keyframe requests never restart it.
-                    // Discard the preflight IDR so the normal loop samples the
-                    // latest scene, viewport and guidance after the hold.
+                    // Discard the preflight IDR. Overlap a fresh capture with
+                    // the tail of the hold, never the write or its final proof.
                     drop(first);
-                    let hold = id85_return_hold(response.received_at, first_deadline);
-                    let until = response.received_at + hold;
+                    let (prepare_at, until) = id85_return_schedule(response.received_at, first_deadline);
+                    let hold = until - response.received_at;
+                    return_not_before = Some(until);
                     let mut changes = rx.clone();
                     let grace = delivery_deadline.zip(first_deadline)
                         .map_or(Duration::ZERO, |(end, original)| end.saturating_duration_since(original));
@@ -3670,7 +3703,7 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                         _ = wait_for_instrument_session_end(session) => return Ok(()),
                         _ = changes.wait_for(withdrawn) => return Ok(()),
                         _ = async {
-                            if until > Instant::now() { tokio::time::sleep_until(until.into()).await; }
+                            if prepare_at > Instant::now() { tokio::time::sleep_until(prepare_at.into()).await; }
                         } => (),
                     }
                     return_setup_at = Some(response.received_at);
@@ -3702,8 +3735,11 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
         let mut adopted_probe_view = None;
         let mut last_written_scene = None;
         // Feedback follows the visible map, not the longer-lived TCP allocation.
-        let publish = |card, scene| InstrumentTarget::publish(&mut session.params.pipeline.lock(),
-            session.control.trace_id(), connection as u64, &display.uuid, (card, scene), Some(grant));
+        let activation = grant_since.filter(|_| bmw_instrument && bmw_map_session(session) &&
+            session.params.head_unit_profile == "bmw_id85")
+            .map(|at| crate::video_feedback::InstrumentActivation::new(at, show_revision));
+        let publish = |card, scene| InstrumentTarget::publish_timed(&mut session.params.pipeline.lock(),
+            session.control.trace_id(), connection as u64, &display.uuid, (card, scene), Some(grant), activation.clone());
         let mut feedback = None;
         let mut rebind = MapRebindWait::default();
         let write_limit = Duration::from_millis(750);
@@ -3978,13 +4014,31 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     adopted_probe_view != Some(presentation);
                 needs_idr |= !first_written || sample.is_some() || scene_changed || view_changed;
                 let sync = needs_idr || next_key != written_keyframe;
-                let drawing = tokio::task::spawn_blocking(move || {
+                let returning = delay_map_return && !first_written && !rebind.until_live_frame();
+                let capture_grant = returning.then(|| Arc::clone(grant));
+                let mut drawing = tokio::task::spawn_blocking(move || {
+                    if capture_grant.as_ref().is_some_and(|g| !g.load(Ordering::Acquire)) { return None; }
                     if !source.set_presentation(presentation) { return None; }
                     let bytes = source.sample(Sample::Next(sync, options))?;
                     let guidance = source.sampled_guidance().unwrap_or(guidance);
                     Some(MapFrame { bytes, options_revision, guidance, sampled_at, keyframe: next_key })
                 });
-                let drawn = match deadline.filter(|_| !bmw_instrument) {
+                let drawn = match deadline.filter(|_| !bmw_instrument || returning) {
+                    Some(at) if returning => {
+                        // Pre-roll belongs to this show only. A running Binder call retains
+                        // its encoder, never the socket or write authority of a later grant.
+                        tokio::select! {
+                            biased;
+                            _ = keyframe_requests.wait_for(withdrawn) => { drawing.abort(); break; }
+                            _ = wait_for_instrument_session_end(session) => { drawing.abort(); break; }
+                            _ = tokio::time::sleep_until(at.into()) => {
+                                drawing.abort();
+                                crate::emit_log("CLUSTER: ID8.5 return capture exceeded first IDR deadline");
+                                break;
+                            }
+                            result = &mut drawing => result,
+                        }
+                    }
                     Some(at) => match tokio::time::timeout_at(tokio::time::Instant::from_std(at), drawing).await {
                         Ok(result) => result,
                         Err(_) if authorized() && map_ready() => return Err(StreamError::FirstIdrDeadline),
@@ -4014,6 +4068,28 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                 }
                 performance.sample.add(sampled_at.elapsed());
                 if sample.is_none() { performance.missed += 1; }
+            }
+            if let Some(until) = return_not_before {
+                if sample.is_some() && Instant::now() < until {
+                    tokio::select! {
+                        biased;
+                        _ = keyframe_requests.wait_for(withdrawn) => break,
+                        _ = wait_for_instrument_session_end(session) => break,
+                        _ = tokio::time::sleep_until(until.into()) => (),
+                    }
+                    // Tokio's clock can be advanced independently of the wall
+                    // clock. Never let an early wake bypass the transport hold.
+                    if Instant::now() < until { continue; }
+                    let live = map_status();
+                    if !same_view(&rx.borrow()) || !authorized() || live.ready_round() != Some(round) ||
+                        (live.card, live.scene) != (map.card, scene) ||
+                        sample.as_ref().is_none_or(|f| !f.is_current(options_revision, live.guidance)) {
+                        sample = None;
+                        needs_idr = true;
+                        continue;
+                    }
+                }
+                if Instant::now() >= until { return_not_before = None; }
             }
             // Slow captures can repeatedly finish too late to write. Treat them like a missing
             // sample so the last route is cleared and recovery requires a fresh IDR.
@@ -4151,7 +4227,9 @@ async fn stream(display: &Display, session: &ScreenSession, rx: &watch::Receiver
                     crate::emit_log(&format!("CLUSTER: RTSP#{} ID8.5 map return connection={connection} setup_to_live_idr_ms={}",
                         session.control.trace_id(), at.elapsed().as_millis()));
                 }
-                crate::emit_log(&format!("CLUSTER: first IDR written show_to_wire_ms={elapsed:?}"));
+                let config_ms = grant_since.zip(sender.instrument_config_at()).map(|(show, config)|
+                    if config >= show { (config - show).as_millis() as i64 } else { -((show - config).as_millis() as i64) });
+                crate::emit_log(&format!("CLUSTER: first IDR written show_to_wire_ms={elapsed:?} show_to_config_ms={config_ms:?} connection={connection} revision={show_revision}"));
                 let [x, y, w, h] = presentation.safe;
                 let action = if from_probe { "continued " } else { "" };
                 crate::emit_log(&format!("{log_tag}: RTSP#{} {action}type111 first IDR written connection={connection} revision={show_revision} canvas={}x{} safe=({x},{y},{w},{h}) background={:?}",
@@ -6489,10 +6567,15 @@ mod tests {
             });
         }
         if continued {
+            if idle_show {
+                let (header, config) = timeout(Duration::from_secs(2), read_instrument_packet(&mut socket)).await.unwrap();
+                assert_eq!(header[4], 1, "ID8.5 must refresh config on the original idle socket");
+                assert_eq!(crate::h264::avcc_dimensions(&config), Some((64, 48)));
+            }
             let mut header = [0; 128];
             timeout(Duration::from_secs(1), socket.read_exact(&mut header)).await
                 .expect("the probe socket must carry the first frame after showUI").unwrap();
-            assert_eq!(header[4], 0, "continue without writing a new stream configuration");
+            assert_eq!(header[4], 0, "no duplicate VideoConfig before the live IDR");
             let mut body = vec![0; u32::from_le_bytes(header[..4].try_into().unwrap()) as usize];
             timeout(Duration::from_secs(1), socket.read_exact(&mut body)).await.unwrap().unwrap();
             let plain = crate::crypto::chacha_open(&key, &crate::crypto::nonce64(1), &body, &header)
@@ -9158,6 +9241,9 @@ mod tests {
             (2499, 1), (2500, 0), (2600, 0), (3000, 0), (3100, 0)] {
             let ack = start + Duration::from_millis(ack_ms);
             assert_eq!(id85_return_hold(ack, Some(end)), Duration::from_millis(hold_ms));
+            let (prepare, send) = id85_return_schedule(ack, Some(end));
+            assert_eq!(send, ack + Duration::from_millis(hold_ms));
+            assert_eq!(prepare, ack + Duration::from_millis(hold_ms.saturating_sub(250)));
         }
     }
 
@@ -9203,6 +9289,7 @@ mod tests {
             session.params.skip_bluetooth_handoff = skip;
             session.params.desktop_receiver = desktop;
             assert!(!request.borrow().delay_map_return(&ic, session));
+            assert!(!request.borrow().id85_first_delivery(&ic, session));
         }
         session.params.head_unit_profile = "bmw_id85".into();
         request.borrow().first_idr_written.store(true, Ordering::Release);
@@ -9213,6 +9300,8 @@ mod tests {
     async fn id85_map_return_holds_config_then_pulls_one_live_idr_and_cancels_stale_holds() {
         use crate::screen_resource::tests::{read, reply};
         use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+        type DrawGate = (tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+        static BLOCK_DRAW: std::sync::Mutex<Option<DrawGate>> = std::sync::Mutex::new(None);
         static SLOW_IDR: AtomicBool = AtomicBool::new(false);
         struct TaggedMap;
         impl MapSource for TaggedMap {
@@ -9221,10 +9310,17 @@ mod tests {
                 frame.push(match request {
                     Sample::First(_) => 0x11,
                     Sample::Next(true, _) => {
-                        if SLOW_IDR.swap(false, Ordering::AcqRel) {
-                            std::thread::sleep(Duration::from_millis(300));
+                        let gate = BLOCK_DRAW.lock().unwrap().take();
+                        if let Some((started, release)) = gate {
+                            let _ = started.send(());
+                            let _ = release.recv_timeout(Duration::from_secs(6));
+                            0x33
+                        } else {
+                            if SLOW_IDR.swap(false, Ordering::AcqRel) {
+                                std::thread::sleep(Duration::from_millis(300));
+                            }
+                            0x22
                         }
-                        0x22
                     },
                     Sample::Next(false, _) => return Some(vec![0,0,0,1,0x41,0x80]),
                     Sample::Clear(_) => panic!("no source loss"),
@@ -9240,30 +9336,44 @@ mod tests {
         let show = command(BMW_IC_UUID, MAP_URL);
         let limit = Duration::from_secs(3);
         assert!(commands.handle("showUI", &show));
-        for round in 0..5 {
+        let mut release_old = None;
+        for round in 0..6 {
             let setup = timeout(limit, read(&mut f.car)).await.unwrap();
             assert!(setup.first_line.starts_with("SETUP "));
             let conn = instrument_connection(&setup);
             let allocation = instrument_allocation(BMW_IC_UUID, conn, &video);
+            let drawing = if round == 2 {
+                let (started, drawing) = tokio::sync::oneshot::channel();
+                let (release, wait) = std::sync::mpsc::channel();
+                *BLOCK_DRAW.lock().unwrap() = Some((started, wait));
+                release_old = Some(release);
+                Some(drawing)
+            } else { None };
             let sent = Instant::now();
             reply(&mut f.car, &setup, 200, &allocation).await;
             let (mut peer, _) = timeout(limit, video.accept()).await.unwrap().unwrap();
-            if round > 0 && round != 3 {
+            if round == 3 {
+                // The new socket must already be connected when the old Binder call returns.
+                release_old.take().unwrap().send(()).unwrap();
+            }
+            if round > 0 && round != 4 {
                 // Exercise duplicate shows inside the hold, after the sender has
                 // connected. Then withdraw, keep showing, or disconnect respectively.
                 assert!(timeout(Duration::from_millis(150), peer.read_u8()).await.is_err());
                 for _ in 0..3 { assert!(commands.handle("showUI", &show)); }
             }
-            if round == 4 {
+            if round == 5 {
                 f.session.control.close();
                 assert_eq!(timeout(limit, peer.read(&mut [0])).await.unwrap().unwrap(), 0);
                 break;
             }
-            // The first return is superseded while TCP is open, before any video.
-            if round != 1 {
+            // Withdraw once before pre-roll and once while the live sample is blocked.
+            if let Some(drawing) = drawing {
+                timeout(limit, drawing).await.unwrap().unwrap();
+            } else if round != 1 {
                 assert!(commands.handle("showUI", &show));
                 assert_eq!(read_instrument_packet(&mut peer).await.0[4], 1);
-                if round == 2 { assert!(sent.elapsed() >= Duration::from_millis(500)); }
+                if round == 3 { assert!(sent.elapsed() >= Duration::from_millis(500)); }
                 let (header, body) = read_instrument_packet(&mut peer).await;
                 assert_eq!(header[4], 0);
                 let key = airplay::stream_key(f.session.shared.as_ref().unwrap(), conn as u64);
@@ -9277,7 +9387,7 @@ mod tests {
             }
             assert!(commands.handle("stopUI", &command(BMW_IC_UUID, "")));
             assert!(commands.handle("showUI", &show));
-            if round == 2 {
+            if round == 3 {
                 // Leave 250ms on this grant. The on-time allocation must survive
                 // a 300ms live encode without resending the preflight frame.
                 SLOW_IDR.store(true, Ordering::Release);
@@ -9288,7 +9398,7 @@ mod tests {
             let stop = timeout(limit, read(&mut f.car)).await.unwrap();
             assert!(stop.first_line.starts_with("TEARDOWN "));
             reply(&mut f.car, &stop, 200, &[]).await;
-            if round == 1 { assert_eq!(timeout(limit, peer.read(&mut [0])).await.unwrap().unwrap(), 0); }
+            if matches!(round, 1 | 2) { assert_eq!(timeout(limit, peer.read(&mut [0])).await.unwrap().unwrap(), 0); }
         }
         timeout(limit, workers.pop().unwrap()).await.unwrap().unwrap();
     }

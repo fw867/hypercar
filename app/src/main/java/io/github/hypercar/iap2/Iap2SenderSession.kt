@@ -232,6 +232,7 @@ class Iap2SenderSession internal constructor(
     // null keeps RFCOMM's legacy Start behavior until the peer explicitly advertises 0x5001.
     private var nowPlayingAdvertised: Boolean? = null
     private fun newNavigationSession() = RouteGuidanceSession(log = log,
+        hft1 = profile.id == HeadUnitProfiles.HONDA_HFT1_ID,
         ccnc = profile.protocolProfileId == HeadUnitProfiles.HYUNDAI_CCNC_ID,
         receiverTripCache = if (profile.protocolProfileId.startsWith("bmw_"))
             RouteGuidanceSession.ReceiverTripCache() else null)
