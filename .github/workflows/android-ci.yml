@@ -243,7 +243,14 @@ jobs:
         run: |
           set -eu
           chmod +x gradlew
-          ./gradlew :app:assembleRelease -Phypercar.officialBuild=true --stacktrace
+          # CI 不沿用本地 20 GiB 堆上限。定期记录可用内存，便于排查 runner 中途退出。
+          (while true; do free -m; sleep 30; done) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          ./gradlew :app:assembleRelease -Phypercar.officialBuild=true \
+            --no-daemon --no-parallel --max-workers=2 \
+            "-Dorg.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8" \
+            -Pkotlin.compiler.execution.strategy=in-process --stacktrace
 
       - name: 校验签名并打包
         id: package
