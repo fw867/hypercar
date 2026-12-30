@@ -19,6 +19,27 @@ internal class LinkPayload(
     private val quarantined = linkedMapOf<String, Long>()
     private class Detail(val stamp: Message, val type: Int, val data: JSONObject?)
     private val pending = mutableListOf<Detail>()
+    var discardedTurns = 0L
+        private set
+    // A selection or a failed decode can drop queued turns after accept().
+    // Report once per envelope even if this is the binding's final callback.
+    inline fun trackDiscardedTurns(report: (Long) -> Unit, process: () -> Unit) {
+        val before = discardedTurns
+        try {
+            process()
+        } finally {
+            val dropped = discardedTurns - before
+            if (dropped > 0L) report(dropped)
+        }
+    }
+
+    private fun removePending(shouldRemove: (Detail) -> Boolean) {
+        pending.removeAll { detail ->
+            val remove = shouldRemove(detail)
+            if (remove && detail.type == 4) discardedTurns++
+            remove
+        }
+    }
     private data class LanePacket(val id: String, val size: Int, val hash: Int)
     private class LaneReceipt(val at: Long, val start: Long, val end: Long)
     private val recentLanes = linkedMapOf<LanePacket, LaneReceipt>()
@@ -50,7 +71,7 @@ internal class LinkPayload(
     // selection must not unblock updates behind an unfinished replacement.
     fun selected(through: Long) {
         selectionOrder = maxOf(selectionOrder, through)
-        pending.removeAll { it.stamp.order < selectionOrder }
+        removePending { it.stamp.order < selectionOrder }
         waitingSince = null
     }
 
@@ -116,7 +137,7 @@ internal class LinkPayload(
         // An undecodable plan or the discarded details may include a withdrawal.
         // Keep the existing expiry, but only a later table may be renewed.
         laneRenewalAfter = maxOf(laneRenewalAfter, order)
-        pending.removeAll { it.stamp.order > order }
+        removePending { it.stamp.order > order }
         if (pending.isEmpty()) waitingSince = null
         transfers.entries.removeAll { (id, transfer) ->
             if (transfer.order < order) false

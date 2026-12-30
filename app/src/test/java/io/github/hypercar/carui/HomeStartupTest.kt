@@ -3,6 +3,7 @@ package io.github.hypercar.carui
 import io.github.hypercar.carui.HomeStartFailure.Stage
 import io.github.hypercar.core.HomeStartIssue
 import io.github.hypercar.core.LinkState
+import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.spike.CALLBACK_TIMEOUT
 import io.github.hypercar.spike.awaitUserServiceBinding
@@ -16,6 +17,26 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HomeStartupTest {
+    @Test fun lateRecordingDistinguishesNoSourceFromNoTcpFramesWithoutInferringACrash() {
+        val connection = LinkState.Connected("private-car", 42)
+        val session = SessionSnapshot(connectionAttemptId = 7, link = connection, shizukuReady = true,
+            pipeline = PipelineDiagnostics(active = true, videoChannelReady = true, screenOwned = true))
+            .withHomeStartIssue(7, connection, HomeStartIssue.SHELL)
+        val summary = session.homeRecordingSummary(7, 3, false, -1)!!
+        assertTrue("shizuku=true issue=SHELL output=inactive" in summary)
+        assertTrue("owned=true ready=true sourceUnits=0 written=0" in summary)
+        assertFalse("private-car" in summary)
+        val next = session.copy(link = connection.copy(sinceMillis = 43),
+            pipeline = session.pipeline.copy(sourceUnits = 12))
+        val live = next.homeRecordingSummary(7, 4, true, 13)!!
+        assertTrue("issue=none output=virtual" in live)
+        assertTrue("sourceUnits=12 written=0" in live)
+        assertTrue("output=direct" in next.homeRecordingSummary(7, 4, true, DirectCarHome.OUTPUT_ID)!!)
+        assertNull(session.homeRecordingSummary(8, 3, true, 13))
+        assertNull(session.copy(logRecording = false).homeRecordingSummary(7, 3, true, 13))
+        assertNull(session.copy(link = LinkState.Idle).homeRecordingSummary(7, 3, true, 13))
+    }
+
     @Test fun onlyLostSharedOwnerGetsOneImmediateBindWhileCurrent() = runTest {
         for ((status, live, hasOwner) in listOf(
             Triple("shared_reused", true, false), Triple("shared_reused", false, false),

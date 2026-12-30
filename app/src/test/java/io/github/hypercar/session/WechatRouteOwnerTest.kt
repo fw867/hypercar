@@ -41,7 +41,7 @@ class WechatRouteOwnerTest {
         val current = owner.offer(5, fresh) { true }
         assertFalse(owner.confirm(first, old, null))
         assertTrue(owner.confirm(fresh, current, null))
-        owner.ended(4, old)
+        owner.ended(4, old, first)
         assertEquals(WechatRoute(5, current), owner.connected.value)
         owner.arm(6) { true }
         assertEquals(6L, owner.active())
@@ -62,7 +62,7 @@ class WechatRouteOwnerTest {
         owner.retire(first)
         assertFalse(owner.confirm(first, replacement, null))
         assertTrue(owner.confirm(second, replacement, null))
-        owner.ended(7, attempt)
+        owner.ended(7, attempt, first)
         assertEquals(WechatRoute(7, replacement), owner.connected.value)
         owner.retire(second)
         assertNull(owner.connected.value)
@@ -89,11 +89,13 @@ class WechatRouteOwnerTest {
         val id = owner.offer(7, fresh, key) { true }
         assertTrue(owner.confirm(fresh, id, key))
         assertNull(owner.watch(7) { binding == 3 })
-        owner.ended(7, old)
+        owner.ended(7, old, third)
+        owner.ended(7, id, third)
+        owner.ended(7, id) // a self-capture callback has no Car+ watcher
         owner.retire(third)
         assertFalse(key.ended)
         assertEquals(WechatRoute(7, id, key), owner.connected.value)
-        owner.ended(7, id)
+        owner.ended(7, id, fresh)
         assertTrue(key.ended)
         assertNull(owner.connected.value)
     }
@@ -107,12 +109,12 @@ class WechatRouteOwnerTest {
         assertEquals(0L, owner.offer(9, watch) { error("duplicate while confirming") })
         assertFalse(owner.confirm(watch, stale, next))
         assertNull(owner.connected.value)
-        owner.ended(9, stale)
+        owner.ended(9, stale, watch)
         val newAttempt = owner.offer(9, watch, next) { true }
         assertFalse(owner.confirm(watch, stale, next))
         assertTrue(owner.confirm(watch, newAttempt, next))
         assertEquals(0L, owner.offer(9, watch) { error("duplicate during transfer") })
-        owner.ended(9, stale)
+        owner.ended(9, stale, watch)
         assertSame(next, owner.connected.value?.invitation)
     }
 

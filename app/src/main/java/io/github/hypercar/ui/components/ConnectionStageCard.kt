@@ -27,6 +27,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.hypercar.core.PipelineDiagnostics
+import io.github.hypercar.core.HudGuidanceStatus
 import io.github.hypercar.core.PipelineStatus
 import io.github.hypercar.core.VideoOutputMode
 import io.github.hypercar.core.localizedStatus
@@ -95,6 +96,23 @@ fun ConnectionStageCard(pipeline: PipelineDiagnostics, modifier: Modifier = Modi
                     "   ·   " to neutral, (if (p.videoChannelReady) stringResource(R.string.phone_video_tcp) else stringResource(R.string.phone_video_tcp_pending)) to activationColor(p.videoChannelReady, p.screenSetupAccepted))
                 Facts(stringResource(R.string.phone_control) to neutral, (if (p.controlReady) stringResource(R.string.phone_ready) else stringResource(R.string.phone_negotiating)) to color(p.controlStatus),
                     "   ·   Wi-Fi iAP2 " to neutral, p.wifiLabel.localizedStatus() to color(p.wifiStatus))
+                if (p.active) p.hudGuidance?.let { hud ->
+                    val label = when (hud) {
+                        HudGuidanceStatus.NOT_DECLARED -> R.string.phone_hud_not_declared
+                        HudGuidanceStatus.AUTH_TIMEOUT -> R.string.phone_hud_auth_timeout
+                        HudGuidanceStatus.AUTH_FAILED -> R.string.phone_hud_auth_failed
+                        HudGuidanceStatus.WAIT_SUBSCRIPTION -> R.string.phone_hud_wait_subscription
+                        HudGuidanceStatus.WAIT_SOURCE -> R.string.phone_hud_wait_source
+                        HudGuidanceStatus.WAIT_TRIP -> R.string.phone_hud_wait_trip
+                        HudGuidanceStatus.READY -> R.string.phone_hud_ready
+                    }
+                    val tint = when (hud) {
+                        HudGuidanceStatus.AUTH_TIMEOUT, HudGuidanceStatus.AUTH_FAILED -> error
+                        HudGuidanceStatus.READY -> success
+                        else -> neutral
+                    }
+                    Facts("HUD  " to neutral, stringResource(label) to tint)
+                }
                 Facts(stringResource(R.string.phone_video_heading) to neutral, p.videoLabel.localizedStatus() to color(p.videoStatus),
                     stringResource(R.string.phone_audio_counter_heading) to neutral, p.audioChannelLabel.localizedStatus() to color(p.audioStatus),
                     stringResource(R.string.phone_screen_owner_heading) to neutral, when (p.screenOwned) { true -> stringResource(R.string.phone_phone); false -> stringResource(R.string.phone_head_unit); null -> context.getString(R.string.phone_unknown) } to neutral)

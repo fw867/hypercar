@@ -45,6 +45,10 @@ test('both languages and compact templates request one TXT upload and trigger th
     assert.equal(templates.length, 2)
     for (const [, raw] of templates) {
       const body = raw.replaceAll('\\n', '\n')
+      // #633: text and attachments entered inside a prefilled HTML comment disappear on GitHub.
+      assert.doesNotMatch(body, /(?:&lt;|<)!--/)
+      assert.match(body, /\*\*(现象|Issue)\*\*\n[^\n]+/)
+      assert.match(body, /连接前|before connecting/)
       assert.equal(body.match(/\*\*(日志|Logs)\*\*/g)?.length, 1)
       assert.match(body, /HyperCar.*\.txt|\.txt.*HyperCar/)
       await run(body)

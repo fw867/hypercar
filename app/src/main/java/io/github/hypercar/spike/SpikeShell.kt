@@ -18,6 +18,7 @@ import io.github.hypercar.carui.WechatCalls
 import io.github.hypercar.core.CarWithMapIdentity
 import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.session.WechatCallOffers
+import io.github.hypercar.shizuku.ShizukuAuthorization
 import io.github.hypercar.shizuku.ShizukuTools
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -136,20 +137,22 @@ object SpikeShell {
     // acknowledge attachCallAudioBroker after connect() has returned.
     // A rebind may reuse both Binder proxies. Pin this registration as well as the
     // binding ticket. The callback runs under the route lock and must not take bindingState.
-    private fun carPlusWechatBinding(): Pair<ISpikeShell, () -> Boolean>? = synchronized(bindingState) {
-        val snapshot = currentBinding() ?: return null
-        val registration = serviceDeath ?: return null
-        val grant = ShizukuTools.currentGrant?.takeIf { it.binder === snapshot.broker } ?: return null
-        outputJournalDelivery?.request()
-        snapshot.service to {
-            binding === snapshot.ticket && service === snapshot.service && serviceBroker === snapshot.broker &&
-                registration.first.isBinderAlive && ShizukuTools.currentGrant === grant &&
-                serviceDeath === registration
+    private fun carPlusWechatBinding(grant: ShizukuAuthorization.Grant): Pair<ISpikeShell, () -> Boolean>? =
+        synchronized(bindingState) {
+            val snapshot = currentBinding() ?: return null
+            val registration = serviceDeath ?: return null
+            // Do not adopt a newer grant between the loop check and registering the watcher.
+            if (ShizukuTools.currentGrant !== grant || grant.binder !== snapshot.broker) return null
+            outputJournalDelivery?.request()
+            snapshot.service to {
+                binding === snapshot.ticket && service === snapshot.service && serviceBroker === snapshot.broker &&
+                    registration.first.isBinderAlive && ShizukuTools.currentGrant === grant &&
+                    serviceDeath === registration
+            }
         }
-    }
 
-    internal suspend fun watchCarPlusWechat(context: Context, token: Long, current: () -> Boolean,
-                                           log: (String) -> Unit, phoneIdle: () -> Boolean) {
+    internal suspend fun watchCarPlusWechat(context: Context, token: Long, grant: ShizukuAuthorization.Grant,
+                                           current: () -> Boolean, log: (String) -> Unit, phoneIdle: () -> Boolean) {
         if (runCatching { context.packageManager.getApplicationInfo(WechatCalls.PACKAGE, 0) }.isFailure) {
             log("WECHAT-AUDIO: Car+ package unavailable")
             return
@@ -159,7 +162,7 @@ object SpikeShell {
             try {
                 if (!isConnected()) connect(context, reuseConnected = true, current = current)
                 if (!current()) return
-                val connection = carPlusWechatBinding()
+                val connection = carPlusWechatBinding(grant)
                 val offer = connection?.let { WechatCallOffers.carPlusOffer(token, it.second, phoneIdle) }
                 if (connection != null && offer != null) {
                     val (bound, registered) = connection

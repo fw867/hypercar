@@ -42,6 +42,7 @@ import io.github.hypercar.bluetooth.firstPairingDiscoverabilityReady
 import io.github.hypercar.autowake.HyperCarService
 import io.github.hypercar.carui.CarUiCaster
 import io.github.hypercar.carui.HomeStartFailure
+import io.github.hypercar.carui.homeRecordingSummary
 import io.github.hypercar.carui.CarMediaKeys
 import io.github.hypercar.carui.MusicBridge
 import io.github.hypercar.core.AudioStats
@@ -417,7 +418,9 @@ object HyperCarRepo {
                 }
                 RustCoreBridge.setListener(EngineEventListener(engineCallbacks, callbackOwner, object : RustCoreBridge.EventListener by rustListener {
                     private val audioOrigin = AudioScheduling.Origin(attempt, callbackOwner, assessmentSource)
-                    override fun onPipeline(json: String) = rustListener.acceptPipeline(json, bmwHandoff)
+                    override fun onPipeline(json: String) = rustListener.acceptPipeline(json, bmwHandoff,
+                        if (iap2Profile?.id == HeadUnitProfiles.HONDA_HFT1_ID)
+                            io.github.hypercar.iap2.WifiIap2Bridge.hudStatus(callbackOwner) else null)
                     override fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) {
                         audioOrigin.forward(mediaLog, line, eventWallMs)
                     }
@@ -506,7 +509,12 @@ object HyperCarRepo {
                             sendTransportIdentifier = iap2Profile?.id == HeadUnitProfiles.BMW_ID85.id &&
                                 profileId == iap2Profile.id && iap2Profile.sendTransportIdentifier,
                             bluetoothReceiver = bluetoothProfileReceiver.takeIf { iap2Profile?.protocolProfileId == profileId },
-                            bluetoothReceiverCurrent = bluetoothReceiverCurrent, projectionOwner = callbackOwner)
+                            bluetoothReceiverCurrent = bluetoothReceiverCurrent, projectionOwner = callbackOwner,
+                            bluetoothProofTime = {
+                                // HFT1 does not participate in Audi/Chery endpoint discovery.
+                                initialSource?.takeIf { bluetoothReceiverCurrent() && it.canPublish &&
+                                    iap2?.activeEndpointSource === it }?.mfiVerifiedAtMs
+                            })
                     }
 
                     override fun onDisplaySize(width: Int, height: Int, maxFps: Int) {
@@ -676,10 +684,18 @@ object HyperCarRepo {
                                     pairingRecoveryAllowed(gate, receiver, current, sockets.network, confirmedTarget,
                                         handoff, begin, wifiId, bluetoothOnly) && currentRecovery() &&
                                     (!begin || activation.awaitPairingCommit())
-                                if (begin || !allowed || bluetoothOnly) mediaLog.offer("PAIR: attempt=$attempt recovery " +
-                                    "begin=$begin wifiProofRequested=${wifiId != 0L} bluetoothOnly=$bluetoothOnly allowed=$allowed " +
-                                    "fresh=${current != null} gate=${gate != null} live5703=${current?.let { it.legacyWifiConfiguration || it.matchesLive5703 } == true} " +
-                                    "btMfi=${current?.sourceGeneration?.mfiKey() != null}")
+                                if (begin || !allowed || bluetoothOnly) {
+                                    val link = if (iap2Profile?.id == HeadUnitProfiles.BMW_ID6.id) {
+                                        val active = coordinator?.activeEndpointSource
+                                        " id6Engine=$callbackOwner btActive=${coordinator?.isSessionActive == true}" +
+                                            " initialLink=${initialSource != null} sameLink=${active != null && active === initialSource}" +
+                                            " initialCredentials=${initialCredentials != null}"
+                                    } else ""
+                                    mediaLog.offer("PAIR: attempt=$attempt recovery " +
+                                        "begin=$begin wifiProofRequested=${wifiId != 0L} bluetoothOnly=$bluetoothOnly allowed=$allowed " +
+                                        "fresh=${current != null} gate=${gate != null} live5703=${current?.let { it.legacyWifiConfiguration || it.matchesLive5703 } == true} " +
+                                        "btMfi=${current?.sourceGeneration?.mfiKey() != null}$link")
+                                }
                                 allowed
                             })
                         }
@@ -8320,9 +8336,11 @@ object HyperCarRepo {
         private var activationKey = ""
         private var activationReports = 0
         override fun onPipeline(json: String) = acceptPipeline(json, null)
-        @Synchronized fun acceptPipeline(json: String, bmwHandoff: BmwHandoffDiagnostics?) {
+        @Synchronized fun acceptPipeline(json: String, bmwHandoff: BmwHandoffDiagnostics?,
+            hud: io.github.hypercar.core.HudGuidanceStatus? = null) {
             val parsed = io.github.hypercar.core.PipelineDiagnostics.parse(json) ?: return
-            val next = bmwHandoff?.annotate(parsed) ?: parsed
+            val annotated = bmwHandoff?.annotate(parsed) ?: parsed
+            val next = if (hud != null && annotated.active) annotated.copy(hudGuidance = hud) else annotated
             if (!sessionLive.get() || proactiveActivation.get()?.rejected == true) return
             if (next.writtenFrames > 0 && next.videoChannelReady && next.recordAccepted &&
                 next.videoStream == "READY" && next.generation > closedPipelineGeneration.get() &&
@@ -10308,11 +10326,21 @@ object HyperCarRepo {
     }
 
     fun setLogRecording(enabled: Boolean) {
+        val starting = enabled && !logRecording
         logs.setRecording(enabled)
         MfiCertificateExports.current.recording = enabled
         SettingsStore.debugLogEnabled = enabled
         _snapshots.update { it.copy(logRecording = enabled) }
         log("LOG: 日志记录已${if (enabled) "开启" else "暂停"}")
+        if (starting && sessionCarSource == "car_ui" && sessionLive.get()) {
+            val epoch = diagnosticLogEpoch() ?: return
+            val engine = engineCallbacks.projectionOwner.value ?: return
+            val snapshot = _snapshots.value
+            val summary = snapshot.homeRecordingSummary(connectionAttemptId, engine,
+                CarUiCaster.running, CarUiCaster.currentDisplayId) ?: return
+            if (engineCallbacks.projectionOwner.value == engine && _snapshots.value.link === snapshot.link &&
+                sessionLive.get() && connectionAttemptId == snapshot.connectionAttemptId) logDiagnostic(summary, epoch)
+        }
     }
 
     /**

@@ -113,9 +113,10 @@ internal object CarWithNavigation {
             // must not read or seed the background phone AMap matcher.
             state.gatewaySnapshot(now)
         } else if (projectedHud) {
-            return state.projectedHudSnapshot(now, sample, binding.amapWindow(carPlus), continuity, carPlus) {
+            return state.projectedHudSnapshot(now, sample, binding.amapWindow(carPlus), continuity, carPlus,
+                current = { binding == null || CarWithInstrumentMap.isCurrentForHud(binding) }) {
                 HyperCarRepo.log(it)
-            }?.withCurrentHudProof { binding == null || CarWithInstrumentMap.isCurrentForHud(binding) }
+            }
         } else if (forHud && HyperCarRepo.systemCarLifeBmwHudTripAllowed) {
             state.systemHudSnapshot(now, AmapLinkNavigation.systemHudTrip(now)) { HyperCarRepo.log(it) }
         } else if (carPlus) {

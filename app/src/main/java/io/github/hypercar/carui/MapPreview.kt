@@ -433,7 +433,9 @@ object MapPreview {
             output.display.owner?.let { owner ->
                 appContext?.let { app ->
                     ProjectionTouch(app, owner, id, ProjectionInputTarget(provider.packageName, provider),
-                        output.mode.toString(), page, output.inputWatch) {
+                        output.mode.toString(), page, output.inputWatch, lastFrame = {
+                            if (page.map) MapController.lastFullscreenFrameAtMs else lastCardFrameAtMs()
+                        }) {
                         isCurrent() && receiver.permitsMapFocus(CarReceiverUi.state.value)
                     }
                 }

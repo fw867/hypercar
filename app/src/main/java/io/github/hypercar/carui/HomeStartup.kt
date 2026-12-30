@@ -1,9 +1,31 @@
 package io.github.hypercar.carui
 
 import io.github.hypercar.core.HomeStartIssue
+import io.github.hypercar.core.LinkState
+import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.spike.CALLBACK_TIMEOUT
 import io.github.hypercar.spike.SHARED_REUSED
 import kotlinx.coroutines.delay
+
+/** A late recording can miss the entire home launch. Report only current, in-memory facts. */
+internal fun SessionSnapshot.homeRecordingSummary(
+    attempt: Long, engine: Long, running: Boolean, displayId: Int,
+): String? {
+    if (!logRecording || attempt <= 0 || engine <= 0 || connectionAttemptId != attempt ||
+        link !is LinkState.Connected) return null
+    val output = when {
+        !running -> "inactive"
+        displayId == DirectCarHome.OUTPUT_ID -> "direct"
+        displayId > 0 -> "virtual"
+        else -> "unknown"
+    }
+    val video = if (pipeline.active) {
+        "generation=${pipeline.generation} owned=${pipeline.screenOwned} ready=${pipeline.videoChannelReady} " +
+            "sourceUnits=${pipeline.sourceUnits} written=${pipeline.writtenFrames}"
+    } else "pipeline=inactive"
+    return "CARUI-START: attempt=$attempt engine=$engine stage=recording_enabled shizuku=$shizukuReady " +
+        "issue=${homeStartIssue?.name ?: "none"} output=$output $video"
+}
 
 internal class HomeStartFailure(val stage: Stage, detail: String) : IllegalStateException(detail) {
     enum class Stage { BIND, PREPARE, DISPLAY, UNCONFIRMED, OUTPUT }

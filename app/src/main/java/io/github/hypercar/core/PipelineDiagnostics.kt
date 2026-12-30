@@ -4,6 +4,9 @@ import org.json.JSONObject
 
 enum class PipelineStatus { NEUTRAL, SUCCESS, ERROR }
 enum class VideoOutputMode { PASSTHROUGH, TRANSCODED, SELF_DRAWN }
+enum class HudGuidanceStatus {
+    NOT_DECLARED, AUTH_TIMEOUT, AUTH_FAILED, WAIT_SUBSCRIPTION, WAIT_SOURCE, WAIT_TRIP, READY
+}
 
 /** Observed sender facts; receiver display and speaker output have no acknowledgement here. */
 data class PipelineDiagnostics(
@@ -47,6 +50,7 @@ data class PipelineDiagnostics(
     private val videoOutputMode: VideoOutputMode? = null,
     val videoProjectionFailed: Boolean = false,
     val checkBmwBluetoothAddress: Boolean = false,
+    val hudGuidance: HudGuidanceStatus? = null,
 ) {
     internal fun canReplace(previous: PipelineDiagnostics): Boolean =
         generation > previous.generation || (generation == previous.generation &&

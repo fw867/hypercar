@@ -30,13 +30,23 @@ internal data class LockedMapInput(
     val request: String, val mapFrozen: Boolean?, val imeFrozen: Boolean?, val keyboardOnMap: Boolean,
     val imeShowing: Boolean?, val otherEditor: Boolean, val route: MapImeSnapshot.Route,
     private val process: Int?, private val imeProcess: Int?,
+    private val width: Int?, private val height: Int?, private val dispatchEnabled: Boolean?,
+    private val dispatchFrozen: Boolean?,
 ) {
     val summary get() = "wm=$window input=$dispatcher request=$request task=$task " +
         "${if (target.map == null) "app" else "map"}Frozen=${mapFrozen ?: "unknown"} imeFrozen=${imeFrozen ?: "unknown"} " +
         "processFallback=${process != null} imeProcessFallback=${imeProcess != null} " +
-        "imeShowing=${imeShowing ?: "unknown"} otherEditor=$otherEditor mapKeyboard=$keyboardOnMap ${route.summary}"
+        "imeShowing=${imeShowing ?: "unknown"} otherEditor=$otherEditor mapKeyboard=$keyboardOnMap ${route.summary} " +
+        "dispatchEnabled=${dispatchEnabled ?: "unknown"} dispatchFrozen=${dispatchFrozen ?: "unknown"}"
 
-    val lostFocus get() = display > 0 && task != null && task > 0 && mapFrozen == false &&
+    // Never export touch coordinates (the target may be a keyboard), or fall back to display 0.
+    fun geometry(x: Float, y: Float): String {
+        if (width == null || height == null || !x.isFinite() || !y.isFinite()) return "geometry=unknown"
+        return "geometry=${width}x$height downInBounds=${x >= 0 && x < width && y >= 0 && y < height}"
+    }
+
+    val lostFocus get() = dispatchEnabled != false && dispatchFrozen != true &&
+        display > 0 && task != null && task > 0 && mapFrozen == false &&
         imeFrozen == false && imeShowing == false && !otherEditor && route.allowsMapFocus(display) && dispatcher == "none" &&
         (window == "none" && (request == "none" || request in failedRequests) ||
             window == (if (target.map != null) "map" else "app") && request in failedRequests)
@@ -47,6 +57,7 @@ internal data class LockedMapInput(
     companion object {
         private val failedRequests = setOf("NO_WINDOW", "NOT_VISIBLE", "NOT_FOCUSABLE")
         private val header = Regex("""Display: mDisplayId=(\d+)\b""")
+        private val dimensions = Regex("""(?:^|\s)cur=(\d+)x(\d+)\b""")
         private val activity = Regex("""ActivityRecord\{[^}]*?\bu\d+ ([\w.]+)/[\w.$]+ t(\d+)\b""")
         private val result = Regex(""" result='([A-Z_]+)'""")
 
@@ -97,9 +108,9 @@ internal data class LockedMapInput(
                 pkg=${'$'}{ime%%/*}
                 case "${'$'}pkg" in *[!a-zA-Z0-9_.]*|""|.*) pkg="";; esac
                 echo "mapFrozen=$(frozen ${target.packageName})"
-                dumpsys -t 1 window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=|mImeInputTarget=|mInputMethodTarget=|mIsImeShowing='
+                dumpsys -t 1 window displays | grep -E 'Display: mDisplayId=|mCurrentFocus=|mImeInputTarget=|mInputMethodTarget=|mIsImeShowing=|[[:space:]]cur=[0-9]+x[0-9]+'
                 echo '#INPUT'
-                dumpsys -t 1 input | sed -n '/^ *FocusedApplications:/,/^ *FocusRequests:/p; /^ *displayId=$id, name=.* result=/p' | grep -E '^ *(FocusedApplications:|FocusedWindows:|FocusRequests:|displayId=$id,)'
+                dumpsys -t 1 input | sed -n '/^ *DispatchEnabled:/p; /^ *DispatchFrozen:/p; /^ *FocusedApplications:/,/^ *FocusRequests:/p; /^ *displayId=$id, name=.* result=/p' | grep -E '^ *(DispatchEnabled:|DispatchFrozen:|FocusedApplications:|FocusedWindows:|FocusRequests:|displayId=$id,)'
                 if [ -n "${'$'}pkg" ] && [ "$(settings get secure default_input_method)" = "${'$'}ime" ]; then
                     state=$(frozen "${'$'}pkg")
                     if [ "${'$'}{state##*:}" = false ]; then
@@ -159,6 +170,12 @@ internal data class LockedMapInput(
                     ?.takeIf { it == "OK" || it in failedRequests } ?: "unknown"
             val (frozen, process) = freeze(lines.field("mapFrozen"))
             val (imeFrozen, imeProcess) = freeze(input.field("imeFrozen"))
+            val size = if (complete && id > 0) {
+                fields.asSequence().flatMap { dimensions.findAll(it) }.singleOrNull()
+            } else null
+            fun dimension(index: Int) = size?.groupValues?.get(index)?.toIntOrNull()?.takeIf { it > 0 }
+            fun flag(name: String) = input.singleOrNull { it.startsWith("$name:") }
+                ?.substringAfter(':')?.trim()?.lowercase()?.toBooleanStrictOrNull()
             var panel: Int? = null
             val otherEditor = lines.any { line ->
                 header.find(line)?.let { panel = it.groupValues[1].toIntOrNull() }
@@ -172,7 +189,7 @@ internal data class LockedMapInput(
                 frozen, imeFrozen,
                 imeFrozen == true && target.map != null && MapImeSnapshot.frozenOnMap(id, target.map, wm),
                 fields.field("mIsImeShowing")?.toBooleanStrictOrNull(), otherEditor, MapImeSnapshot.route(dump),
-                process, imeProcess)
+                process, imeProcess, dimension(1), dimension(2), flag("DispatchEnabled"), flag("DispatchFrozen"))
         }
     }
 }
@@ -185,6 +202,7 @@ internal class MapInputWatch {
     private var nextRecovery = 0L
     private var recovered = 0L
     private var nextSuccessLog = 0L
+    private var nextDownLog = 0L
     private var nextFailureLog = 0L
     private var cycle = -1L
 
@@ -194,12 +212,19 @@ internal class MapInputWatch {
             nextCompletion = 0
             nextProbe = 0
             nextSuccessLog = 0
+            nextDownLog = 0
             nextFailureLog = 0
         }
         return ++latest
     }
 
     fun current(sequence: Long) = latest == sequence
+
+    @Synchronized fun sampleDown(sequence: Long, now: Long): Boolean {
+        if (!current(sequence) || now < nextDownLog) return false
+        nextDownLog = now + 3_000
+        return true
+    }
 
     @Synchronized fun logEdge(now: Long, ok: Boolean): Boolean {
         if (now < (if (ok) nextSuccessLog else nextFailureLog)) return false

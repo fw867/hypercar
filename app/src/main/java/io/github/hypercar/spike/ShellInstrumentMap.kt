@@ -23,6 +23,14 @@ import io.github.hypercar.carui.readInstrumentMap
 import io.github.hypercar.carui.visibleInstrumentMapWindow
 import java.io.ByteArrayOutputStream
 
+private const val WINDOW_DUMP_TIMEOUT_SECONDS = 2L
+
+// Some timeout implementations propagate SIGTERM as 128 + 15. A cancellation
+// or early termination of dumpsys itself does not prove that the wrapper expired.
+internal fun windowDumpTimedOut(code: Int, wrappedMs: Long?, lines: List<String>): Boolean =
+    code == 124 || (code == 143 && wrappedMs != null && wrappedMs >= WINDOW_DUMP_TIMEOUT_SECONDS * 1000) ||
+        lines.any { "DUMP TIMEOUT" in it }
+
 /** No composed-display readback: SurfaceFlinger filters by UID during composition. */
 internal object ShellInstrumentMap {
     fun capture(
@@ -109,15 +117,21 @@ internal object ShellInstrumentMap {
         return shell()
     }
 
-    internal fun shellWindowDump(section: String, cancellation: WindowDumpCancellation? = null): List<String>? {
+    internal fun shellWindowDump(section: String, cancellation: WindowDumpCancellation? = null,
+                                 onTimeout: (() -> Unit)? = null): List<String>? {
         val command = listOf("/system/bin/dumpsys", "-t", "1", "window", section)
         // A bounded worker must own the actual pipe writer, not the timeout wrapper.
-        val process = ProcessBuilder(if (cancellation == null) listOf("/system/bin/timeout", "2") + command else command)
+        val started = if (cancellation == null && onTimeout != null) SystemClock.elapsedRealtime() else null
+        val process = ProcessBuilder(if (cancellation == null)
+            listOf("/system/bin/timeout", WINDOW_DUMP_TIMEOUT_SECONDS.toString()) + command else command)
             .redirectErrorStream(true).start()
         return try {
             cancellation?.register { process.destroyForcibly() }
             val lines = process.inputStream.bufferedReader().use { it.readLines() }
-            lines.takeIf { process.waitFor() == 0 }
+            val code = process.waitFor()
+            if (code != 0 && onTimeout != null &&
+                windowDumpTimedOut(code, started?.let { SystemClock.elapsedRealtime() - it }, lines)) onTimeout()
+            lines.takeIf { code == 0 }
         } finally {
             cancellation?.release()
             process.destroy()
@@ -128,12 +142,16 @@ internal object ShellInstrumentMap {
         .invoke(null, "window") as IBinder
 
     // Keep independent pre/post capture snapshots without forking dumpsys per check.
-    internal fun binderWindowDump(section: String, deadline: Long = SystemClock.elapsedRealtime() + 120L): List<String>? {
+    internal fun binderWindowDump(section: String, deadline: Long = SystemClock.elapsedRealtime() + 120L,
+                                  onTimeout: (() -> Unit)? = null): List<String>? {
         val service = windowService()
         val (reader, writer) = ParcelFileDescriptor.createPipe()
         reader.use {
             writer.use {
-                if (SystemClock.elapsedRealtime() >= deadline) return null
+                if (SystemClock.elapsedRealtime() >= deadline) {
+                    onTimeout?.invoke()
+                    return null
+                }
                 service.dumpAsync(it.fileDescriptor, arrayOf(section))
             }
             val pipe = arrayOf(StructPollfd().apply {
@@ -146,7 +164,10 @@ internal object ShellInstrumentMap {
             val buffer = ByteArray(16 * 1024)
             while (true) {
                 val left = (deadline - SystemClock.elapsedRealtime()).toInt()
-                if (left <= 0 || Os.poll(pipe, left) == 0) return null
+                if (left <= 0 || Os.poll(pipe, left) == 0) {
+                    onTimeout?.invoke()
+                    return null
+                }
                 val count = Os.read(reader.fileDescriptor, buffer, 0, buffer.size)
                 if (count == 0) break
                 if (data.size() + count > 2 * 1024 * 1024) return null

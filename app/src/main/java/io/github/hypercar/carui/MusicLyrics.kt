@@ -22,8 +22,11 @@ internal fun NowPlaying.lyricSeekPosition(session: Long, track: Long, fraction: 
     return (fraction.coerceIn(0f, 1f).toDouble() * durationMs).toLong()
 }
 
+private fun String.conceptText() = trim().removePrefix("\uFEFF").trimStart()
+
 // Some players publish a null key as well. Only read known timed-lyric fields.
-private val lyricKeys = listOf("android.media.metadata.LYRIC", "ucar.media.metadata.LYRICS_WHOLE",
+private const val WHOLE_LYRICS = "ucar.media.metadata.LYRICS_WHOLE"
+private val lyricKeys = listOf("android.media.metadata.LYRIC", WHOLE_LYRICS,
     "android.media.metadata.LYRICS", "android.media.metadata.LRC")
 private val timeTag = Regex("""\[\d{1,3}:[0-5]\d(?:\.\d{1,3})?]""")
 internal fun sessionLrc(field: (String) -> String?): String? {
@@ -66,7 +69,7 @@ internal data class MusicLyric(
 internal data class LyricNotice(
     val player: String, val token: Any?, val key: String, val posted: Long,
     val title: String, val explicit: String?, val ticker: String?, val body: String?,
-    val dedicatedTicker: Boolean = false,
+    val dedicatedTicker: Boolean = false, val whole: String? = null,
 ) {
     companion object {
         private val players = setOf("com.tencent.qqmusic", NETEASE_PACKAGE, KUGOU_PACKAGE, KUGOU_LITE_PACKAGE, "cn.kuwo.player")
@@ -74,6 +77,12 @@ internal data class LyricNotice(
             "synced_lyrics", "unsyncedlyrics", "unsynced_lyrics")
         fun supports(pkg: String) = pkg in players
         fun lyricKey(key: String) = key.substringAfterLast('.').substringAfterLast(':').lowercase() in fields
+
+        // Accept the whole-track field if Concept includes it in a notification. Never
+        // promote plain text in that field to an unverified live lyric.
+        fun conceptTimeline(text: String?): String? = text?.takeIf { it.length in 1..65_536 }
+            ?.conceptText()
+            ?.takeIf { it.startsWith('[') && timeTag.containsMatchIn(it) }
 
         @Suppress("DEPRECATION")
         fun read(sbn: StatusBarNotification): LyricNotice? {
@@ -87,13 +96,16 @@ internal data class LyricNotice(
             val explicit = extras.keySet().filterNotNull().firstNotNullOfOrNull {
                 if (lyricKey(it)) field(it, 65_536)?.takeIf(String::isNotEmpty) else null
             }
+            // Keep both candidates until the track and session have been verified.
+            val whole = if (sbn.packageName == KUGOU_LITE_PACKAGE && token != null)
+                conceptTimeline(field(WHOLE_LYRICS, 65_536)) else null
             // Some players publish a separate ongoing status-bar lyric without a MediaSession.
             val lyricFlag = notification.flags and (0x01000000 or 0x02000000) != 0
             val media = sbn.isOngoing || notification.flags and Notification.FLAG_FOREGROUND_SERVICE != 0
-            if (!media && !lyricFlag && explicit == null) return null
+            if (!media && !lyricFlag && explicit == null && whole == null) return null
             val ticker = notification.tickerText?.takeIf { (lyricFlag || media) && it.length in 1..256 }?.toString()
             return LyricNotice(sbn.packageName, token, sbn.key, sbn.postTime, field(Notification.EXTRA_TITLE).orEmpty(),
-                explicit, ticker, if (media && !lyricFlag) field(Notification.EXTRA_TEXT) else null, lyricFlag)
+                explicit, ticker, if (media && !lyricFlag) field(Notification.EXTRA_TEXT) else null, lyricFlag, whole)
         }
     }
 }
@@ -143,8 +155,29 @@ internal class MusicLyrics {
     private var waitingForPosition = false
     private var resetAt: Long? = null
     private var holdUntil = 0L
+    private var reportedTrack = -1L
+    private var reportedSource: String? = null
+
+    // Called on the music thread only. No lyric, title, session token or media ID in logs.
+    fun conceptSource(now: Long): String? {
+        if (previousOwner?.player != KUGOU_LITE_PACKAGE) return null
+        val source = when {
+            !playing -> "paused"
+            waitingForPosition -> "waiting_position"
+            mediaTimed != null -> "session_timed"
+            liveKey != null && now < expires -> "notification_live"
+            timed != null -> "notification_timed"
+            early != null -> "waiting_metadata"
+            else -> "no_usable_lyric"
+        }
+        if (track == reportedTrack && reportedSource == source) return null
+        reportedTrack = track
+        reportedSource = source
+        return source
+    }
 
     fun clear() {
+        reportedSource = null
         recentOwners.clear()
         mediaText = null
         mediaOwner = null
@@ -154,18 +187,20 @@ internal class MusicLyrics {
         resetLines()
     }
 
-    private fun resetLines() {
+    private fun resetLines(keepTimed: Boolean = false) {
         waitingForPosition = false
         resetAt = null
         holdUntil = 0L
         mediaTimed = null
         playing = false
         liveKey = null
-        timedKey = null
         early = null
         expires = 0L
-        timed = null
-        lastLrc = null
+        if (!keepTimed) {
+            timedKey = null
+            timed = null
+            lastLrc = null
+        }
         current.value = null
     }
 
@@ -203,7 +238,10 @@ internal class MusicLyrics {
             if (retained != null) mediaText?.let { recentOwners[it] = owner }
         }
         if (music.retainSessionLyrics && retained == null && lrc != null && music.title.isNotBlank()) {
-            retained = readTimeline(music, owner, lrc)
+            // Canonicalize the notification and metadata keys alike, otherwise
+            // a BOM alone could make the previous recording look new.
+            val text = if (music.packageName == KUGOU_LITE_PACKAGE) lrc.conceptText() else lrc
+            retained = readTimeline(music, owner, text)
         }
         val previous = previousAnchor
         val anchor = music.positionAnchor
@@ -220,7 +258,10 @@ internal class MusicLyrics {
                     wall - it.posted in 0..2_000L && normalize(it.title) == normalize(music.title)
             }
             val resetFirst = resetAt?.let { now - it in 0..2_000L } == true
-            resetLines()
+            // Concept may publish a timed notification only once. Pause clears
+            // the displayed line but does not invalidate the same recording.
+            resetLines(keepTimed = music.packageName == KUGOU_LITE_PACKAGE && !changed &&
+                session == details.sessionRevision && (oldOwner == owner || enrichment))
             // Elapsed time cannot make an extrapolated old clock belong to a new song.
             waitingForPosition = changed && !oldOwner?.title.isNullOrBlank() && continuous &&
                 !resetFirst && music.positionMs > 1_500L
@@ -298,7 +339,10 @@ internal class MusicLyrics {
 
     /** True only for subsequent lyric updates of an already identified posting. */
     fun post(music: NowPlaying, token: Any, event: LyricNotice, wall: Long, now: Long): Boolean {
-        if (!playing || !music.playing || !LyricNotice.supports(event.player) || session != music.mediaDetails.sessionRevision ||
+        val sessionWhole = event.whole?.takeIf { music.packageName == KUGOU_LITE_PACKAGE && event.token == token }
+        val paused = !playing || !music.playing
+        if (paused && sessionWhole == null) return false
+        if (!LyricNotice.supports(event.player) || session != music.mediaDetails.sessionRevision ||
             track != music.mediaDetails.trackRevision || event.player != music.packageName || previousOwner?.player != event.player ||
             event.token != null && event.token != token || event.posted < since || event.posted <= latest ||
             wall - event.posted !in 0L until TTL || music.title.isBlank()) return false
@@ -308,24 +352,37 @@ internal class MusicLyrics {
         val sameTitle = noticeTitle == title
         val dedicated = event.dedicatedTicker && (event.title.isBlank() ||
             noticeTitle == appName || noticeTitle in appTitles)
-        val lrc = event.explicit?.takeIf { it.startsWith('[') && it.length <= 65_536 }
-        if (!sameTitle && !(dedicated && event.explicit == null) &&
-            !(event.title.isBlank() && event.token == token && event.explicit != null)) {
+        val explicit = if (music.packageName == KUGOU_LITE_PACKAGE) event.explicit?.conceptText()
+            else event.explicit
+        val lrc = explicit?.takeIf { it.startsWith('[') && it.length <= 65_536 }
+        // An app-labelled ticker identifies the player but cannot identify a recording.
+        // Ignore its WHOLE even if this session has never seen that timeline before.
+        val whole = sessionWhole?.takeUnless { dedicated && !sameTitle && event.title.isNotBlank() }
+        if (paused && !sameTitle) return false
+        if (!sameTitle && !(dedicated && explicit == null) &&
+            !(event.title.isBlank() && event.token == token && (explicit != null || whole != null))) {
             // Only a titled, session-bound LRC can precede the next metadata callback.
-            if (lrc != null && event.token == token && event.title.isNotBlank() &&
+            if ((whole != null || lrc != null) && event.token == token && event.title.isNotBlank() &&
                 wall - event.posted <= 2_000 && event.posted > (early?.posted ?: 0L)) early = event
             return false
         }
         if (mediaTimed != null || (waitingForPosition && (!sameTitle || event.token != token))) return false
         val samePosting = liveKey == event.key || timedKey == event.key
-        if (lrc != null) {
+        if (whole != null || lrc != null) {
             if (!sameTitle && event.token != token) return false
-            installTimed(event, music)
-            latest = event.posted
-            if (now >= expires) showTimedLine()
-            return samePosting
+            if (installTimed(event, music)) {
+                latest = event.posted
+                if (whole != null) {
+                    liveKey = null
+                    expires = 0L
+                }
+                if (!paused && now >= expires) showTimedLine()
+                return samePosting
+            }
+            // A rejected WHOLE may accompany a live line in the notification body or ticker.
+            if (lrc != null) return false
         }
-        if (waitingForPosition || holdUntil != 0L) return false
+        if (paused || waitingForPosition || holdUntil != 0L) return false
         val artist = normalize(music.artist)
         val album = normalize(music.album)
         val line = sequenceOf(event.explicit, event.body, event.ticker).filterNotNull()
@@ -339,6 +396,7 @@ internal class MusicLyrics {
                         (normalized.contains(title) || album.isNotBlank() && normalized.contains(album)))
             }
         if (line == null) {
+            if (whole != null && explicit == null) return false
             if (liveKey == event.key) {
                 latest = event.posted
                 liveKey = null
@@ -355,19 +413,25 @@ internal class MusicLyrics {
         return samePosting
     }
 
-    private fun installTimed(event: LyricNotice, music: NowPlaying) {
-        val lrc = event.explicit ?: return
-        if (lrc != lastLrc) {
-            // Concept can repeat the previous WHOLE as a new notification
-            // after a queue change. Apply the same recording check as metadata.
-            val parsed = if (music.packageName == KUGOU_LITE_PACKAGE) {
-                readTimeline(music, previousOwner ?: return, lrc) ?: return
-            } else parse(lrc, music)
-            lastLrc = lrc
-            timed = parsed
+    private fun installTimed(event: LyricNotice, music: NowPlaying): Boolean {
+        // A stale WHOLE must neither replace the current recording nor mask a valid fallback.
+        fun install(lrc: String): Boolean {
+            if (lrc != lastLrc) {
+                val parsed = if (music.packageName == KUGOU_LITE_PACKAGE) {
+                    readTimeline(music, previousOwner ?: return false, lrc) ?: return false
+                } else parse(lrc, music)
+                lastLrc = lrc
+                timed = parsed
+            }
+            timedKey = event.key
+            timedPosted = event.posted
+            return true
         }
-        timedKey = event.key
-        timedPosted = event.posted
+        if (music.packageName == KUGOU_LITE_PACKAGE && event.token != null &&
+            event.whole != null && install(event.whole)) return true
+        val text = event.explicit ?: return false
+        val lrc = if (music.packageName == KUGOU_LITE_PACKAGE) text.conceptText() else text
+        return lrc.startsWith('[') && lrc.length <= 65_536 && install(lrc)
     }
 
     private fun parse(lrc: String, music: NowPlaying): java.util.NavigableMap<Long, String>? {
@@ -394,7 +458,7 @@ internal class MusicLyrics {
 
     private fun showTimedLine() {
         expires = 0L
-        val entries = (mediaTimed ?: timed)?.takeUnless { waitingForPosition || holdUntil != 0L }
+        val entries = (mediaTimed ?: timed)?.takeUnless { !playing || waitingForPosition || holdUntil != 0L }
         // Blank timestamps stop the highlight. Keep the last window through a
         // break only if this same timeline actually contains a following line.
         val active = entries?.headMap(position, true)?.descendingMap()?.entries

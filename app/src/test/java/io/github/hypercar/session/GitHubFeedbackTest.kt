@@ -4,6 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GitHubFeedbackTest {
+    @Test fun recordingEnabledAfterCoreStartSurvivesTheMatchingDisconnect() {
+        val snapshot = "CARUI-START: attempt=7 engine=3 stage=recording_enabled output=inactive"
+        val logs = listOf(snapshot, "x".repeat(40_000), "ATTEMPT#7 source=manual outcome=STOPPED")
+        fun summary(input: List<String>) = feedbackExcerpt(input).substringBefore("===== Recent log")
+        assertTrue(snapshot in summary(logs))
+        assertFalse(snapshot in summary(logs + "ATTEMPT#8 source=manual"))
+        assertFalse(snapshot in summary(logs + "CORE-OWNER: start owner=4 attempt=7"))
+        assertFalse(snapshot in summary(logs + "===== HyperCar 启动"))
+    }
+
+    @Test fun lateHomeSnapshotSurvivesTruncationOnlyWithinTheSameConnection() {
+        val startup = "CARUI-START: attempt=2 engine=3 stage=recording_enabled output=inactive"
+        val lines = listOf("CORE-OWNER: start owner=3 attempt=2", startup, "x".repeat(40_000))
+        fun summary(input: List<String>) = feedbackExcerpt(input).substringBefore("===== Recent log")
+        assertTrue(startup in summary(lines))
+        assertFalse(startup in summary(lines + "CORE-OWNER: start owner=4 attempt=2"))
+        assertFalse(startup in summary(lines + "ATTEMPT#3 source=manual"))
+    }
+
     @Test fun newAttemptBeforeCoreDoesNotInheritFirstFrame() {
         val old = listOf("CORE-OWNER: start owner=1 attempt=10", "CARWITH-START: stage=tcp_written")
         fun summary(id: Int) = feedbackExcerpt(old + "ATTEMPT#$id source=manual").substringBefore("===== Recent log")

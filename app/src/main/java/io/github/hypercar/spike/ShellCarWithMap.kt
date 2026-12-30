@@ -394,9 +394,11 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
 private fun systemMapWindow(candidates: List<CarWithMapIdentity>, displays: List<String>,
     windows: List<String>, reject: (String) -> Unit = {}): Pair<CarWithMapIdentity, InstrumentMapWindow>? {
     val ids = candidates.mapTo(mutableSetOf()) { it.id }
-    val maps = visibleInstrumentMapWindows(windows, ids)
+    val maps = visibleInstrumentMapWindows(windows, ids) { reason ->
+        reject("no_unique_amap_window visibleMaps=0 detail=$reason")
+    }
     val (id, visible) = maps.singleOrNull() ?: run {
-        reject("no_unique_amap_window visibleMaps=" + maps.size)
+        if (maps.isNotEmpty()) reject("no_unique_amap_window visibleMaps=" + maps.size)
         return null
     }
     val source = candidates.singleOrNull { it.id == id } ?: return null
@@ -668,13 +670,22 @@ internal object ShellCarWithMap {
         // One bounded query for all candidates, independent of frame capture and off the UI thread.
         val combined = if (owner == CarWithSourceProvider.Xiaomi.packageName)
             runCatching { projectedWindows { ShellInstrumentMap.binderWindowDump(it) } }.getOrNull() else null
-        val windows = combined?.displays ?: (if (carPlus) carPlusObservationDump("displays") else ShellInstrumentMap.windowDump("displays"))
-            ?: return if (carPlus) away("display_dump_failed") else null
+        var dumpTimedOut = false
+        fun observed(section: String): List<String>? {
+            dumpTimedOut = false
+            val timeout = { dumpTimedOut = true }
+            return carPlusProofDump({ true },
+                { ShellInstrumentMap.binderWindowDump(section, onTimeout = timeout) },
+                { ShellInstrumentMap.shellWindowDump(section, onTimeout = timeout) }, timeout)
+        }
+        fun failure(stage: String) = away(if (dumpTimedOut) "dump_timeout stage=$stage" else "${stage}_dump_failed")
+        val windows = combined?.displays ?: (if (carPlus) observed("displays") else ShellInstrumentMap.windowDump("displays"))
+            ?: return if (carPlus) failure("display") else null
         val details by lazy {
-            combined?.windows ?: if (carPlus) carPlusObservationDump("windows").orEmpty() else ShellInstrumentMap.windowDump("windows").orEmpty()
+            combined?.windows ?: if (carPlus) observed("windows").orEmpty() else ShellInstrumentMap.windowDump("windows").orEmpty()
         }
         val selected = if (carPlus) {
-            if (details.isEmpty()) return away("window_dump_failed")
+            if (details.isEmpty()) return failure("window")
             var reason = "no_verified_carplus_window"
             verifiedCarPlusWindow(context, candidates, windows, details) { reason = it }?.first ?: return away(reason)
         } else if (owner == CarWithSourceProvider.Xiaomi.packageName) {
@@ -718,10 +729,6 @@ internal object ShellCarWithMap {
     // retry the entire section via dumpsys, never splice partial responses.
     private val carPlusShell = CarPlusShellProof()
     private val systemShell = CarPlusShellProof()
-
-    private fun carPlusObservationDump(section: String) =
-        carPlusProofDump({ true }, { ShellInstrumentMap.binderWindowDump(section) },
-            { ShellInstrumentMap.windowDump(section) })
 }
 
 // One handle per query. Timeout may race ProcessBuilder.start(), so registration
@@ -780,10 +787,16 @@ internal fun completeCarPlusDump(lines: List<String>) =
 // An oversized Binder response can fail before the deadline. Otherwise a
 // successful legacy capture would be rejected on every write on that ROM.
 internal inline fun carPlusProofDump(inTime: () -> Boolean, binder: () -> List<String>?,
-    shell: () -> List<String>?): List<String>? {
-    val lines = try { binder()?.takeIf(::completeCarPlusDump) } catch (_: Exception) { null }
+    shell: () -> List<String>?, noinline onTimeout: (() -> Unit)? = null): List<String>? {
+    val direct = try { binder() } catch (_: Exception) { null }
     if (!inTime()) return null
-    return lines ?: shell()?.takeIf { inTime() && completeCarPlusDump(it) }
+    if (direct != null && completeCarPlusDump(direct)) return direct
+    val fallback = shell()
+    if (!inTime()) return null
+    if (fallback != null && completeCarPlusDump(fallback)) return fallback
+    if (onTimeout != null && (direct?.any { "DUMP TIMEOUT" in it } == true ||
+            fallback?.any { "DUMP TIMEOUT" in it } == true)) onTimeout()
+    return null
 }
 
 internal inline fun carPlusWriteProof(source: CarWithMapIdentity, inTime: () -> Boolean,

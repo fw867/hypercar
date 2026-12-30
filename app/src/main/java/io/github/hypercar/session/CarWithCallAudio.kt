@@ -66,8 +66,8 @@ internal object CarWithCallAudio {
                         log("WECHAT-AUDIO: Car+ skipped, phone state unavailable")
                         return@launch
                     }
-                    watchWechatGrants(ShizukuTools.grantFlow, ::armed) { live ->
-                        SpikeShell.watchCarPlusWechat(context, token, live, log) {
+                    watchWechatGrants(ShizukuTools.grantFlow, ::armed) { grant, live ->
+                        SpikeShell.watchCarPlusWechat(context, token, grant, live, log) {
                             io.github.hypercar.carui.CarCellularCall.readPhoneState(context) ==
                                 android.telephony.TelephonyManager.CALL_STATE_IDLE
                         }
@@ -86,9 +86,12 @@ internal object CarWithCallAudio {
     // The engine can stay armed while Shizuku restarts. Join the old watcher's
     // finally block before registering a new one, including a direct grant swap.
     internal suspend fun watchWechatGrants(grants: StateFlow<ShizukuAuthorization.Grant?>,
-                                           armed: () -> Boolean, watch: suspend (() -> Boolean) -> Unit) {
+                                           armed: () -> Boolean,
+                                           watch: suspend (ShizukuAuthorization.Grant, () -> Boolean) -> Unit) {
         grants.collectLatest { grant ->
-            if (grant != null && armed()) watch { grants.value === grant && armed() }
+            if (grant != null && grants.value === grant && armed()) {
+                watch(grant) { grants.value === grant && armed() }
+            }
         }
     }
 

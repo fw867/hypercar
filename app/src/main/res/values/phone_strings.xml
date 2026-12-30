@@ -18,6 +18,13 @@
     <string name="phone_control">"Control "</string>
     <string name="phone_ready">"✓ Ready"</string>
     <string name="phone_negotiating">"Negotiating"</string>
+    <string name="phone_hud_not_declared">The head unit did not declare Wi-Fi guidance support</string>
+    <string name="phone_hud_auth_timeout">Wi-Fi iAP2 authentication timed out. Reconnect when parked.</string>
+    <string name="phone_hud_auth_failed">Wi-Fi iAP2 authentication failed</string>
+    <string name="phone_hud_wait_subscription">Waiting for the head unit to subscribe</string>
+    <string name="phone_hud_wait_source">Waiting for navigation guidance</string>
+    <string name="phone_hud_wait_trip">Waiting for remaining distance and arrival time</string>
+    <string name="phone_hud_ready">Subscribed · Guidance data ready</string>
     <string name="phone_video_heading">"Video "</string>
     <string name="phone_audio_counter_heading">"   ·   Audio "</string>
     <string name="phone_screen_owner_heading">"   ·   Screen owner "</string>
@@ -513,9 +520,9 @@
     <string name="phone_display_details">"%1$s × %2$s · %3$s fps (%4$s)"</string>
     <string name="phone_brand_yadea">Yadea</string>
     <string name="phone_feedback_title">"[Feedback] %1$s · %2$s · %3$s"</string>
-    <string name="phone_feedback_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**: &lt;!-- Describe the connection, missing icon, blank screen, touch, or audio issue. --&gt;\n\n**Logs**: Please attach the latest .txt log from Downloads/HyperCar to help diagnose the issue. If you cannot upload it, paste the log excerpt from your clipboard.\n\n&gt; The log may contain the head unit name, Wi-Fi SSID, and Bluetooth MAC address. You can redact these before submitting."</string>
+    <string name="phone_feedback_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**\nPlease describe what happened, when, and how to reproduce it.\n\n**Logs**\nEnable logging in Diagnostics before connecting. Reproduce the issue, then attach the latest .txt from Downloads/HyperCar. If uploads fail, paste the copied excerpt.\n\n&gt; Redact private information before submitting."</string>
     <string name="phone_feedback_compact_device">"%1$s | Android %2$s (SDK %3$d)"</string>
-    <string name="phone_feedback_compact_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**: \n\n**Logs**: Please attach the latest .txt log from Downloads/HyperCar to help diagnose the issue. If you cannot upload it, paste the log excerpt from your clipboard.\n\n&gt; Redact private information before submitting."</string>
+    <string name="phone_feedback_compact_body">"**Environment**\n- HyperCar: %1$s\n- Device: %2$s\n- Head unit: %3$s (profile %4$s)\n\n**Issue**\nPlease describe what happened, when, and how to reproduce it.\n\n**Logs**\nEnable logging in Diagnostics before connecting. Reproduce the issue, then attach the latest .txt from Downloads/HyperCar. If uploads fail, paste the copied excerpt.\n\n&gt; Redact private information before submitting."</string>
     <string name="phone_feedback_product">", product=%1$s"</string>
     <string name="phone_feedback_build">" (build %1$s)"</string>
     <string name="phone_feedback_device_summary">"%1$s (device=%2$s%3$s) | Android %4$s (SDK %5$d) | System version %6$s%7$s"</string>

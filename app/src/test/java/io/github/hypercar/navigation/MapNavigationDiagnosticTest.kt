@@ -5,6 +5,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MapNavigationDiagnosticTest {
+    @Test fun envelopeNeverIncludesDynamicKeysRoadNamesOrRouteValues() {
+        val data = JSONObject().put("private-route", JSONObject().put("nextRouteName", "private-road"))
+        val callback = JSONObject().put("bizType", 113).put("datas", data.toString()).put("private-field", data)
+        assertEquals("navigation=true hasData=true", MapNavigationDiagnostic.envelope(callback))
+        assertEquals("navigation=false hasData=false",
+            MapNavigationDiagnostic.envelope(JSONObject().put("bizType", "private-route")))
+    }
+
     @Test fun routeErrorsAndSceneModesAreLoggedWithoutRouteIdentity() {
         val result=MapNavigationDiagnostic.event(3,JSONObject("""{"errorCode":12,"status":0,"pathID":"private-route","latitude":31.123,"curRouteName":"private-road"}"""))!!
         assertTrue(result.contains("errorCode=12 status=0"))

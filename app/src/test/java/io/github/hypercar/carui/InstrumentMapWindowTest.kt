@@ -14,6 +14,20 @@ class InstrumentMapWindowTest {
     private val phone = "Display: mDisplayId=0 rootTasks=2\n$map"
     private val card = "mImeWindow=null Display: mDisplayId=12 (organized)"
 
+    @Test fun missingCarPlusWindowExplainsWhyWithoutAcceptingAPhoneOrHiddenMap() {
+        val header = "Window #2 " + map.substringAfter('=') + ":"
+        val surface = "mHasSurface=true isReadyForDisplay()=true\nisVisible=true\nisOnScreen=true"
+        fun reason(dump: String): String? {
+            var result: String? = null
+            assertTrue(visibleInstrumentMapWindows(dump.lines(), setOf(12)) { result = it }.isEmpty())
+            return result
+        }
+        assertEquals("dump_timeout", reason("DUMP TIMEOUT"))
+        assertEquals("no_ucar_activity", reason(header.replace("UcarMapActivity", "OtherActivity")))
+        assertEquals("ucar_outside_candidates", reason("$header\nmDisplayId=0\n$surface"))
+        assertEquals("ucar_surface_not_visible", reason("$header\nmDisplayId=12\n$surface\nmObscured=true"))
+    }
+
     @Test fun unfocusedStaticCardNeedsOneVisibleMapOfTheCorrectProviderUserAndUid() {
         val noFocus = "$phone\n$card\nmCurrentFocus=null\nmImeWindow=null"
         for (provider in MapProvider.entries) {

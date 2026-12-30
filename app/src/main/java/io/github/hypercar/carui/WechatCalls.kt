@@ -6,6 +6,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.os.Process
 import android.service.notification.StatusBarNotification
+import android.telephony.TelephonyManager
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -13,6 +14,7 @@ import android.widget.TextView
 import io.github.hypercar.iap2.Iap2CallState
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.WechatCallOffers
+import io.github.hypercar.session.WechatRoute
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.IWechatClickGuard
 import io.github.hypercar.spike.SpikeShell
@@ -96,16 +98,21 @@ internal class WechatNotice(val raw: DialerCallNotification, val keyLifetime: Ke
     }
 
     companion object {
-        fun next(old: WechatNotice?, raw: DialerCallNotification?): WechatNotice? = when {
+        fun next(old: WechatNotice?, raw: DialerCallNotification?,
+                 ringingAgain: (KeyLifetime) -> Boolean = { false }): WechatNotice? = when {
             raw == null -> null
             old?.raw == raw -> old
             // A repost can change the visible details while preserving the same
             // invitation. Only debounce keys across it, never transfer click authority.
             old != null && raw.popup.state == Iap2CallState.RINGING &&
                 old.popup.state == Iap2CallState.RINGING && old.popup.id == raw.popup.id &&
-                !(old.keyLifetime.ended && raw.postedAt > old.raw.postedAt) &&
                 old.popup.wechatCaller == raw.popup.wechatCaller &&
-                old.raw.answer == raw.answer && old.raw.end == raw.end -> WechatNotice(raw, old.keyLifetime)
+                old.raw.answer == raw.answer && old.raw.end == raw.end -> {
+                // The new ringtone can precede the previous recorder's ended callback.
+                val fresh = raw.postedAt > old.raw.postedAt &&
+                    (ringingAgain(old.keyLifetime) || old.keyLifetime.ended)
+                if (fresh) WechatNotice(raw) else WechatNotice(raw, old.keyLifetime)
+            }
             else -> WechatNotice(raw)
         }
     }
@@ -144,6 +151,32 @@ internal suspend fun awaitWechatRingWindow(deadline: Long, mode: () -> Int, curr
     return false
 }
 
+internal fun confirmedWechatRingtone(mode: Int?, phone: () -> Int?): Boolean =
+    mode == AudioManager.MODE_RINGTONE && phone() == TelephonyManager.CALL_STATE_IDLE
+
+// A re-post during duplex audio is ambiguous until the ringtone actually starts.
+// The old recorder may end before that transition. A rebind alone is not an end.
+internal class WechatRingRecheck(private val notice: WechatNotice, private val route: WechatRoute,
+                                private val ownerCurrent: () -> Boolean = { true }) {
+    var job: kotlinx.coroutines.Job? = null
+
+    fun valid(posting: WechatNotice?, connected: WechatRoute?, now: Long): Boolean =
+        posting != null && posting.keyLifetime === notice.keyLifetime &&
+            posting.raw.postedAt == notice.raw.postedAt && route.invitation === notice.keyLifetime &&
+            now - notice.observedAt in 0L until 1_000L &&
+            (connected === route || connected == null && notice.keyLifetime.ended) && ownerCurrent()
+
+    // The old recorder may end after the last repost, without a ringtone transition.
+    fun confirmed(ringing: Boolean) = ringing || notice.keyLifetime.ended
+
+    // Keep the first timestamp jump as the deadline anchor, but only the latest
+    // notification can supply the action intents for a confirmed new invitation.
+    fun resolve(posting: WechatNotice, connected: WechatRoute?, now: Long, ringing: Boolean = false): WechatNotice? {
+        if (!valid(posting, connected, now)) return null
+        return if (confirmed(ringing)) WechatNotice(posting.raw) else posting
+    }
+}
+
 internal object WechatCalls {
     const val PACKAGE = "com.tencent.mm"
     private val current = MutableStateFlow<WechatNotice?>(null)
@@ -153,10 +186,63 @@ internal object WechatCalls {
     @Volatile var epoch: Any = Any()
         private set
 
-    fun publish(value: DialerCallNotification?) {
-        val next = WechatNotice.next(current.value, value)
-        if (next !== current.value) epoch = Any()
+    @Volatile private var carPlusObserver: Any? = null
+    private var ringCheck: WechatRingRecheck? = null
+
+    private fun ringing(context: Context, audio: AudioManager?) = confirmedWechatRingtone(
+        runCatching { audio?.mode }.getOrNull()
+    ) { CarCellularCall.readPhoneState(context) }
+
+    fun publish(value: DialerCallNotification?, context: Context? = null) {
+        val old = current.value
+        val route = WechatCallOffers.connected.value
+        val updated = WechatNotice.next(old, value) { key ->
+            // Only a confirmed Car+ call has an invitation. A routine notification
+            // refresh during duplex playback must keep the original debounce key.
+            context != null && route?.invitation === key &&
+                ringing(context, context.getSystemService(AudioManager::class.java))
+        }
+        if (updated === old) return
+        val refresh = updated?.let {
+            ringCheck?.resolve(it, WechatCallOffers.connected.value, System.nanoTime() / 1_000_000L)
+        }
+        val next = refresh ?: updated
+        epoch = Any()
         current.value = next
+        if (refresh != null && refresh === updated) return
+        ringCheck?.job?.cancel()
+        ringCheck = null
+        val observer = carPlusObserver ?: return
+        if (context == null || old == null || next == null || route == null ||
+            next.keyLifetime !== old.keyLifetime || route.invitation !== next.keyLifetime ||
+            next.raw.postedAt <= old.raw.postedAt) return
+        val grant = ShizukuTools.currentGrant ?: return
+        val audio = context.getSystemService(AudioManager::class.java) ?: return
+        val check = WechatRingRecheck(next, route) {
+            carPlusObserver === observer && ShizukuTools.currentGrant === grant
+        }
+        ringCheck = check
+        fun valid() = check.valid(current.value, WechatCallOffers.connected.value, System.nanoTime() / 1_000_000L)
+        // Serialize with the notification listener. Never transfer a pending
+        // click or its receipt timestamp to the newly confirmed invitation.
+        check.job = windowScope.launch {
+            while (valid()) {
+                delay(100)
+                if (!valid()) break
+                val ringingNow = ringing(context, audio)
+                if (!check.confirmed(ringingNow)) continue
+                kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                    if (ringCheck !== check) return@withContext
+                    val latest = current.value ?: return@withContext
+                    val fresh = check.resolve(latest, WechatCallOffers.connected.value,
+                        System.nanoTime() / 1_000_000L, ringing = ringingNow) ?: return@withContext
+                    ringCheck = null
+                    epoch = Any()
+                    current.compareAndSet(latest, fresh)
+                }
+                break
+            }
+        }
     }
 
     fun select(context: Context, entries: Array<out StatusBarNotification>): DialerCallNotification? =
@@ -262,7 +348,9 @@ internal object WechatCalls {
         val power = context.getSystemService(android.os.PowerManager::class.java)
         val keyguard = context.getSystemService(android.app.KeyguardManager::class.java)
         var answered: Any? = null
-        var currentRoute: io.github.hypercar.session.WechatRoute? = null
+        var currentRoute: WechatRoute? = null
+        val observation = Any()
+        if (carPlus) carPlusObserver = observation
         try {
             combine(notice, WechatCallOffers.connected) { n, route -> n to route }
                 .collectLatest { (posting, route) ->
@@ -317,6 +405,9 @@ internal object WechatCalls {
                         show(null)
                     } else show(call)
                 }
-        } finally { show(null) }
+        } finally {
+            if (carPlusObserver === observation) carPlusObserver = null
+            show(null)
+        }
     }
 }

@@ -94,11 +94,12 @@ internal class BmwKeyGate {
         val old = last ?: return false
         if (action != CarCallAction.ANSWER || !debouncing(received)) return false
         if (target == null) return true
-        if (target.call.state == Iap2CallState.RINGING) return old.sameCall(target)
         if (old.call.wechat != target.call.wechat) return false
-        if (!target.call.wechat) return old.call.id == target.call.id
-        val invitation = target.route?.invitation
-        return invitation == null || invitation === old.lifetime
+        // A replacement recorder or repost can have a different invitation even
+        // during the same call. Only a new, answerable ring can bypass the guard.
+        if (target.call.wechat && target.route != null) return true
+        if (target.call.state == Iap2CallState.RINGING) return old.sameCall(target)
+        return target.call.wechat || old.call.id == target.call.id
     }
 
     @Synchronized fun claim(target: BmwPhoneTarget, key: CarCallAction, hook: Boolean, received: Long): Boolean {

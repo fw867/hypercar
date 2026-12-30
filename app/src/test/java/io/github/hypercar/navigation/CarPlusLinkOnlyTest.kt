@@ -24,6 +24,66 @@ class CarPlusLinkOnlyTest {
     private fun plan(length: Int) = JSONObject("""{"highlightRoute":1,"info":{"1":{"segmentInfo":[
         {"iconType":3,"length":600},{"iconType":3,"length":400},{"iconType":3,"length":$length}]}}}""")
 
+    @Test fun replanReportsWithdrawalRejectedTurnAndRecoveryWithoutRouteText() {
+        val events = mutableListOf<String>()
+        val source = AmapLinkNavigationState(carPlusLog = { events.add(it) }) { 2_000_000L }
+        val id = source.begin()
+        fun read(now: Long) = car.projectedHudSnapshot(now, source.carPlusTrip(now), window,
+            carPlus = true) { events.add(it) }
+        assertTrue(source.accept(id, 4, right, 1000, carPlus = true))
+        val first = requireNotNull(read(1010))
+        assertTrue(source.accept(id, 1, JSONObject().put("highlightPathID", 2), 2000, carPlus = true))
+        assertNull(read(2010))
+        assertFalse(source.accept(id, 4, right, 2100, carPlus = true))
+        assertNull(read(2110))
+        val next = right.put("pathID", 2).put("routeRemainTime", 0)
+        assertTrue(source.accept(id, 4, next, 3000, carPlus = true))
+        assertNull(read(3010))
+        assertTrue(source.accept(id, 4, next.put("routeRemainTime", 300), 4000, carPlus = true))
+        assertNotEquals(first.routeGeneration, requireNotNull(read(4010)).routeGeneration)
+        assertTrue(events.any { "result=await_turn withdrawn=true" in it })
+        assertTrue(events.any { "result=path_mismatch" in it })
+        assertEquals(1, events.count { "reason=no_live_sample" in it })
+        assertTrue(events.any { "reason=missing_eta" in it })
+        assertTrue(events.any { "fallback=resumed" in it })
+        assertNotNull(read(4000 + LINK_GUIDANCE_MAX_AGE_MS))
+        assertNull(read(4001 + LINK_GUIDANCE_MAX_AGE_MS))
+        assertNull(read(4010 + LINK_GUIDANCE_MAX_AGE_MS))
+        assertEquals(1, events.count { "expired_turn" in it })
+        assertFalse(events.any { "测试路" in it || "pathID" in it })
+    }
+
+    @Test fun ownerPollCannotConsumeGapThrottleOrRejectAnEarlierHudRead() {
+        val events = mutableListOf<String>()
+        assertTrue(amap.accept(binding, 4, right, 1000, carPlus = true))
+        val sample = requireNotNull(link(1010))
+        assertNotNull(hud(1010, sample))
+        assertNull(car.projectedHudOwner(1050, sample, null, carPlus = true) { events.add(it) })
+        assertTrue(events.isEmpty())
+        assertNotNull(car.projectedHudSnapshot(1040, sample, window, carPlus = true) { events.add(it) })
+        assertFalse(events.any { "fallback=resumed" in it })
+        assertNull(car.projectedHudSnapshot(1060, sample, null, carPlus = true) { events.add(it) })
+        assertNull(car.projectedHudSnapshot(1061, sample, null, carPlus = true) { events.add(it) })
+        assertEquals(1, events.count { "fallback=waiting reason=window_changed" in it })
+    }
+
+    @Test fun onlyVerifiedHudReadConsumesRecoveryAfterAWindowGap() {
+        val events = mutableListOf<String>()
+        fun read(now: Long, verified: Boolean) = car.projectedHudSnapshot(now, link(now), window,
+            carPlus = true, current = { verified }) { events.add(it) }
+        assertTrue(amap.accept(binding, 4, right, 1000, carPlus = true))
+        assertNotNull(read(1010, true))
+        car.observeMap(MapProvider.AMAP.packageName, 1100, ++window)
+        assertNull(read(1110, true))
+        assertTrue(amap.accept(binding, 4, right, 1200, carPlus = true))
+        assertNull(read(1210, false))
+        assertNotNull(car.projectedHudOwner(1220, link(1220), window, carPlus = true) { events.add(it) })
+        assertFalse(events.any { "fallback=resumed" in it })
+        assertNotNull(read(1230, true))
+        assertNotNull(read(1240, true))
+        assertEquals(1, events.count { "fallback=resumed after=before_window" in it })
+    }
+
     @Test fun repeatedGatewayStartAfterSamePathReplanWaitsForFreshTurnAndLanes() {
         val native = requireNotNull(CarWithCueMapper.map(1, 3, 286, "测试路"))
         assertTrue(car.update(token, native, 900, startsRoute = true))

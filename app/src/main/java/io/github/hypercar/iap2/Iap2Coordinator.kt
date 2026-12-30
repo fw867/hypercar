@@ -108,7 +108,12 @@ class Iap2EndpointGeneration internal constructor(
     internal fun authenticatedDiscoveryLink(attempt: Long): Boolean =
         attempt > 0 && (discoverySuccessWritten == attempt || standbySuccess?.get() == attempt) &&
             canPublish && verifiedMfiKey != null
-    internal fun confirmMfi(key: java.security.PublicKey) { verifiedMfiKey = key }
+    @Volatile internal var mfiVerifiedAtMs: Long? = null
+        private set
+    internal fun confirmMfi(key: java.security.PublicKey) {
+        verifiedMfiKey = key
+        mfiVerifiedAtMs = System.nanoTime() / 1_000_000
+    }
     internal fun mfiKey(): java.security.PublicKey? =
         if (canPublish) verifiedMfiKey ?: parent?.mfiKey() else null
     internal fun claimPairingRecovery(): Boolean =

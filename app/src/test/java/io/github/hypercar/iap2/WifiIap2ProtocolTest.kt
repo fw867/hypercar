@@ -2,6 +2,7 @@ package io.github.hypercar.iap2
 
 import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.carui.MediaPlaybackPositionAnchor
+import io.github.hypercar.core.HudGuidanceStatus
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.navigation.AmapLinkNavigationState
 import io.github.hypercar.navigation.CarWithNavigationState
@@ -3252,6 +3253,87 @@ class WifiIap2ProtocolTest {
         val stale = Iap2Csm.encode(0x5200, Iap2Csm.u16(0, 42))
         assertTrue(car.feed(packet(0x40, car.sequence + 1, (synAck.seq + 70) and 255, car.controlSession, stale)).isEmpty())
         assertEquals(listOf(0x1d00), messages(car.feed(packet(0x40, car.sequence, synAck.seq))).map { it.messageId })
+    }
+
+    @Test fun hft1LinkAckWithoutProofExplainsHudFailureAndLateProofCannotResumeTheLink() {
+        val car = Car(profileId = "generic", deviceUuidProfileId = "honda_hft1", controlSession = 7)
+        car.navigationAllowed = true
+        car.start()
+        car.message(0x1d01, Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2)))
+        val started = car.time
+        assertEquals(0xaa02, car.message(0xaa01, Iap2Csm.param(0, byteArrayOf(1))).single().messageId)
+        car.feed(packet(0x40, car.sequence, car.ack), eventChannel = true)
+        car.protocol.advance(started + 10_000)
+        assertFalse(car.protocol.failed)
+        assertTrue(car.protocol.advance(started + 10_001).isEmpty())
+        assertTrue(car.protocol.failed)
+        assertEquals(HudGuidanceStatus.AUTH_TIMEOUT, car.protocol.hudStatus)
+        assertTrue(car.logs.any { "HFT1" in it && "event=1" in it && "aa02_ack=true" in it })
+        car.protocol.end()
+        val proof = Iap2Csm.encode(0xaa03, Iap2Csm.param(0, ByteArray(64) { 9 }))
+        val late = packet(0x40, car.sequence + 1, car.ack, 7, proof)
+        fun observe(bytes: ByteArray, generation: Long = -1) =
+            car.protocol.observeClosedIngress(bytes, started + 10_100, false, generation)
+        observe(late, car.protocol.outputGeneration + 1)
+        observe(packet(0x40, car.sequence + 1, car.ack, 2, proof))
+        observe(late.copyOf(12))
+        assertFalse(car.logs.any { "aa03_header=true" in it })
+        repeat(10) { observe(late) }
+        assertEquals(1, car.logs.count { "aa03_header=true" in it && "control" in it && "late_ms=100" in it })
+        assertFalse(car.protocol.ready)
+        assertTrue(car.protocol.advance(started + 10_200).isEmpty())
+    }
+
+    @Test fun hft1ProofDeadlineUsesIngressTimeEvenWhenWorkerIsDelayed() {
+        for (late in listOf(0L, 1L)) {
+            val car = Car(profileId = "generic", deviceUuidProfileId = "honda_hft1")
+            car.navigationAllowed = true
+            car.start()
+            car.message(0x1d01, Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2)))
+            val deadline = car.time + 10_000
+            car.message(0xaa01, Iap2Csm.param(0, byteArrayOf(1, 2, 3)))
+            val proof = Iap2Csm.encode(0xaa03, Iap2Csm.param(0, ByteArray(64) { 9 }))
+            car.protocol.ingest(packet(0x40, ++car.sequence, car.ack, car.controlSession, proof),
+                deadline + 50, receivedAtMillis = deadline + late, eventChannel = true)
+            val output = messages(split(car.protocol.advance(deadline + 50)))
+            assertEquals(if (late == 0L) 1 else 0, output.count { it.messageId == 0xaa05 })
+            assertEquals(late != 0L, car.protocol.failed)
+            if (late == 0L) {
+                assertTrue(car.logs.any { "result=verified" in it && "max_queue_ms=50" in it })
+            } else {
+                assertEquals(HudGuidanceStatus.AUTH_TIMEOUT, car.protocol.hudStatus)
+                assertTrue(car.logs.any { "AA03 late_ms=1" in it })
+            }
+        }
+    }
+
+    @Test fun hft1HudDistinguishesMissingSubscriptionSourceAndTripAndResetsOnRestart() {
+        val car = Car(profileId = "generic", deviceUuidProfileId = "honda_hft1")
+        car.navigationAllowed = true
+        car.ready(Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2)))
+        car.feed(packet(0x40, car.sequence, car.ack))
+        assertEquals(HudGuidanceStatus.WAIT_SUBSCRIPTION, car.protocol.hudStatus)
+        car.message(0x5200, Iap2Csm.u16(0, 42))
+        assertEquals(HudGuidanceStatus.WAIT_SOURCE, car.protocol.hudStatus)
+        car.navigationCue = io.github.hypercar.navigation.NavigationCue("右转", 2, 55)
+        car.feed(packet(0x40, car.sequence, car.ack))
+        assertEquals(HudGuidanceStatus.WAIT_TRIP, car.protocol.hudStatus)
+        car.navigationCue = car.navigationCue!!.copy(remainingDistanceMeters = 3500, estimatedArrivalEpochSeconds = 2_000_000)
+        car.feed(packet(0x40, car.sequence, car.ack))
+        assertEquals(HudGuidanceStatus.READY, car.protocol.hudStatus)
+        car.protocol.transportRejected(car.time++)
+        assertNull(car.protocol.hudStatus)
+    }
+
+    @Test fun hft1HudDoesNotTreatOtherGenericReceiversOrUndeclaredSupportAsAuthTimeout() {
+        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x50, 1))
+        for (id in listOf("generic", "honda_hft1")) {
+            val car = Car(profileId = "generic", deviceUuidProfileId = id)
+            car.navigationAllowed = true
+            car.ready(receive)
+            car.feed(packet(0x40, car.sequence, car.ack))
+            assertEquals(if (id == "generic") null else HudGuidanceStatus.NOT_DECLARED, car.protocol.hudStatus)
+        }
     }
 
     @Test fun hondaHft1ConfirmsOnlyTheCurrentWrittenWifiEchoWithAStandaloneAck() {

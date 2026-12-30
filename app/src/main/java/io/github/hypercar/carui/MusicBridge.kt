@@ -760,7 +760,7 @@ class MusicNotificationListener : NotificationListenerService() {
 
     private fun refreshWechatCall() {
         val latest = readWechatCall()
-        if (connected === this && shouldListen()) WechatCalls.publish(latest)
+        if (connected === this && shouldListen()) WechatCalls.publish(latest, this)
     }
 
     private fun readDialerCall() = runCatching {
@@ -2147,13 +2147,16 @@ object MusicBridge {
         if (sbn.packageName != player.packageName) return false
         if (removed) {
             lyrics.remove(sbn.key, sbn.postTime)
+            reportConceptLyrics(_state.value)
             return false
         }
         val notice = runCatching { LyricNotice.read(sbn) }.getOrNull() ?: return false
         // Avoid querying every session and invalidating a resolved cover once per lyric.
         val music = _state.value
-        return lyrics.post(music, player.sessionToken, notice, System.currentTimeMillis(),
-            SystemClock.elapsedRealtime()) && music.albumArt != null
+        val handled = lyrics.post(music, player.sessionToken, notice, System.currentTimeMillis(),
+            SystemClock.elapsedRealtime())
+        reportConceptLyrics(music)
+        return handled && music.albumArt != null
     }
 
     fun onNotificationChanged(packageName: String) {
@@ -2215,6 +2218,13 @@ object MusicBridge {
         selectPlayerForDiagnostics()
     }
 
+    private fun reportConceptLyrics(music: NowPlaying) {
+        if (music.packageName != KUGOU_LITE_PACKAGE || !instrumentLyrics) return
+        lyrics.conceptSource(SystemClock.elapsedRealtime())?.let { source ->
+            HyperCarRepo.log("MUSIC: kugou_lite instrument_lyrics=$source")
+        }
+    }
+
     private fun refreshLyrics(next: NowPlaying) {
         // A whole track can be delivered just once, even while paused.
         val readSession = if (next.retainSessionLyrics) musicDisplayConnected else next.playing
@@ -2238,6 +2248,7 @@ object MusicBridge {
         main.removeCallbacks(lyricBoundary)
         lyrics.update(next, System.currentTimeMillis(), SystemClock.elapsedRealtime(), lrc, timeline,
             playback?.knownActiveQueueId())
+        reportConceptLyrics(next)
         lyricBoundary.run()
     }
 

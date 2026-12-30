@@ -4,6 +4,111 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MusicLyricsTest {
+    @Test fun conceptWholeNoticeMustHaveTimingAndCannotReusePreviousMetadataWithABom() {
+        val old = "[00:00]第一句\n[00:05]第二句"
+        assertEquals(old, LyricNotice.conceptTimeline("\uFEFF$old "))
+        assertNull(LyricNotice.conceptTimeline("普通通知"))
+        assertNull(LyricNotice.conceptTimeline(old.repeat(4000)))
+        val first = player.copy(packageName = KUGOU_LITE_PACKAGE)
+        val next = first.copy(title = "新曲", mediaDetails = first.mediaDetails.copy(trackRevision = 2))
+        val state = MusicLyrics()
+        state.update(first, 100, 100, old)
+        assertEquals("session_timed", state.conceptSource(100))
+        assertNull(state.conceptSource(101))
+        state.update(next, 200, 200)
+        fun send(text: String, at: Long) {
+            state.post(next, "session", notice.copy(player = next.packageName, title = next.title,
+                explicit = text, posted = at), at, at)
+        }
+        send("\uFEFF$old ", 210)
+        assertNull(state.line.value)
+        assertEquals("no_usable_lyric", state.conceptSource(210))
+        send("\uFEFF[00:00]新曲第一句\n[00:05]新曲第二句", 220)
+        assertEquals("新曲第一句", state.line.value?.forPlayer(next))
+        assertEquals("notification_timed", state.conceptSource(220))
+    }
+
+    @Test fun conceptWholeBeatsLiveLineAndSurvivesPauseOnlyOnTheSameRecording() {
+        val song = player.copy(packageName = KUGOU_LITE_PACKAGE)
+        val whole = "[00:00]开头\n[00:05]续唱"
+        val event = notice.copy(player = song.packageName, explicit = "单句", whole = whole)
+        val state = MusicLyrics()
+        state.update(song, 90, 90)
+        state.post(song, "session", event, 100, 100)
+        assertEquals("开头", state.line.value?.forPlayer(song))
+        val paused = song.copy(playing = false, lyricRevision = 1)
+        state.update(paused, 200, 200)
+        assertNull(state.line.value)
+        val resumed = song.copy(positionMs = 5300, lyricRevision = 2)
+        state.update(resumed, 300, 300)
+        assertEquals("续唱", state.line.value?.forPlayer(resumed))
+        val next = song.copy(title = "下一首", mediaDetails = song.mediaDetails.copy(trackRevision = 2))
+        state.update(next, 400, 400)
+        assertNull(state.line.value)
+        state.post(next, "session", event.copy(title = next.title, posted = 410, explicit = "新歌单句"), 410, 410)
+        assertEquals("新歌单句", state.line.value?.forPlayer(next))
+    }
+
+    @Test fun conceptStaleWholeDoesNotHideTheNewSongsBodyOrTicker() {
+        val old = player.copy(packageName = KUGOU_LITE_PACKAGE)
+        val next = old.copy(title = "新歌", mediaDetails = old.mediaDetails.copy(trackRevision = 2))
+        val whole = "[00:00]上一首歌词"
+        for (body in listOf(true, false)) {
+            val state = MusicLyrics()
+            state.update(old, 90, 90, whole)
+            state.update(next, 100, 100)
+            val event = notice.copy(player = next.packageName, title = next.title, whole = whole,
+                explicit = null, body = if (body) "新歌正文" else "歌手", ticker = if (body) null else "新歌滚动歌词",
+                posted = 110)
+            state.post(next, "session", event, 110, 110)
+            assertEquals(if (body) "新歌正文" else "新歌滚动歌词", state.line.value?.forPlayer(next))
+            val paused = next.copy(playing = false)
+            state.update(paused, 120, 120)
+            state.post(paused, "session", event.copy(posted = 130), 130, 130)
+            assertNull(state.line.value)
+        }
+    }
+
+    @Test fun conceptAppTitledTickerDoesNotImportTheAccompanyingWholeTrack() {
+        val old = player.copy(packageName = KUGOU_LITE_PACKAGE, appLabel = "酷狗概念版")
+        val next = old.copy(title = "新歌", mediaDetails = old.mediaDetails.copy(trackRevision = 2))
+        val whole = "[00:00]旧歌"
+        for (known in listOf(true, false)) {
+            val state = MusicLyrics()
+            state.update(old, 90, 90, if (known) whole else null)
+            state.update(next, 100, 100)
+            val event = notice.copy(player = next.packageName, title = next.appLabel, whole = whole,
+                dedicatedTicker = true, explicit = null, ticker = "新的实时歌词", posted = 110)
+            state.post(next, "session", event.copy(token = "other"), 110, 110)
+            state.post(next, "session", event.copy(title = "另一首歌"), 110, 110)
+            assertNull(state.line.value)
+            state.post(next, "session", event, 110, 110)
+            assertEquals("新的实时歌词", state.line.value?.forPlayer(next))
+            assertEquals("notification_live", state.conceptSource(110))
+            state.remove(event.key, 111)
+            assertNull(state.line.value)
+        }
+    }
+
+    @Test fun conceptPausedTimelineMustMatchSessionAndCanBeWithdrawn() {
+        val song = player.copy(packageName = KUGOU_LITE_PACKAGE)
+        val paused = song.copy(playing = false)
+        val event = notice.copy(player = song.packageName, whole = "[00:00]开头", explicit = null)
+        for (withdraw in listOf(false, true)) {
+            val state = MusicLyrics()
+            state.update(paused, 90, 90)
+            state.post(paused, "other", event, 100, 100)
+            state.update(song, 101, 101)
+            assertNull(state.line.value)
+            state.update(paused, 102, 102)
+            state.post(paused, "session", event.copy(posted = 110), 110, 110)
+            assertNull(state.line.value)
+            if (withdraw) state.remove(event.key, 111)
+            state.update(song, 120, 120)
+            assertEquals(if (withdraw) null else "开头", state.line.value?.forPlayer(song))
+        }
+    }
+
     @Test fun conceptLyricsCannotFollowTheSameSongToTheStandardPlayer() {
         val lite = player.copy(packageName = "com.kugou.android.lite")
         assertTrue(lite.retainSessionLyrics && LyricNotice.supports(lite.packageName))

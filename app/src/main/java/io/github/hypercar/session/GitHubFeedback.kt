@@ -20,7 +20,7 @@ internal fun feedbackExcerpt(recent: List<String>): String {
     val markers = listOf("CORE-OWNER: start", "CARWITH-HS: waiting", "CARWITH-START: stage=channels_ready",
         "CARWITH-START: stage=video_start_written", "CARWITH-START: stage=video_packet",
         "CARWITH-START: stage=configured_sync", "CARWITH-START: stage=tcp_written",
-        "ACTIVATION: RECORD", "MODES: initial resource", "VIDEO-FEEDBACK:", "PIPELINE#", "ATTEMPT#")
+        "CARUI-START:", "ACTIVATION: RECORD", "MODES: initial resource", "VIDEO-FEEDBACK:", "PIPELINE#", "ATTEMPT#")
     // A new connection attempt may fail before it starts a core.
     var from = lines.indexOfLast { "===== HyperCar 启动" in it }.coerceAtLeast(0)
     var attempt: String? = null
@@ -29,6 +29,13 @@ internal fun feedbackExcerpt(recent: List<String>): String {
         if ("CORE-OWNER: start" in line) {
             from = i
             attempt = line.substringAfter(" attempt=", "").takeWhile { it.isDigit() }
+        } else if ("CARUI-START: attempt=" in line) {
+            // Recording can begin mid-session, after the core start has already passed.
+            val id = line.substringAfter("CARUI-START: attempt=").takeWhile { it.isDigit() }
+            if (id.isNotEmpty() && attempt != id) {
+                if (attempt != null) from = i
+                attempt = id
+            }
         } else if ("ATTEMPT#" in line) {
             val id = line.substringAfter("ATTEMPT#").takeWhile { it.isDigit() }
             if (attempt != id) from = i

@@ -86,14 +86,15 @@ internal class WechatRouteOwner {
         return true
     }
 
-    @Synchronized fun ended(id: Long, attempt: Long) {
+    @Synchronized fun ended(id: Long, attempt: Long, expected: Watch? = null) {
+        if (watcher !== expected || carPlus != (expected != null)) return
         fun matches(route: WechatRoute?) = route != null && route.token == id && route.attempt == attempt
         if (matches(pending)) pending = null
         val route = mutableRoute.value
         if (matches(route)) {
             // Only a confirmed Car+ route may retire a ringing key. Rebind cleanup,
             // a failed offer and an old ended callback cannot end a new invitation.
-            if (carPlus && watcher?.bound?.invoke() == true) {
+            if (expected != null && expected.bound()) {
                 (route?.invitation as? WechatNotice.KeyLifetime)?.end()
             }
             mutableRoute.value = null
@@ -145,7 +146,7 @@ internal object WechatCallOffers : IWechatAudioOffer.Stub() {
         }
 
         override fun ended(token: Long, attempt: Long) {
-            if (token == watch.token) WechatCallOffers.ended(token, attempt)
+            if (token == watch.token && Binder.getCallingUid() == 2000) owner.ended(token, attempt, watch)
         }
 
         override fun close() = owner.retire(watch)

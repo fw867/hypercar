@@ -401,15 +401,28 @@ async fn negotiate_connection(
                     p.receiver_previously_connected, saved_pin.is_some(),
                     receiver_info_key_diagnostics(early_info_available.then_some(&info), verification_key.as_ref())));
                 // xiap2 schedules state 0x20 on a new control socket, without a pre-setup GET.
-                if !can_recover_pairing(p, early_info_available.then_some(&info),
-                    saved_pin.as_ref(), paired_bluetooth) || shutdown.requested() ||
+                let eligible = can_recover_pairing(p, early_info_available.then_some(&info),
+                    saved_pin.as_ref(), paired_bluetooth);
+                if !eligible || shutdown.requested() ||
                     !begin_pairing_recovery(factory.as_ref(), &shutdown).await {
+                    if p.head_unit_profile == "bmw_id6" {
+                        let reason = if !eligible { "ineligible" } else if shutdown.requested() { "stopped" }
+                            else { "current_proof_not_admitted" };
+                        emit_auth_log(&format!("PAIR: ID6 RTSP#{} stage=m2_mismatch recovery=skipped reason={reason} pin=unchanged",
+                            channel.trace_id()));
+                    }
                     return Err(e);
                 }
                 emit_auth_log("PAIR: authenticated Bluetooth hotspot confirmed; retrying pair-setup once after 100ms");
                 channel.close();
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                if shutdown.requested() || !factory.pairing_recovery_allowed(false, 0) { return Err(e); }
+                if shutdown.requested() || !factory.pairing_recovery_allowed(false, 0) {
+                    if p.head_unit_profile == "bmw_id6" {
+                        emit_auth_log(&format!("PAIR: ID6 RTSP#{} stage=before_retry recovery=retired pin=unchanged",
+                            channel.trace_id()));
+                    }
+                    return Err(e);
+                }
                 let fresh = factory.open_tcp(&p.car_ip, p.airplay_port, 5_000).ok_or_else(|| e.clone())?;
                 let (r, w) = fresh.into_split();
                 (channel, control_inbound) = spawn_control(r, w);
@@ -441,6 +454,10 @@ async fn negotiate_connection(
         transport.guard = Some(&recovery_current);
         let replacement = PairSetupClient::run(&identity, &mut transport, &pair_log)?;
         let keys = replacement.verify(&identity, &mut transport, &pair_log)?;
+        if let Some(line) = id6_replacement_summary(&p.head_unit_profile, channel.trace_id(), saved_pin.as_ref(),
+            &replacement.key, rejected_m2.as_ref().map(|proof| proof.identifier == keys.receiver.identifier)) {
+            emit_auth_log(&line);
+        }
         replacement_matches_m2 = rejected_m2.take().is_some_and(|proof|
             proof.identifier == keys.receiver.identifier && proof.verifies(&replacement.key));
         emit_auth_log(&format!("PAIR: replacement key_fp={} verifies_prior_m2={replacement_matches_m2}",
@@ -1313,6 +1330,10 @@ async fn negotiate_connection(
         };
         finish_pairing_recovery(bluetooth, link, factory.as_ref(), &channel, &recovery_shutdown,
             || write_pairing_marker(std::path::Path::new(&paired_marker), Some(&pin), saved_pin.as_ref())).await?;
+        if p.head_unit_profile == "bmw_id6" {
+            emit_auth_log(&format!("PAIR: ID6 RTSP#{} stage=recovery_committed proof={}",
+                channel.trace_id(), if bluetooth { "bluetooth" } else { "wifi_iap2" }));
+        }
         emit_auth_log(&format!("PAIR: receiver key RTSP#{} stage=pin_recovered key_fp={}", channel.trace_id(),
             receiver_key_fingerprint(&pin.key)));
         // Only a committed replacement may release Android's credential inbox.
@@ -5568,6 +5589,20 @@ mod display_size_tests {
     }
 
     #[test]
+    fn id6_replacement_compares_verified_key_separately_from_untrusted_m2() {
+        let pin = PairingPin { key: [42; 32], mfi: false };
+        let changed = id6_replacement_summary("bmw_id6", 6, Some(&pin), &[9; 32], Some(true)).unwrap();
+        assert_eq!(changed, "PAIR: ID6 RTSP#6 stage=replacement_verified vs_saved_key=changed vs_rejected_m2_id=same pin=pending");
+        let same = id6_replacement_summary("bmw_id6", 7, Some(&pin), &pin.key, Some(false)).unwrap();
+        assert!(same.contains("vs_saved_key=same vs_rejected_m2_id=different"));
+        let unknown = id6_replacement_summary("bmw_id6", 8, None, &pin.key, None).unwrap();
+        assert!(unknown.contains("vs_saved_key=unknown vs_rejected_m2_id=unknown"));
+        for profile in ["generic", "bmw_id85", "bmw_id9", "audi_mib3"] {
+            assert!(id6_replacement_summary(profile, 6, Some(&pin), &[9; 32], Some(true)).is_none());
+        }
+    }
+
+    #[test]
     fn receiver_key_diagnostics_correlate_the_saved_pin_and_info_without_exposing_keys() {
         let path = std::env::temp_dir().join(format!("hypercar-pair-diagnostics-{}", uuid::Uuid::new_v4()));
         let original = PairingPin { key: [0x42; 32], mfi: false };
@@ -6289,6 +6324,20 @@ fn recovery_info_matches(info: &Value, key: &[u8; 32], previously_advertised: bo
 
 fn parse_receiver_info_key(value: &Value) -> Option<[u8; 32]> {
     value.as_bytes()?.try_into().ok()
+}
+
+// A rejected M2 is not trusted identity evidence. Only compare it with the freshly
+// verified peer, and never equate that comparison with committing the replacement.
+fn id6_replacement_summary(profile: &str, rtsp: u64, saved: Option<&PairingPin>, verified: &[u8; 32],
+                           same_m2_id: Option<bool>) -> Option<String> {
+    if profile != "bmw_id6" { return None; }
+    let key = match saved {
+        Some(pin) if &pin.key == verified => "same",
+        Some(_) => "changed",
+        None => "unknown",
+    };
+    let id = match same_m2_id { Some(true) => "same", Some(false) => "different", None => "unknown" };
+    Some(format!("PAIR: ID6 RTSP#{rtsp} stage=replacement_verified vs_saved_key={key} vs_rejected_m2_id={id} pin=pending"))
 }
 
 fn receiver_info_key_diagnostics(info: Option<&Value>, expected: Option<&[u8; 32]>) -> String {

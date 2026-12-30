@@ -106,18 +106,33 @@ internal fun ucarWindowHeader(line: String): InstrumentMapWindow? {
 }
 
 /** Count windows across all candidate displays before resolving ambiguity. */
-internal fun visibleInstrumentMapWindows(lines: List<String>, displayIds: Set<Int>): List<Pair<Int, InstrumentMapWindow>> {
-    if (lines.any { "DUMP TIMEOUT" in it }) return emptyList()
+internal fun visibleInstrumentMapWindows(lines: List<String>, displayIds: Set<Int>,
+    onEmpty: ((String) -> Unit)? = null): List<Pair<Int, InstrumentMapWindow>> {
+    if (lines.any { "DUMP TIMEOUT" in it }) {
+        onEmpty?.invoke("dump_timeout")
+        return emptyList()
+    }
     val headers = lines.indices.filter { windowHeader.containsMatchIn(lines[it]) }
-    return headers.mapIndexedNotNull { index, start ->
+    var sawUcar = false
+    var onCandidate = false
+    val visible = headers.mapIndexedNotNull { index, start ->
         val window = ucarWindowHeader(lines[start]) ?: return@mapIndexedNotNull null
+        sawUcar = true
         val fields = lines.subList(start + 1, headers.getOrElse(index + 1) { lines.size })
         val displayId = fields.firstNotNullOfOrNull { windowDisplay.find(it)?.groupValues?.get(1)?.toIntOrNull() }
             ?: return@mapIndexedNotNull null
         if (displayId <= 0 || displayId !in displayIds) return@mapIndexedNotNull null
+        onCandidate = true
         if (!visibleMapSurface(fields)) return@mapIndexedNotNull null
         displayId to window
     }
+    if (visible.isEmpty()) onEmpty?.invoke(when {
+        onCandidate -> "ucar_surface_not_visible"
+        sawUcar -> "ucar_outside_candidates"
+        headers.isEmpty() -> "no_window_records"
+        else -> "no_ucar_activity"
+    })
+    return visible
 }
 
 /** The reader must use the requested UID as a compositor layer filter. */

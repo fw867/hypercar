@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.core.HudGuidanceStatus
 import io.github.hypercar.navigation.HudSignal
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.NavigationLane
@@ -63,6 +64,8 @@ internal class RouteGuidanceSession(
     private var nextHeartbeat = 0L
     private var dirty = false
     private var diagnostic: String? = null
+    var hudStatus: HudGuidanceStatus? = null
+        private set
     private var receiveSupport: Boolean? = null
     private var currentRoadLimits = emptyMap<Int, Int>()
     private var maneuverTextLimits = emptyMap<Int, Iap2Messages.GuidanceTextLimits>()
@@ -347,6 +350,14 @@ internal class RouteGuidanceSession(
         } else status
         if (diagnostic != sourceStatus) {
             diagnostic = sourceStatus
+            hudStatus = when (status) {
+                "disabled" -> null
+                "blocked_by_receive_declaration" -> HudGuidanceStatus.NOT_DECLARED
+                "source_ready_wait_subscription", "wait_source_and_subscription" -> HudGuidanceStatus.WAIT_SUBSCRIPTION
+                "subscribed_wait_trip_metadata" -> HudGuidanceStatus.WAIT_TRIP
+                "source_and_subscription_ready" -> HudGuidanceStatus.READY
+                else -> HudGuidanceStatus.WAIT_SOURCE
+            }
             log("HUD: status=$sourceStatus subscribers=${subscribers.size}; source readiness is separate from vehicle subscription and display")
         }
         if (receiveSupport == false) return emptyList()

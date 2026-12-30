@@ -78,7 +78,7 @@ internal class MediaCardProjection(
         val owner = target.owner.asBinder()
         // Captured on DOWN. Binder admission must not take the pane mutex or call the service.
         return ProjectionTouch(app, owner, id, pkg, if (request.inMusicCard) "CARD" else "FULLSCREEN",
-            page, inputWatch) {
+            page, inputWatch, lastFrame = { request.pane.lastFrameAt }) {
             val receiver = CarReceiverUi.state.value
             visible.current(receiver) && !CarUiCaster.usesIndependentOutput && CarUiCaster.running &&
                 CarHomeWindow.current === home && home.displayId == CarUiCaster.currentDisplayId &&

@@ -24,8 +24,9 @@ class CallAudioRatesTest {
         var armed = true
         val actions = mutableListOf<String>()
         val monitor = launch {
-            CarWithCallAudio.watchWechatGrants(grants, { armed }) { live ->
-                val id = requireNotNull(grants.value).revision
+            CarWithCallAudio.watchWechatGrants(grants, { armed }) { expected, live ->
+                assertTrue(expected === grants.value)
+                val id = expected.revision
                 assertTrue(live())
                 actions += "start$id"
                 try { awaitCancellation() } finally {

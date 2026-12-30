@@ -1,5 +1,6 @@
 package io.github.hypercar.iap2
 
+import io.github.hypercar.core.HudGuidanceStatus
 import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.navigation.NavigationCue
 import io.github.hypercar.navigation.NavigationDestinationTarget
@@ -9,7 +10,8 @@ import java.security.SecureRandom
 private const val MFI_FAILURE_WRITE_TIMEOUT_MILLIS = 750L
 private const val PROGRESS_WRITE_MAX_AGE_MS = 250L
 
-/** One Wi-Fi link per AirPlay generation. All methods run on the bridge's single worker. */
+/** One Wi-Fi link per AirPlay generation. Only the worker mutates the protocol engine.
+ * The UI and late ingress read published diagnostics without entering the engine. */
 internal class WifiIap2Protocol(
     private val deviceId: String,
     private val log: (String) -> Unit,
@@ -54,6 +56,7 @@ internal class WifiIap2Protocol(
     phoneLists: Iap2PhoneListSubscription = Iap2PhoneListSubscription(),
     private val verifyAccessory: (ByteArray) -> MfiAccessoryProof = Mfi3AccessoryVerifier::proof,
     communicationsSampler: Iap2CommunicationsSampler? = null,
+    private val bluetoothProofTime: () -> Long? = { null },
 ) {
     private class ControlPrefixDeadlines {
         private data class Prefix(val offset: Long, val controlMessage: Boolean)
@@ -87,6 +90,11 @@ internal class WifiIap2Protocol(
 
     private val deviceUuidLink = Iap2DeviceUuid.link()
     private val audiMib3 = profileId == "audi_mib3"
+    private val hft1 = deviceUuidProfileId.ifEmpty { profileId } == HeadUnitProfiles.HONDA_HFT1_ID
+    private var hft1Trace: Hft1AuthTrace? = null
+    @Volatile private var expiredTrace: Hft1AuthTrace? = null
+    @Volatile var hudStatus: HudGuidanceStatus? = null
+        private set
     private val bmwId85 = profileId == "bmw_id85"
     private val requireBmwChallengeProof = bmwId85 && deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
     private val synAckConfirmationLabel = when (deviceUuidProfileId.ifEmpty { profileId }) {
@@ -267,7 +275,10 @@ internal class WifiIap2Protocol(
                 if (distanceToLastSent < 128 && distanceToAck <= distanceToLastSent &&
                     (previous == null || distanceToAck > ((previous - sequence) and 255))) {
                     challengeAckWatermark = ack
-                    if (previous == null) log("AUTH AA02 cumulative ACK seq=$sequence peer_ack=$ack")
+                    if (previous == null) {
+                        hft1Trace?.acknowledged(now)
+                        log("AUTH AA02 cumulative ACK seq=$sequence peer_ack=$ack")
+                    }
                 }
             }
         }
@@ -294,6 +305,9 @@ internal class WifiIap2Protocol(
             destinationTarget = null
             destination.reset()
             if (challengeSequence != null) log("AUTH LINK reset $challengeDiagnostic")
+            hft1Trace = null
+            expiredTrace = null
+            hudStatus = null
             challengeSequence = null
             challengeAckWatermark = null
             challengeWritten = false
@@ -426,6 +440,7 @@ internal class WifiIap2Protocol(
     }
 
     fun end() {
+        if (!failed) hudStatus = null
         deviceUuidLink.close()
         media.reset()
         challengeResponsePendingWrite = null
@@ -461,6 +476,13 @@ internal class WifiIap2Protocol(
         return advance(nowMillis)
     }
 
+    fun observeClosedIngress(bytes: ByteArray, arrival: Long, eventChannel: Boolean, replyGeneration: Long) {
+        if (replyGeneration != -1L && replyGeneration != outputGeneration) return
+        expiredTrace?.afterTimeout(bytes, arrival, eventChannel)
+    }
+
+    val tracingExpiredChallenge get() = expiredTrace != null
+
     fun ingest(bytes: ByteArray, nowMillis: Long, writtenSynAck: Long = 0, receivedAtMillis: Long = nowMillis,
         eventChannel: Boolean? = null, standalone: Boolean = false, replyGeneration: Long = -1L) {
         // The worker may have applied a rejection or peer reset after this RTSP
@@ -468,6 +490,7 @@ internal class WifiIap2Protocol(
         if (replyGeneration != -1L && replyGeneration != outputGeneration) return
         if (failed || bytes.isEmpty()) return
         now = nowMillis
+        hft1Trace?.received(eventChannel == true, replyGeneration != -1L, receivedAtMillis, now)
         if (!started) {
             started = true
             deadline = now + 15_000
@@ -532,7 +555,7 @@ internal class WifiIap2Protocol(
             log("WAIT phase=$phase remaining=${(deadline-now).coerceAtLeast(0)}ms pending=${engine.queuedControlPackets} outstanding=${engine.outstandingPackets}; RTSP write/200 does not prove peer link acceptance")
             nextWaitLog = now + 2_000
         }
-        if (allowHandshakeExpiry && handshakeDeadlineReached(now)) fail("phase=$phase timeout")
+        if (allowHandshakeExpiry && handshakeDeadlineReached(now)) fail("phase=$phase timeout", timedOut = true)
         // Release queued greetings before deciding whether an early subscription can reply.
         if (phase == "READY" && !readyReported && !failed && engine.hasNonBulkControl) {
             engine.flushBulkControl(now, transportCapacity(outputGeneration), allowBulkStart(), reserveForNewBulk = 2)
@@ -565,6 +588,7 @@ internal class WifiIap2Protocol(
                     }, replayWritten = hudReplayWritten, laneGrant = navigationGrant?.let { grant ->
                         { route -> if (outputGeneration == generation) grant(generation, route) else null }
                     }).forEach(::queueBulkControl)
+                    if (hft1 && hudStatus != navigation.hudStatus) hudStatus = navigation.hudStatus
                 }
                 destination.offer { destinationFragments.isEmpty }?.let(::queueBulkControl)
             }
@@ -724,7 +748,8 @@ internal class WifiIap2Protocol(
             else -> false
         }
         if (handshakeResponse && completedAtMillis > deadline) {
-            fail("phase=$phase response arrived after deadline")
+            if (hft1 && id == 0xaa03) log("HFT1 AUTH AA03 late_ms=${completedAtMillis - deadline} ignored")
+            fail("phase=$phase response arrived after deadline", timedOut = true)
             return
         }
         lastReceivedMessage = id
@@ -818,6 +843,13 @@ internal class WifiIap2Protocol(
                 val challenge = nonce(challengeSize)
                 require(challenge.size == challengeSize)
                 pendingProof = PendingProof(verifier, challenge, now)
+                if (hft1) {
+                    val control = engine.peerSynchronization?.sessions?.firstOrNull { it.kind == 0 }?.id
+                    hft1Trace = Hft1AuthTrace(now, deadline, control, log)
+                    val age = bluetoothProofTime()?.let { now - it }?.takeIf { it >= 0 }
+                    log("HFT1 AUTH wifi_challenge bt_verified_age_ms=${age ?: "unknown"} " +
+                        "hud_receive=${identification?.acceptsRouteGuidance ?: "unknown"} generation=$outputGeneration")
+                }
                 log("AUTH AA02 selected certificateParamBytes=$certificateParamBytes challengeBytes=$challengeSize " +
                     "certificate-chain=verified algorithm=${verifier.algorithm ?: "unknown"} $certificateFields")
                 send(0xaa02, Iap2Csm.param(0, challenge))
@@ -863,6 +895,8 @@ internal class WifiIap2Protocol(
             return rejectAuthentication("MFi signature rejected: ${error.message}")
         }
         log("AUTH AA03 signature=verified elapsedSinceSubmitMs=${now - proof.submittedAt}")
+        hft1Trace?.finish("verified", now, challengeDiagnostic, false)
+        hft1Trace = null
         send(0xaa05)
         if (failed) return
         verifiedMfiKey = proof.verifier.publicKey
@@ -1111,7 +1145,21 @@ internal class WifiIap2Protocol(
         if (!engine.sendMfiFailure(reply, now) { failure.written = true }) fail(reason)
     }
 
-    private fun fail(reason: String) {
+    private fun fail(reason: String, timedOut: Boolean = false) {
+        if (!failed && hft1) {
+            hft1Trace?.finish(if (timedOut) "timeout" else "failed", now, challengeDiagnostic,
+                engine.hasPartialInput || parser.pendingFrameOffset != null || engine.awaitingOrderedControl)
+            if (timedOut) expiredTrace = hft1Trace
+            hft1Trace = null
+            hudStatus = when {
+                !navigationEnabled() || phase == "READY" -> null
+                identification?.acceptsRouteGuidance == false -> HudGuidanceStatus.NOT_DECLARED
+                phase != "CHALLENGE" && phase != "CERTIFICATE" -> null
+                timedOut -> HudGuidanceStatus.AUTH_TIMEOUT
+                else -> HudGuidanceStatus.AUTH_FAILED
+            }
+            hudStatus?.let { log("HUD: HFT1 status=$it phase=$phase $challengeDiagnostic") }
+        }
         challengeResponsePendingWrite = null
         pendingProof = null
         authenticationFailure = null

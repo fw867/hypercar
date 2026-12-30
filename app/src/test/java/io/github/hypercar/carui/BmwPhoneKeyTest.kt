@@ -58,6 +58,9 @@ class BmwPhoneKeyTest {
         assertFalse(gate.repeatedAnswer(refreshed, 951))
         assertTrue(gate.mirroredHook(null, 950))
         assertTrue(gate.mirroredHook(activeWx, 950))
+        val rebound = BmwPhoneTarget(activeWx.call, CALL_STATE_IDLE, WechatRoute(1, 3, Any()), 940)
+        assertFalse(gate.claim(rebound, END, true, 950))
+        assertTrue(gate.mirroredHook(BmwPhoneTarget(notice.popup, CALL_STATE_IDLE, rebound.route, 940), 950))
         assertFalse(gate.claim(incoming(refreshed), ANSWER, false, 950))
         assertFalse(gate.claim(activeWx, END, true, 950))
         assertFalse(gate.mirroredHook(activeWx, 951))
@@ -96,6 +99,92 @@ class BmwPhoneKeyTest {
         assertFalse(gate.claim(incoming(fresh), ANSWER, false, 712))
     }
 
+    @Test fun confirmedCallCanRingAgainBeforeItsRecorderReportsEnd() {
+        val raw = DialerCallNotification(CarCallPopup("wx", RINGING, null, 1, wechat = true), null, null, 1)
+        val old = WechatNotice(raw)
+        val update = raw.copy(popup = raw.popup.copy(notificationTime = 2), postedAt = 2)
+        assertSame(old, WechatNotice.next(old, raw) { true })
+        assertSame(old.keyLifetime, WechatNotice.next(old, update) { false }!!.keyLifetime)
+        val fresh = WechatNotice.next(old, update) { it === old.keyLifetime }!!
+        assertNotSame(old.keyLifetime, fresh.keyLifetime)
+        val pending = BmwPendingAnswer(fresh, fresh.observedAt)
+        old.keyLifetime.end()
+        val ready = BmwPhoneTarget(fresh.popup, CALL_STATE_IDLE, null, fresh.observedAt + 100, fresh.keyLifetime)
+        assertTrue(pending.matches(ready, fresh, fresh.observedAt + 100))
+    }
+
+    @Test fun sameTimeRefreshKeepsTheOriginalRingDeadlineAndUsesTheLatestControls() {
+        val raw = DialerCallNotification(CarCallPopup("wx", RINGING, null, 1, wechat = true), null, null, 1)
+        val old = WechatNotice(raw)
+        val route = WechatRoute(1, 2, old.keyLifetime)
+        val second = WechatNotice.next(old, raw.copy(popup = raw.popup.copy(notificationTime = 2), postedAt = 2))!!
+        val start = second.observedAt
+        var bound = true
+        val check = WechatRingRecheck(second, route) { bound }
+        val refreshed = WechatNotice.next(second, second.raw.copy(
+            popup = second.raw.popup.copy(notificationActions = listOf(ANSWER))))!!
+        assertSame(refreshed, check.resolve(refreshed, route, start + 50))
+        assertNull(check.resolve(refreshed, route.copy(attempt = 3), start + 51))
+        val newer = requireNotNull(WechatNotice.next(refreshed, refreshed.raw.copy(postedAt = 3)))
+        assertNull(check.resolve(newer, route, start + 52))
+        val confirmed = check.resolve(refreshed, route, start + 100, ringing = true)!!
+        assertNotSame(old.keyLifetime, confirmed.keyLifetime)
+        assertSame(refreshed.raw, confirmed.raw)
+        assertFalse(confirmed.matches(refreshed.popup))
+        old.keyLifetime.end()
+        val afterEnd = check.resolve(refreshed, null, start + 999)!!
+        assertNotSame(old.keyLifetime, afterEnd.keyLifetime)
+        assertFalse(afterEnd.keyLifetime.ended)
+        assertNull(check.resolve(refreshed, null, start + 1000))
+        bound = false
+        assertNull(check.resolve(refreshed, null, start + 999, ringing = true))
+    }
+
+    @Test fun recorderEndCanConfirmAPendingRepostWithoutAnotherNotificationOrRingtone() {
+        val raw = DialerCallNotification(CarCallPopup("wx", RINGING, null, 1, wechat = true), null, null, 1)
+        val old = WechatNotice(raw)
+        val route = WechatRoute(1, 2, old.keyLifetime)
+        val pending = requireNotNull(WechatNotice.next(old, raw.copy(postedAt = 2)))
+        val check = WechatRingRecheck(pending, route)
+        val start = pending.observedAt
+        assertFalse(check.confirmed(ringing = false))
+        assertSame(pending, check.resolve(pending, route, start + 100))
+        old.keyLifetime.end()
+        assertTrue(check.confirmed(ringing = false))
+        val fresh = requireNotNull(check.resolve(pending, null, start + 200, ringing = false))
+        assertNotSame(old.keyLifetime, fresh.keyLifetime)
+        assertSame(pending.raw, fresh.raw)
+        assertNull(check.resolve(fresh, null, start + 201))
+        assertNull(check.resolve(pending, route.copy(attempt = 3), start + 202))
+        assertNull(check.resolve(pending, null, start + 1000))
+    }
+
+    @Test fun ordinaryPhoneRingingCannotProveASecondWechatInvitation() {
+        val ringtone = android.media.AudioManager.MODE_RINGTONE
+        assertFalse(confirmedWechatRingtone(android.media.AudioManager.MODE_IN_COMMUNICATION) { error("not ringing") })
+        assertFalse(confirmedWechatRingtone(ringtone) { CALL_STATE_RINGING })
+        assertFalse(confirmedWechatRingtone(ringtone) { null })
+        assertTrue(confirmedWechatRingtone(ringtone) { CALL_STATE_IDLE })
+    }
+
+    @Test fun delayedRingtoneCanFollowRecorderEndButNotARebindOrAnotherPosting() {
+        val raw = DialerCallNotification(CarCallPopup("wx", RINGING, null, 1, wechat = true), null, null, 1)
+        val notice = WechatNotice(raw, observedAt = 100)
+        val active = WechatRoute(1, 2, notice.keyLifetime)
+        val check = WechatRingRecheck(notice, active)
+        assertTrue(check.valid(notice, active, 101))
+        assertFalse(check.valid(notice, null, 102))
+        notice.keyLifetime.end()
+        assertTrue(check.valid(notice, null, 1099))
+        assertFalse(check.valid(notice, null, 1100))
+        assertFalse(check.valid(notice, active.copy(attempt = 3), 200))
+        assertFalse(check.valid(WechatNotice(raw), null, 200))
+        assertFalse(check.valid(null, null, 200))
+        val confirmed = WechatNotice(raw)
+        val target = BmwPhoneTarget(confirmed.popup, CALL_STATE_IDLE, null, 210, confirmed.keyLifetime)
+        assertFalse(BmwPendingAnswer(notice, 150).matches(target, confirmed, 220))
+    }
+
     @Test fun answerDuringPopupLagCannotFollowAReplacementOrBecomeAnEnd() {
         val raw = DialerCallNotification(CarCallPopup("wx", RINGING, null, 1, wechat = true), null, null, 1)
         val notice = WechatNotice(raw, observedAt = 100)
@@ -110,6 +199,7 @@ class BmwPhoneKeyTest {
         assertFalse(key.matches(BmwPhoneTarget(notice.popup, CALL_STATE_RINGING, null, 300,
             notice.keyLifetime), notice, 320))
         assertFalse(BmwPendingAnswer(notice, 99).matches(target, notice, 300))
+        assertTrue(key.matches(target, notice, 1100))
         assertFalse(key.matches(target, notice, 1101))
         notice.keyLifetime.end()
         assertFalse(key.matches(target, notice, 330))

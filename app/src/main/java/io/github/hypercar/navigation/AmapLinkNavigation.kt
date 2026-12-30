@@ -6,7 +6,20 @@ import io.github.hypercar.session.HyperCarRepo
 
 /** Actual Link type 4 fields, verified against the installed app and a real navigation callback.
  * Maneuver IDs follow AMap's ManeuverIconID, not CarLife TurnKind or CarPlay maneuver enums. */
-internal class AmapLinkNavigationState(private val signalStrings: StatusStrings? = null, private val wallClockMillis: () -> Long = System::currentTimeMillis) {
+internal class AmapLinkNavigationState(
+    private val signalStrings: StatusStrings? = null,
+    private val carPlusLog: ((String) -> Unit)? = null,
+    private val wallClockMillis: () -> Long = System::currentTimeMillis,
+) {
+    // Only fixed reason codes and the local epoch. Never log route IDs or payloads.
+    private val decisions = mutableMapOf<Int, MutableMap<String, Long>>()
+    private var expiryLoggedFor: Long? = null
+    private var refusal = "invalid"
+    private fun reject(reason: String): Boolean {
+        refusal = reason
+        return false
+    }
+
     private data class NotificationTakeover(
         val displacedGuidance: NavigationCue?,
         var notification: ClusterRouteObservation,
@@ -74,6 +87,8 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
     private val hudPaths = ProjectedHudPaths()
     private var currentSegment: Int? = null
     @Synchronized fun begin(): Long {
+        decisions.clear()
+        expiryLoggedFor = null
         token = ++counter
         signalEventAt = Long.MIN_VALUE
         resetBindingGuidance()
@@ -102,22 +117,54 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
                              xiaomiHud: Boolean = false, order: Long = 0, completedOrder: Long = order,
                              laneRenewalAfter: Long = Long.MIN_VALUE, onSelection: ((Long) -> Unit)? = null): Boolean {
         if (!ownsBinding(source)) return false
+        refusal = "invalid"
+        val wasGuiding = carPlusStartedAt != null && cue?.distanceMeters != null
+        val accepted = applyMessage(type, data, now, carPlus, receivedAt, systemHud, xiaomiHud, order,
+            completedOrder, laneRenewalAfter, onSelection)
+        if (carPlus && carPlusLog != null && (type == 1 || type == 2 || type == 4 || type == 5 || type == 100 || type == 200)) {
+            val result = when {
+                !accepted -> refusal
+                type == 100 || type == 200 -> "end"
+                pendingCarPlusPath != null -> "await_turn"
+                cue?.distanceMeters == null -> "no_distance"
+                type != 4 -> "unchanged"
+                guidanceExpired(now) -> "expired"
+                cue?.isCompleteLinkGuidance() != true -> "incomplete"
+                else -> "complete"
+            }
+            val withdrawn = wasGuiding && (carPlusStartedAt == null || cue?.distanceMeters == null)
+            // Do not hide a rejection immediately following a successful turn.
+            val outcomes = decisions.getOrPut(type) { mutableMapOf() }
+            val key = if (withdrawn) "withdrawn_$result" else result
+            val last = outcomes[key]
+            if (last == null || now - last >= (if (withdrawn) 500L else 10_000L)) {
+                outcomes[key] = now
+                carPlusLog("HUD-LINK: Car+ type=$type accepted=$accepted result=$result withdrawn=$withdrawn " +
+                    "epoch=$carPlusEpoch queuedMs=${now - receivedAt}")
+            }
+        }
+        return accepted
+    }
+
+    private fun applyMessage(type: Int, data: org.json.JSONObject?, now: Long, carPlus: Boolean,
+                             receivedAt: Long, systemHud: Boolean, xiaomiHud: Boolean, order: Long,
+                             completedOrder: Long, laneRenewalAfter: Long, onSelection: ((Long) -> Unit)?): Boolean {
         // An old packet can finish decoding after the selected route changed.
         // Reject it before it can replace the cue or advance the route epoch.
         val projectedHud = carPlus || xiaomiHud
         // A late envelope can also carry a stop or arrival. A live stop is
         // still handled immediately, before the plan has finished assembling.
-        if (projectedHud && (receivedAt > now || hudPaths.interleaved(order))) return false
+        if (projectedHud && (receivedAt > now || hudPaths.interleaved(order))) return reject("order_overlap")
         val delayed = projectedHud && !hudPaths.acceptsTime(receivedAt, order)
         // A large replacement plan can finish behind the old route's short
         // turn/lane updates. It may invalidate those, never a newer selection.
-        if (delayed && (type != 2 || !hudPaths.canRevise(order))) return false
+        if (delayed && (type != 2 || !hudPaths.canRevise(order))) return reject("stale_order")
         val candidate = alternatePlan?.takeIf { projectedHud }
         if (candidate != null) {
             if (now - candidate.receivedAt > LINK_GUIDANCE_MAX_AGE_MS) alternatePlan = null
             else if (candidate.sameBatch(receivedAt, order, completedOrder) && type != 1) {
                 // Replaying an entire old plan + turn cannot confirm the plan.
-                return false
+                return reject("same_plan_batch")
             }
         }
         // AMap can change the highlighted route directly in type 2. A plan
@@ -130,7 +177,7 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
                     alternatePlan?.precedes(receivedAt, order) != false) {
                     alternatePlan = AlternatePlan(path, parseRoutePlan(data), receivedAt, order, completedOrder)
                 }
-                return false
+                return reject("unconfirmed_path")
             }
         }
         val promote = alternatePlan?.takeIf { projectedHud && type == 4 && it.precedes(receivedAt, order) &&
@@ -141,7 +188,7 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
             val path = pathId(data?.opt("pathID"))
             if (type == 14 && path == null && alternatePlan != null) return false
             if (type == 14 && data?.has("pathID") == true && path == null) return false
-            if (path != null && !hudPaths.belongsToRoute(path)) return false
+            if (path != null && !hudPaths.belongsToRoute(path)) return reject("old_path")
         }
         val previousEpoch = carPlusEpoch
         val previousPlan = routePlan
@@ -208,7 +255,7 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
                 // prove a new route under a reused path ID.
                 val confirmed = revised && plan != null && plan.segments.none { it == null } &&
                     previous?.segments?.none { it == null } == true
-                if (delayed && (!confirmed || selected != currentPath)) return false
+                if (delayed && (!confirmed || selected != currentPath)) return reject("unconfirmed_revision")
                 if (plan != previous) signalEventAt = maxOf(signalEventAt, receivedAt)
                 replaceRoutePlan(plan)
                 selected?.let {
@@ -222,7 +269,7 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
                 // terminal cue long enough for the iAP2 worker to publish it.
                 val previousState = cue?.state
                 if (stoppedByNotification && sampleAt - lastRouteEnd in 0 until END_SETTLE_MS ||
-                    (previousState == 0 || previousState == 2) && sampleAt - updated in 0 until END_SETTLE_MS) return false
+                    (previousState == 0 || previousState == 2) && sampleAt - updated in 0 until END_SETTLE_MS) return reject("end_settle")
                 val info = data ?: return false
                 val maneuver = integer(info.opt("curManeuverID"), 65535)?.toInt() ?: return false
                 // segmentRemainDist is metres to the current segment end. routeRemainDist is NOT this distance.
@@ -240,18 +287,20 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
                 val path = pathId(info.opt("pathID"))
                 // Only a new route selection can re-enable an earlier path on this binding.
                 // Reject before touching segment, lanes, freshness or route generation.
-                if (projectedHud && promote == null && !hudPaths.acceptsTurn(path, pendingCarPlusPath)) return false
+                if (projectedHud && promote == null && !hudPaths.acceptsTurn(path, pendingCarPlusPath)) {
+                    return reject(if (path == null) "missing_path" else "path_mismatch")
+                }
                 val segment = integer(info.opt("curSegIdx"), Int.MAX_VALUE.toLong())?.toInt()
                 // A partial turn can withdraw the old distance on a current route,
                 // but cannot establish or refresh a route by itself.
-                if (distance == null && (action == null || cue?.state != 1 || guidanceExpired(now))) return false
+                if (distance == null && (action == null || cue?.state != 1 || guidanceExpired(now))) return reject("missing_distance")
                 val guidance = NavigationCue(listOfNotNull(action?.canonical, road.takeIf { it.isNotEmpty() }).joinToString(" "),
                     action?.wireType, distance, nextRoad = road, currentRoad = currentRoad, generatedTurnLabel = action?.label,
                     remainingDistanceMeters = routeDistance, remainingTimeSeconds = routeRemainingSeconds,
                     estimatedArrivalEpochSeconds = estimatedArrival)
-                if (!acceptsTakeoverGuidance(guidance, now)) return false
+                if (!acceptsTakeoverGuidance(guidance, now)) return reject("notification_conflict")
                 if (promote != null) {
-                    if (distance == null || !guidance.isUsableInstrumentGuidance()) return false
+                    if (distance == null || !guidance.isUsableInstrumentGuidance()) return reject("incomplete_alternative")
                     replaceRoutePlan(promote.plan)
                     hudPaths.select(promote.path, receivedAt, enabled = true)
                     expectCarPlusPath(promote.path, projectedHud = true, revised = true)
@@ -501,6 +550,11 @@ internal class AmapLinkNavigationState(private val signalStrings: StatusStrings?
 
     @Synchronized fun carPlusTrip(now: Long, forHud: Boolean = false): CarPlusLinkTrip? {
         val start = carPlusStartedAt ?: return null
+        if (carPlusLog != null && expiryLoggedFor != fullGuidanceAt && cue?.state == 1 &&
+            now - fullGuidanceAt > LINK_GUIDANCE_MAX_AGE_MS) {
+            expiryLoggedFor = fullGuidanceAt
+            carPlusLog("HUD-LINK: Car+ expired_turn epoch=$carPlusEpoch ageMs=${now - fullGuidanceAt}")
+        }
         val turn = snapshot(now)?.takeIf { it.state == 1 && it.distanceMeters != null } ?: return null
         return CarPlusLinkTrip(if (forHud) turn.forHud(now) else turn, carPlusEpoch, start, fullGuidanceAt,
             lanesAt, sameRoadJunctionChangedAt, carPlusCrossedAt, selectedFromEpoch, lanesConfirmedAt)
@@ -899,7 +953,7 @@ internal val amapManeuvers = mapOf(
 internal object AmapLinkNavigation {
     private val state = AmapLinkNavigationState(signalStrings = StatusStrings { id, args ->
         HyperCarRepo.applicationResources?.getString(id, *args).orEmpty()
-    })
+    }, carPlusLog = { HyperCarRepo.log(it) })
     fun begin() = HudSourceWrites.publish { state.begin() }
     fun clear(token: Long) = HudSourceWrites.publish { state.clear(token) }
     fun clear() = HudSourceWrites.publish { state.clear() }

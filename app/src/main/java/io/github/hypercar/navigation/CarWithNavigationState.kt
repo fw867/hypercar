@@ -46,6 +46,9 @@ internal class CarWithNavigationState {
     private val systemTrip = CarWithHudTrip(systemHud = true)
     private var lastHudResult = ""
     private var nextHudDiagnostic = 0L
+    private var lastCarPlusGap: String? = null
+    private var carPlusGapAt = 0L
+    private var reportedCarPlusRoute: Long? = null
     // Explicit route boundaries retire the Link path even before the first HUD poll.
     private var joinedLinkEpoch: Long? = null
     private var joinedCarRoute: Long? = null
@@ -213,6 +216,8 @@ internal class CarWithNavigationState {
         systemTrip.clear()
         lastHudResult = ""
         nextHudDiagnostic = 0L
+        lastCarPlusGap = null
+        reportedCarPlusRoute = null
         store.clear()
     }
     private fun retireLinkHud() {
@@ -254,28 +259,73 @@ internal class CarWithNavigationState {
         val cue = synchronized(this) {
             if (!allowsAmapLink()) return ownedRouteGeneration(now)
             if (liveGatewayTurn(now)?.hasTurn() == true) return routeGeneration
-            projectedHudSnapshot(now, sample, window, carPlus = carPlus, log = log)
+            selectProjectedHud(now, sample, window, continuity = false, carPlus = carPlus, log = log, reportGap = false)
         }
         return cue?.withCurrentHudProof(current)?.routeGeneration
     }
 
+    private fun carPlusGap(reason: String, sample: CarPlusLinkTrip?, now: Long, log: (String) -> Unit) {
+        if (sample == null && linkHudRoute == null && lastCarPlusGap == null) return
+        if (lastCarPlusGap != null && now - carPlusGapAt < (if (reason == lastCarPlusGap) 10_000L else 500L)) return
+        lastCarPlusGap = reason
+        carPlusGapAt = now
+        log("HUD-LINK: Car+ fallback=waiting reason=$reason epoch=${sample?.epoch} ageMs=${sample?.let { now - it.guidanceAt }}")
+    }
+
     // Neither fallback writes to the gateway store or instrument video overlay.
     // The caller supplies a ticket only for the active provider's verified AMap window.
-    @Synchronized fun projectedHudSnapshot(now: Long, sample: CarPlusLinkTrip?, window: Long?,
-        continuity: Boolean = false, carPlus: Boolean = false, log: (String) -> Unit = {}): NavigationCue? {
+    fun projectedHudSnapshot(now: Long, sample: CarPlusLinkTrip?, window: Long?,
+        continuity: Boolean = false, carPlus: Boolean = false, current: () -> Boolean = { true },
+        log: (String) -> Unit = {}): NavigationCue? {
+        val cue = selectProjectedHud(now, sample, window, continuity, carPlus, log, reportGap = true)
+            ?.withCurrentHudProof(current) ?: return null
+        val proof = cue.projectedHudSource
+        // The window check can run outside this monitor. A lane-owner poll or
+        // a candidate rejected by the window check must not consume recovery.
+        if (carPlus && proof?.carPlus == true && !cue.usesMatchedTrip) synchronized(this) {
+            if (proof.window != amapWindow || proof.linkEpoch != linkHudEpoch ||
+                cue.routeGeneration != linkHudRoute || sample?.guidanceAt != linkHudAt ||
+                lastCarPlusGap != null && now < carPlusGapAt) return null
+            if (reportedCarPlusRoute != linkHudRoute) {
+                reportedCarPlusRoute = linkHudRoute
+                log("HUD: Car+ source=amap_link reason=no_valid_gateway_turn " +
+                    "window=verified route=$linkHudRoute lanes=${cue.lanes.size}")
+            }
+            if (lastCarPlusGap != null) {
+                log("HUD-LINK: Car+ fallback=resumed after=$lastCarPlusGap epoch=${proof.linkEpoch}")
+                lastCarPlusGap = null
+            }
+        }
+        return cue
+    }
+
+    @Synchronized private fun selectProjectedHud(now: Long, sample: CarPlusLinkTrip?, window: Long?,
+        continuity: Boolean, carPlus: Boolean, log: (String) -> Unit, reportGap: Boolean): NavigationCue? {
         if (token == 0L || !allowsAmapLink()) return null
+        // Ownership can be polled while a HUD reader is verifying its window outside this lock.
+        val reportCarPlusGap = carPlus && reportGap
         val gateway = gatewaySnapshot(now)
         val validGateway = replaySampledAt == null && !guidanceMissing && gateway?.hasTurn() == true
         // Keep a single missing gateway update tolerable. Once Link has actually
         // replaced it, never resurrect that old arrow on a path/window gap.
         val retained = gateway?.takeIf { validGateway || linkHudRoute == null && it.hasTurn() }
             ?.copy(usesMatchedTrip = true)
-        if (window != amapWindow) return if (window == null || validGateway) retained else null
-        if (carPlus && carPlusStopped) return null
+        if (reportCarPlusGap && validGateway) lastCarPlusGap = null
+        if (window != amapWindow) {
+            if (reportCarPlusGap && retained == null) carPlusGap(if (sample == null) "no_live_sample" else "window_changed", sample, now, log)
+            return if (window == null || validGateway) retained else null
+        }
+        if (carPlus && carPlusStopped) {
+            if (reportCarPlusGap) carPlusGap("gateway_stopped", sample, now, log)
+            return null
+        }
         if (carPlus && validGateway) {
             return carPlusSnapshot(now, sample, continuity, window)?.matchedHud(sample, carPlus = true)
         }
-        if (!validGateway && (window == null || mapPackage != MapProvider.AMAP.packageName)) return retained
+        if (!validGateway && (window == null || mapPackage != MapProvider.AMAP.packageName)) {
+            if (reportCarPlusGap && retained == null) carPlusGap(if (sample == null) "no_live_sample" else "unverified_window", sample, now, log)
+            return retained
+        }
         // Car+ can reattach its transport while the same UCar route continues.
         // It still needs a new complete callback after the new window is confirmed.
         val maxAge = if (carPlus) LINK_GUIDANCE_MAX_AGE_MS else 5_000L
@@ -287,6 +337,13 @@ internal class CarWithNavigationState {
             (!carPlus || it.epoch > latestLinkEpoch || it.epoch == latestLinkEpoch && it.guidanceAt >= latestLinkAt) }
         if (link == null) {
             if (!carPlus) xiaomiTrip.clear()
+            else if (reportCarPlusGap && retained == null) carPlusGap(when {
+                sample == null -> "no_live_sample"
+                sample.guidanceAt <= linkAfter -> "before_window"
+                sample.startedAt <= lastCarStopAt -> "before_stop"
+                now - sample.guidanceAt !in 0..maxAge -> "expired"
+                else -> "old_sample"
+            }, sample, now, log)
             return retained
         }
         // Also fence a trip previously used only for ETA. Losing the gateway
@@ -307,18 +364,28 @@ internal class CarWithNavigationState {
         }
         // A non-null placeholder can replace a live turn without setting missingSince.
         // It must not bring back the previous Link arrow while waiting for new guidance.
-        if (link.guidanceAt <= liveTurnAt || missingSince?.let { link.guidanceAt <= it } == true) return retained
+        if (link.guidanceAt <= liveTurnAt || missingSince?.let { link.guidanceAt <= it } == true) {
+            if (reportCarPlusGap && retained == null) carPlusGap("before_gateway", link, now, log)
+            return retained
+        }
         if (carPlus) {
             latestLinkEpoch = link.epoch
             latestLinkAt = link.guidanceAt
         }
         val turn = link.cue
-        if (!turn.isCompleteLinkGuidance()) return retained
+        if (!turn.isCompleteLinkGuidance()) {
+            if (reportCarPlusGap && retained == null) carPlusGap(when {
+                !turn.isUsableInstrumentGuidance() -> "invalid_turn"
+                (turn.estimatedArrivalEpochSeconds ?: 0L) <= 0L -> "missing_eta"
+                else -> "invalid_remaining"
+            }, link, now, log)
+            return retained
+        }
         val lanes = link.currentLanes(now, link.startedAt, linkAfter, carPlus, maxAge)
         if (linkHudRoute == null || linkHudEpoch != link.epoch) {
             linkHudEpoch = link.epoch
             linkHudRoute = NavigationRouteGenerations.next()
-            log("HUD: ${if (carPlus) "Car+" else "CarWith"} source=amap_link reason=no_valid_gateway_turn " +
+            if (!carPlus) log("HUD: CarWith source=amap_link reason=no_valid_gateway_turn " +
                 "window=verified route=$linkHudRoute lanes=${lanes.size}")
         }
         return turn.copy(routeGeneration = linkHudRoute, upcomingManeuver = null,

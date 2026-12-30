@@ -50,9 +50,6 @@ internal object AmapLinkProbe {
         private var nextGuidanceLogAt = 0L
         private val mapDiagnosticValues = mutableMapOf<Int, String>()
         private var mapDiagnosticLines = 0
-        private val capture = org.json.JSONArray()
-        private val sampledTypes = mutableSetOf<Int>()
-        private val captureFile = java.io.File(context.getExternalFilesDir("diagnostics"), "hud-link-capture.json")
         private val sourceUid = runCatching { context.packageManager.getApplicationInfo("com.autonavi.minimap", 0).uid }.getOrDefault(-1)
         private fun log(message: String) = HyperCarRepo.log("HUD-LINK: $message")
         private fun queue(task: () -> Unit) {
@@ -65,8 +62,14 @@ internal object AmapLinkProbe {
             main.removeCallbacks(retry)
             if (mapStarted) state.mapStarted()
             val token = state.begin() ?: run { log("binding stopped after 8 failures; check map startup/关联启动 permission"); return@post }
+            // Older builds wrote a raw route sample. Do not create a replacement,
+            // even for a diagnostic binding. No relative path if storage is unavailable.
+            if (count == 0) queue {
+                context.getExternalFilesDir("diagnostics")?.let { dir ->
+                    java.io.File(dir, "hud-link-capture.json").delete()
+                }
+            }
             if (sourceUid < 0) { log("map not installed"); return@post }
-            if (count == 0) runCatching { captureFile.delete() }
             val attempt = Attempt(token)
             current = attempt
             val intent = Intent("com.autonavi.minimap.service.NAVIGATION_SERVICE").setComponent(
@@ -109,6 +112,12 @@ internal object AmapLinkProbe {
                 override fun onNullBinding(name: ComponentName) { retry(this@Attempt, "null binding") }
             }
             private fun acceptPayload(text: String, receivedAt: Long, order: Long) {
+                payload.trackDiscardedTurns({ drops ->
+                    if (alive() && HyperCarRepo.carPlusLinkTripAllowed)
+                        log("Car+ queued_turns_discarded=$drops reason=fragment_or_selection")
+                }) { processPayload(text, receivedAt, order) }
+            }
+            private fun processPayload(text: String, receivedAt: Long, order: Long) {
                 val message = payload.accept(text, receivedAt, order) ?: return
                 var decoded = false
                 try {
@@ -204,7 +213,8 @@ internal object AmapLinkProbe {
                             .put("token", authToken).put("sessionId", "hypercar-$token")
                         runCatching { call(service, 2) { it.writeString(request.toString()) }.let { response -> try {
                             val result = JSONObject(response.readString().orEmpty())
-                            log("guidance query cmd=$cmd status=${result.optString("status")} error=${result.optInt("errorCode", 0)}; token not logged")
+                            val success = result.optString("status") == "success"
+                            log("guidance query cmd=$cmd success=$success error=${result.optInt("errorCode", 0)}")
                         } finally { response.recycle() } } }
                     }
                 } catch (error: Exception) {
@@ -270,8 +280,7 @@ internal object AmapLinkProbe {
                     }
                     if (payload.rejected(message)) break
                     if (accepted && type == 200) {
-                        val action = data?.opt("action")?.toString()
-                            ?.takeIf { it.length in 1..32 && it.all { c -> c.isLetterOrDigit() || c == '_' || c == '-' } }
+                        val action = data?.opt("action")?.toString()?.toIntOrNull()
                         val arrived = data?.opt("isArrived")?.toString()?.takeIf {
                             it.equals("true", true) || it.equals("false", true) || it == "0" || it == "1"
                         }
@@ -287,68 +296,12 @@ internal object AmapLinkProbe {
                         "remainingPresent=${cue?.remainingDistanceMeters != null} lanes=${cue?.lanes?.size ?: 0}; road text omitted")
                 }
             }
-            if (json.optInt("bizType") == 113 && capture.length() < 16) {
-                // Do not fill the navigation sample with repeated location/GPS/zoom events.
-                // Capture one bounded business sample per type, excluding auth and known GPS events.
-                val items = runCatching { org.json.JSONArray(json.optString("datas")) }.getOrNull()
-                if (items != null) for (i in 0 until items.length()) {
-                    val item = items.optJSONObject(i) ?: continue
-                    val type = item.optInt("type", -1)
-                    if (type < 0 || type in setOf(13, 16, 22, 23) || type in sampledTypes ||
-                        capture.length() >= 16 || item.toString().length > 8192) continue
-                    sampledTypes.add(type)
-                    val sample = if (type == 4) {
-                        val value = item.opt("data")
-                        val info = value as? JSONObject ?: (value as? String)?.let { LinkJson.objectValue(it) }
-                        val fields = JSONObject()
-                        listOf("eventType", "curManeuverID", "segmentRemainDist", "routeRemainDist", "nextRouteName").forEach { key ->
-                            if (info?.has(key) == true) fields.put(key, info.opt(key))
-                        }
-                        JSONObject().put("type", type).put("data", fields)
-                    } else item
-                    capture.put(sample)
-                    runCatching { captureFile.parentFile?.mkdirs(); captureFile.writeText(capture.toString()) }
-                    log("navigation sample type=$type fields=${fieldShape(org.json.JSONArray().put(item).toString())}")
-                }
-            }
             count++
-            if (count <= 10 || count and (count - 1) == 0) log("callback=$count ${shape(json, 0)}")
+            if (count <= 10 || count and (count - 1) == 0) {
+                log("callback=$count ${MapNavigationDiagnostic.envelope(json)}")
+            }
             return true
         }
-        /** 字段名 + 类型 + 数值，字符串只留长度（不把路名写进日志）。 */
-        private fun fieldShape(datas: Any?): String {
-            val text = datas as? String ?: return "datas:${datas?.javaClass?.simpleName ?: "null"}"
-            val first = runCatching {
-                val array = org.json.JSONArray(text)
-                if (array.length() == 0) null else array.opt(0)
-            }.getOrNull() ?: return "datas:array length=${text.length}"
-            val obj = first as? JSONObject ?: return "datas[0]:${first.javaClass.simpleName}"
-            return obj.keys().asSequence().take(40).map { key ->
-                when (val v = obj.opt(key)) {
-                    is Number -> "$key=$v"
-                    is Boolean -> "$key=$v"
-                    is JSONObject -> "$key:{${v.keys().asSequence().take(12).joinToString(",")}}"
-                    is org.json.JSONArray -> "$key:[len=${v.length()}]"
-                    is String -> "$key:str(${v.length})"
-                    else -> "$key:${v?.javaClass?.simpleName ?: "null"}"
-                }
-            }.sorted().joinToString(prefix = "datas[0]{", postfix = "}")
-        }
-
-        private fun shape(json: JSONObject, depth: Int): String = json.keys().asSequence().take(24).map { key ->
-            val value = json.opt(key)
-            val type = when {
-                value is JSONObject && depth < 5 -> shape(value, depth + 1)
-                value is String && key in setOf("datas", "data", "message") && depth < 5 ->
-                    LinkJson.objectValue(value)?.let { shape(it, depth + 1) }
-                        ?: "String(length=${value.length},encoding=${LinkJson.encoding(value)})"
-                value is String && key in setOf("type", "status", "event", "cmd", "command") && value.matches(Regex("[A-Za-z][A-Za-z0-9_]{0,40}")) -> value
-                value is Number && key in setOf("bizType", "code", "errorCode", "action", "type", "status", "icon") -> value.toString()
-                value is Boolean -> value.toString()
-                else -> value?.javaClass?.simpleName ?: "null"
-            }
-            "$key:$type"
-        }.sorted().joinToString(prefix = "{", postfix = "}")
         fun close() {
             if (closed) return
             closed = true

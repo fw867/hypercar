@@ -142,6 +142,22 @@ class LinkPayloadTest {
         }
     }
 
+    @Test fun finalEnvelopeReportsTurnsDiscardedDuringSelectionAndFailedDecode() {
+        for (selected in listOf(true, false)) with(Projection(true)) {
+            start()
+            val reports = mutableListOf<Long>()
+            payload.accept(begin(2, 1), 100, 2)
+            assertFalse(post(LinkPayload.Message("", 101, 3), 4, turn(88)))
+            assertFalse(post(LinkPayload.Message("", 102, 4), 14, withdraw))
+            payload.trackDiscardedTurns({ reports.add(it) }) {
+                if (selected) payload.selected(5) else payload.discardFrom(2, 103)
+            }
+            assertEquals(listOf(1L), reports)
+            payload.trackDiscardedTurns({ reports.add(it) }) { payload.discardFrom(2, 104) }
+            assertEquals(listOf(1L), reports)
+        }
+    }
+
     @Test fun missingEndAndOverlappingLaneShareOneHudDeadlineAndCannotContaminateARetry() {
         for (plus in listOf(true, false)) with(Projection(plus)) {
             start()
@@ -158,6 +174,7 @@ class LinkPayloadTest {
             assertEquals(before, trip())
             now = 1100
             val resumed = requireNotNull(payload.accept("{}", now, 8))
+            assertEquals(1L, payload.discardedTurns)
             assertTrue(post(resumed, 4, turn(115)))
             drain()
             val progress = requireNotNull(trip())

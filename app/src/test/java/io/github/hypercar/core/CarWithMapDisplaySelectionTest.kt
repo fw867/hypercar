@@ -7,6 +7,7 @@ import io.github.hypercar.spike.carPlusMapWindow
 import io.github.hypercar.spike.completeCarPlusDump
 import io.github.hypercar.spike.carPlusWriteProof
 import io.github.hypercar.spike.carPlusProofDump
+import io.github.hypercar.spike.windowDumpTimedOut
 import io.github.hypercar.session.CarWithSourceProvider
 import org.junit.Assert.*
 import org.junit.Test
@@ -202,6 +203,29 @@ class CarWithMapDisplaySelectionTest {
         next.release()
         next.cancel()
         assertEquals(listOf("first", "late"), stopped)
+    }
+
+    @Test fun shellTerminationOnlyImpliesTimeoutWhenTheWrapperBudgetElapsed() {
+        assertTrue(windowDumpTimedOut(124, 1900, emptyList()))
+        assertTrue(windowDumpTimedOut(143, 2000, emptyList()))
+        assertFalse(windowDumpTimedOut(143, 1999, emptyList()))
+        assertFalse(windowDumpTimedOut(143, null, emptyList()))
+        assertFalse(windowDumpTimedOut(1, 2100, emptyList()))
+        assertTrue(windowDumpTimedOut(1, 1010, listOf("DUMP TIMEOUT")))
+    }
+
+    @Test fun failedProofPreservesTimeoutOnlyWhenFallbackCannotProveAWindow() {
+        var timeouts = 0
+        fun query(direct: List<String>?, fallback: List<String>?) =
+            carPlusProofDump({ true }, { direct }, { fallback }, { timeouts++ })
+        val partial = listOf("Window #1", "DUMP TIMEOUT")
+        assertEquals(listOf("new"), query(partial, listOf("new")))
+        assertNull(query(null, emptyList()))
+        assertEquals(0, timeouts)
+        assertNull(query(partial, null))
+        assertNull(query(null, partial))
+        assertNull(query(partial, partial))
+        assertEquals(3, timeouts)
     }
 
     @Test fun oversizedProofCanUseAFreshShellDumpButOnlyInsideTheSameDeadline() {

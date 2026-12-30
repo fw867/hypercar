@@ -20,6 +20,13 @@ import java.util.concurrent.TimeoutException
 internal fun projectionInputDisplay(id: Int, home: Int) =
     id > 0 && id != home && (home > 0 || home == DirectCarHome.OUTPUT_ID)
 
+/** A new source frame is evidence of output activity only. A stationary map may not draw. */
+internal fun projectionFrameAfter(sentAt: Long, sampledAt: Long, frameAt: Long?): String = when {
+    sampledAt < sentAt || frameAt == null || frameAt <= 0 || frameAt > sampledAt -> "unknown"
+    frameAt > sentAt -> "yes"
+    else -> "no"
+}
+
 /** A reply timeout is not proof that Android dropped the event. Only a rejected submission
  * (the worker never owned the event) permits the original synchronous dispatch. */
 internal fun sendProjectionUp(submit: () -> Boolean, await: () -> String, regular: () -> String): String {
@@ -33,7 +40,7 @@ internal fun sendProjectionUp(submit: () -> Boolean, await: () -> String, regula
 internal class ProjectionTouch(
     private val app: Context, private val owner: IBinder, private val id: Int,
     private val target: ProjectionInputTarget, private val mode: String, private val page: CarTouchPage.Stamp,
-    private val watch: MapInputWatch, private val live: () -> Boolean,
+    private val watch: MapInputWatch, private val lastFrame: () -> Long?, private val live: () -> Boolean,
 ) : IMapCardTouchAdmission.Stub() {
     private val home = CarUiCaster.currentDisplayId
     private val press = CarUiCaster.latestCarPress
@@ -42,6 +49,8 @@ internal class ProjectionTouch(
     private val role = if (media) "APP" else "MAP"
     private var downResult = "missing"
     private var downCost = 0L
+    private var downX = Float.NaN
+    private var downY = Float.NaN
     @Volatile private var finishResult: String? = null
 
     override fun isCurrent() = projectionInputDisplay(id, home) && home == CarUiCaster.currentDisplayId &&
@@ -98,17 +107,30 @@ internal class ProjectionTouch(
         if (action == MotionEvent.ACTION_DOWN) {
             downResult = status
             downCost = now - start
-            if (ok) return result
+            downX = event.x
+            downY = event.y
+            if (ok) {
+                // DOWN has already waited for InputDispatcher's result. Record it even if UP
+                // never reaches this display. Never replay or wait for an app to finish DOWN.
+                // Sample both sides of a screen transition without a power/lock Binder call
+                // in the DOWN path. The lifecycle entry carries the matching screen cycle.
+                if (watch.sampleDown(sequence, now)) {
+                    HyperCarRepo.log("$role-TOUCH: $mode display=$id home=$home cycle=${page.screenCycle} " +
+                        "seq=$sequence action=down wait=result down=$status downMs=$downCost")
+                }
+                return result
+            }
         }
         if (watch.logEdge(now, ok && status != "pending")) {
             HyperCarRepo.log("$role-TOUCH: $mode display=$id home=$home cycle=${page.screenCycle} seq=$sequence " +
                 "down=$downResult downMs=$downCost action=$action result=$status injectMs=${now - start}")
         }
-        if (status != "retired") inspect(ok && tap, ime, keyboard, status)
+        if (status != "retired") inspect(ok && tap, ime, keyboard, status, start)
         return if (ok) "OK" else result
     }
 
-    private fun inspect(tap: Boolean, ime: MapImeDiagnostics?, keyboard: (suspend () -> Unit)?, dispatch: String) {
+    private fun inspect(tap: Boolean, ime: MapImeDiagnostics?, keyboard: (suspend () -> Unit)?, dispatch: String,
+                        sentAt: Long) {
         scope.launch {
             if (!latest()) return@launch
             if (!app.mapInputLocked()) {
@@ -118,17 +140,22 @@ internal class ProjectionTouch(
             fun current() = isActive && latest() && app.mapInputLocked() && latest()
             delay(600)
             if (!current() || !watch.probe(sequence, SystemClock.uptimeMillis())) return@launch
-            val label = "$role-INPUT: locked ${target.map?.id ?: "app"} $mode display=$id home=$home seq=$sequence"
+            val label = "$role-INPUT: locked ${target.map?.id ?: "app"} $mode display=$id home=$home " +
+                "cycle=${page.screenCycle} seq=$sequence"
             suspend fun sample(): Pair<LockedMapInput, MapFocusDeadline>? {
+                val frameAt = lastFrame()
+                val sampledAt = SystemClock.uptimeMillis()
+                val frames = "frameAfterSend=${projectionFrameAfter(sentAt, sampledAt, frameAt)} observeMs=${sampledAt - sentAt}"
                 val result = ShizukuTools.exec(LockedMapInput.probe(id, target), 2_500, ::current)
                 val deadline = MapFocusDeadline(SystemClock.elapsedRealtime())
                 if (!current()) return null
+                val evidence = "down=$downResult dispatch=${finishResult ?: dispatch} $frames"
                 if (!result.ok) {
-                    HyperCarRepo.log("$label probeFailed=${result.code}")
+                    HyperCarRepo.log("$label $evidence probeFailed=${result.code}")
                     return null
                 }
                 val snapshot = LockedMapInput.parse(id, target, result.out)
-                HyperCarRepo.log("$label dispatch=${finishResult ?: dispatch} ${snapshot.summary}")
+                HyperCarRepo.log("$label $evidence ${snapshot.geometry(downX, downY)} ${snapshot.summary}")
                 return snapshot to deadline
             }
             val first = sample()?.first ?: return@launch

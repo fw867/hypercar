@@ -228,6 +228,54 @@ class LockedMapInputTest {
         assertFalse(projectionInputDisplay(496, 0))
     }
 
+    @Test fun lockedInputUsesOnlyTheCurrentVirtualDisplayAndDoesNotPrintTapCoordinates() {
+        val dump = focused.replace("mDisplayId=0 rootTasks=1", "mDisplayId=0 rootTasks=1\n  cur=1080x2400")
+            .replace("mDisplayId=428 rootTasks=1", "mDisplayId=428 rootTasks=1\n  init=1440x540 cur=1440x540")
+            .replace("mDisplayId=431 rootTasks=1", "mDisplayId=431 rootTasks=1\n  cur=600x540")
+        val target = ProjectionInputTarget.media("com.example.video")!!
+        val map = read(dump)
+        val media = LockedMapInput.parse(428, target, dump.replace(pkg, target.packageName))
+        for (snapshot in listOf(map, media)) {
+            assertEquals("geometry=1440x540 downInBounds=true", snapshot.geometry(1333.5f, 512.1f))
+            assertEquals("geometry=1440x540 downInBounds=false", snapshot.geometry(50f, 540f))
+            assertEquals("geometry=1440x540 downInBounds=false", snapshot.geometry(-1f, 0f))
+            assertEquals("geometry=unknown", snapshot.geometry(Float.NaN, 0f))
+        }
+        assertEquals("geometry=unknown", read(dump.replace("cur=1440x540", "")).geometry(20f, 20f))
+        assertEquals("geometry=unknown", read(dump.replace("#END", "")).geometry(20f, 20f))
+        assertEquals("geometry=unknown", read(dump.replace("cur=1440x540", "cur=1440x540 cur=1x2")).geometry(0f, 0f))
+    }
+
+    @Test fun pausedDispatcherAndResizedTargetsCannotTriggerFocusRecovery() {
+        fun withState(enabled: Boolean, frozen: Boolean, width: Int = 1440) = read(lost
+            .replace("mCurrentFocus=null", "cur=${width}x540\nmCurrentFocus=null")
+            .replace("#INPUT", "#INPUT\nDispatchEnabled: $enabled\nDispatchFrozen: $frozen"))
+        val active = withState(true, false)
+        assertEquals(123, active.confirmedTask(active))
+        assertFalse(withState(true, true).lostFocus)
+        assertFalse(withState(false, false).lostFocus)
+        assertNull(active.confirmedTask(withState(true, false, 900)))
+        assertTrue("dispatchFrozen=true" in withState(true, true).summary)
+        assertTrue("dispatchFrozen=unknown" in read(lost).summary)
+    }
+
+    @Test fun downSamplingCannotConsumeTheFinishProbeAndFrameEvidenceDoesNotInferAFreeze() {
+        val watch = MapInputWatch()
+        val first = watch.begin(4)
+        assertTrue(watch.sampleDown(first, 100))
+        assertTrue(watch.sampleUp(first, 105))
+        val next = watch.begin(4)
+        assertFalse(watch.sampleDown(next, 3099))
+        assertFalse(watch.sampleDown(first, 3100))
+        assertTrue(watch.sampleDown(next, 3100))
+        assertTrue(watch.sampleDown(watch.begin(5), 3101))
+        assertEquals("unknown", projectionFrameAfter(100, 700, null))
+        assertEquals("unknown", projectionFrameAfter(100, 700, -1))
+        assertEquals("unknown", projectionFrameAfter(100, 700, 701))
+        assertEquals("no", projectionFrameAfter(100, 700, 100))
+        assertEquals("yes", projectionFrameAfter(100, 700, 101))
+    }
+
     @Test fun completionSamplingIsBoundedAndNeverReplaysAnUncertainUp() {
         val watch = MapInputWatch()
         val seq = watch.begin(7)

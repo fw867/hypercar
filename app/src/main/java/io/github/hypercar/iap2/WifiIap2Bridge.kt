@@ -21,7 +21,8 @@ import java.util.concurrent.TimeUnit
 object WifiIap2Bridge {
     private data class VoiceHold(val workerId: Long, val engineToken: Long)
 
-    private var active: Worker? = null
+    @Volatile private var active: Worker? = null
+    internal fun hudStatus(owner: Long) = active?.takeIf { it.projectionOwner == owner }?.hudStatus
     private val voiceLock = Any()
     private var heldVoice: VoiceHold? = null
     @Volatile private var callContext: Context? = null
@@ -42,15 +43,19 @@ object WifiIap2Bridge {
         confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "",
         sendTransportIdentifier: Boolean = false,
         bluetoothReceiver: String? = null, bluetoothReceiverCurrent: () -> Boolean = { true },
-        projectionOwner: Long? = null) {
+        projectionOwner: Long? = null, bluetoothProofTime: () -> Long? = { null }) {
         active?.close()
         active = Worker(id, deviceId, deviceName, profileId, confirmedToyotaRoute, deviceUuidProfileId,
-            sendTransportIdentifier, bluetoothReceiver, bluetoothReceiverCurrent, projectionOwner).also { it.thread.start() }
+            sendTransportIdentifier, bluetoothReceiver, bluetoothReceiverCurrent, projectionOwner, bluetoothProofTime).also { it.thread.start() }
     }
 
     @Synchronized fun receive(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
         receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean = false, replyGeneration: Long = -1L): Boolean {
-        val worker = active?.takeIf { it.id == id && !it.closed } ?: return false
+        val worker = active?.takeIf { it.id == id } ?: return false
+        if (worker.closed || worker.tracingExpiredChallenge) {
+            worker.observeClosedIngress(bytes, receivedAtMillis, eventChannel, replyGeneration)
+            return false
+        }
         if (bytes.size > 65535 || worker.input.remainingCapacity() <= 1 ||
             !worker.input.offer(Input.Bytes(ticket, bytes, writtenSynAck, receivedAtMillis,
                 eventChannel, standalone, replyGeneration))) {
@@ -150,7 +155,7 @@ object WifiIap2Bridge {
 
     private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String,
         confirmedToyotaRoute: Boolean, deviceUuidProfileId: String, sendTransportIdentifier: Boolean, private val bluetoothReceiver: String?,
-        private val bluetoothReceiverCurrent: () -> Boolean, val projectionOwner: Long?) {
+        private val bluetoothReceiverCurrent: () -> Boolean, val projectionOwner: Long?, bluetoothProofTime: () -> Long?) {
         private val ccnc = profileId == HeadUnitProfiles.HYUNDAI_CCNC_ID
 
         fun publishCcncWheel(speed: Iap2WheelSpeed?) {
@@ -171,6 +176,10 @@ object WifiIap2Bridge {
         private val sampleClassicProfiles = profileId == "bmw_id85" && deviceUuidProfileId == "bmw_id85"
         private val bmwNavigationReplay = callControlEnabled || profileId == "bmw_id6" || profileId == "bmw_id9"
         val verifiedMfiKey get() = protocol.verifiedMfiKey
+        val hudStatus get() = protocol.hudStatus
+        val tracingExpiredChallenge get() = protocol.tracingExpiredChallenge
+        fun observeClosedIngress(bytes: ByteArray, arrival: Long, event: Boolean, generation: Long) =
+            protocol.observeClosedIngress(bytes, arrival, event, generation)
         private val protocol = WifiIap2Protocol(deviceId, { HyperCarRepo.log("WIFI-IAP#$id: $it") },
             navigationEnabled = { HyperCarRepo.hudNavigationAllowed },
             navigationCue = { io.github.hypercar.navigation.NavigationSources.snapshot() },
@@ -191,6 +200,7 @@ object WifiIap2Bridge {
             },
             profileId = profileId, onPeerSynAccepted = { RustCoreBridge.nativeWifiIap2PeerSyn(id) },
             deviceUuidProfileId = deviceUuidProfileId,
+            bluetoothProofTime = bluetoothProofTime,
             sendTransportIdentifier = sendTransportIdentifier,
             confirmedToyotaRoute = confirmedToyotaRoute,
             bluetoothReceiver = bluetoothReceiver,
@@ -335,6 +345,12 @@ object WifiIap2Bridge {
                     val previousGeneration = protocol.outputGeneration
                     refreshTransport()
                     for (event in batch) {
+                        if (closed) break
+                        if (protocol.failed) {
+                            if (!tracingExpiredChallenge) break
+                            if (event is Input.Bytes) retireExpiredInput(event)
+                            continue
+                        }
                         when (event) {
                             is Input.Bytes -> {
                                 refreshTransport()
@@ -348,7 +364,6 @@ object WifiIap2Bridge {
                             }
                             Input.ScreenSetupAccepted -> protocol.screenSetupAccepted()
                         }
-                        if (closed || protocol.failed) break
                     }
                     batch.clear()
                     if (closed || protocol.failed) break
@@ -441,7 +456,14 @@ object WifiIap2Bridge {
                 pbapSampling?.cancel()
                 protocol.observeTransportBarrier()
                 protocol.revokeDestinationTransport()
-                closed = true
+                if (tracingExpiredChallenge) {
+                    // Pair with receive(). A callback admitted during expiry can still own a native ticket.
+                    synchronized(WifiIap2Bridge) { closed = true }
+                    while (true) {
+                        val event = input.poll() ?: break
+                        if (event is Input.Bytes) retireExpiredInput(event)
+                    }
+                } else closed = true
                 RustCoreBridge.nativeMarkWifiIap2Ready(id, protocol.outputGeneration, false)
                 protocol.end()
                 clearVehicle(this)
@@ -451,6 +473,11 @@ object WifiIap2Bridge {
                 input.clear()
             }
         }, "wifi-iap2-$id").apply { isDaemon = true }
+
+        private fun retireExpiredInput(event: Input.Bytes) {
+            observeClosedIngress(event.data, event.receivedAtMillis, event.eventChannel, event.replyGeneration)
+            RustCoreBridge.nativeFinishWifiIap2Ingress(id, event.ticket)
+        }
 
         fun close() {
             protocol.revokeDestinationTransport()
