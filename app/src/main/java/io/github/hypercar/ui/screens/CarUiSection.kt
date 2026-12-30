@@ -163,13 +163,14 @@ internal fun CarUiSection() {
             )
             val crop = CarUiSettings.videoBottomCrop
             var cropDraft by remember(crop) { mutableStateOf(crop.toFloat()) }
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                Text(stringResource(R.string.car_video_crop, cropDraft.toInt()))
+            Column(Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.car_video_crop, cropDraft.toInt()),
+                    style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                 androidx.compose.material3.Slider(value = cropDraft, valueRange = 0f..25f, steps = 24,
                     onValueChange = { cropDraft = kotlin.math.round(it) },
                     onValueChangeFinished = { CarUiSettings.updateVideoBottomCrop(cropDraft.toInt()) })
                 Text(stringResource(R.string.car_video_crop_hint),
-                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+                    style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             }
             val audio = CarUiSettings.videoAudio
             var confirmAudio by rememberSaveable { mutableStateOf(false) }

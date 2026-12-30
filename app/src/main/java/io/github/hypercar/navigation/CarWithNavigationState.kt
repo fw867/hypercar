@@ -313,7 +313,15 @@ internal class CarWithNavigationState {
                     "window=verified route=$linkHudRoute lanes=${cue.lanes.size}")
             }
             if (lastCarPlusGap != null) {
-                log("HUD-LINK: Car+ fallback=resumed after=$lastCarPlusGap epoch=${proof.linkEpoch}")
+                val received = sample?.lanesAt
+                val laneState = when {
+                    cue.lanes.isNotEmpty() -> "current"
+                    received == null -> "missing"
+                    received <= linkAfter -> "before_window"
+                    else -> "not_current"
+                }
+                log("HUD-LINK: Car+ fallback=resumed after=$lastCarPlusGap epoch=${proof.linkEpoch} " +
+                    "laneState=$laneState lanes=${cue.lanes.size}")
                 lastCarPlusGap = null
             }
         }
@@ -447,6 +455,16 @@ internal class CarWithNavigationState {
             link.epoch > previousEpoch && routeStartedAt - link.startedAt in 0..CAR_PLUS_EARLY_MS &&
             link.guidanceAt > routeStartedAt && sourceAt >= routeStartedAt
         val continuing = sameLink && joinedCarRoute == routeGeneration
+        // The gateway can keep replaying the old destination after Link has
+        // disproved it. Removing totals alone still leaves the instrument arrow.
+        if (matcher === trip && cue?.maneuver == NavigationTurn.DESTINATION.wireType &&
+            joinedCarRoute == routeGeneration && joinedAt >= sourceAt && link != null &&
+            link.guidanceAt > sourceAt && now - link.guidanceAt in 0..LINK_GUIDANCE_MAX_AGE_MS &&
+            (link.epoch != joinedLinkEpoch || link.cue.maneuver != cue.maneuver)) {
+            matcher.clear()
+            return cue.copy(maneuver = null, instruction = "", generatedTurnLabel = null, distanceMeters = null,
+                nextRoad = "", lanes = emptyList(), upcomingManeuver = null, hudSignal = null)
+        }
         if (cue == null || link == null || replaySampledAt != null ||
             !continuing && crossing == null && !rerouted && (link.startedAt <= lastCarStopAt || sameLink) ||
             afterSourceReset && link.guidanceAt <= routeStartedAt ||

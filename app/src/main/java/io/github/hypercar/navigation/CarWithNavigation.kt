@@ -97,6 +97,10 @@ internal object CarWithNavigation {
         if (carPlus) it.ticket.source.boundCarPlusAmap else it.ticket.source.boundXiaomiAmap
     }?.hudGeneration
 
+    private fun currentHudProof(binding: CarWithInstrumentMap.Binding?, sample: CarPlusLinkTrip?, carPlus: Boolean) =
+        (binding == null || CarWithInstrumentMap.isCurrentForHud(binding)) &&
+            (!carPlus || sample != null && AmapLinkNavigation.isCurrentCarPlusTrip(sample, SystemClock.elapsedRealtime()))
+
     fun snapshot(forHud: Boolean = false): NavigationCue? {
         if (!HyperCarRepo.carWithHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
@@ -123,7 +127,7 @@ internal object CarWithNavigation {
             state.gatewaySnapshot(now)
         } else if (projectedHud) {
             return state.projectedHudSnapshot(now, sample, binding.amapWindow(carPlus), continuity, carPlus,
-                current = { binding == null || CarWithInstrumentMap.isCurrentForHud(binding) }) {
+                current = { currentHudProof(binding, sample, carPlus) }) {
                 HyperCarRepo.log(it)
             }
         } else if (forHud && HyperCarRepo.systemCarLifeBmwHudTripAllowed) {
@@ -146,7 +150,7 @@ internal object CarWithNavigation {
         val sample = if (carPlus) AmapLinkNavigation.carPlusTrip(now) else AmapLinkNavigation.systemHudTrip(now)
         val binding = hudBinding(sample)
         return state.projectedHudOwner(now, sample, binding.amapWindow(carPlus), carPlus,
-            current = { binding == null || CarWithInstrumentMap.isCurrentForHud(binding) }) {
+            current = { currentHudProof(binding, sample, carPlus) }) {
             HyperCarRepo.log(it)
         }
     }

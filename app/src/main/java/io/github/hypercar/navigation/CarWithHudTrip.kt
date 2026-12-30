@@ -63,6 +63,14 @@ internal class CarWithHudTrip(private val systemHud: Boolean = false) {
             return source
         }
 
+        // A stale gateway destination must not borrow the new trip from a
+        // coincident distance/road or from continuity across the last turn.
+        if (carPlus && source.maneuver == NavigationTurn.DESTINATION.wireType &&
+            (!canMatchJunction || link.maneuver != source.maneuver || remaining != linkDistance)) {
+            clear()
+            result = "destination_unconfirmed"
+            return source
+        }
         val previous = matched
         val sameRoute = previous != null && previous.source.routeGeneration == sourceRoute &&
             previous.linkRoute == linkRoute && previous.binding == linkBinding

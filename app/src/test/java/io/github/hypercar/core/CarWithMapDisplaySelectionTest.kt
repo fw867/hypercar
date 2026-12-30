@@ -408,12 +408,17 @@ class CarWithMapDisplaySelectionTest {
         assertEquals(bound, colorOsSelect(map = colorOsUcar(0) + "\n" + colorOsUcar(10248)))
         assertNull(colorOsSelect(map = colorOsUcar(0)))
         assertNull(colorOsSelect(map = colorOsUcar(10247) + "\n" + colorOsUcar(10248)))
-        for (car in listOf("", colorOsCarWindow.replace("10248", "0"), colorOsCarWindow.replace("10248", "10247"),
-            colorOsCarWindow.replace("10124", "10125"), colorOsCarWindow.replace("u0 ", "u1 "),
-            colorOsCarWindow.replace("com.oplus.ocar", "com.oplus.ocar.other"))) {
+        val absent = "no_same_display_carplus_window"
+        for ((car, expected) in listOf(
+            "" to absent,
+            colorOsCarWindow.replace("10248", "0") to absent,
+            colorOsCarWindow.replace("10248", "10247") to "carplus_host_other_display",
+            colorOsCarWindow.replace("10124", "10125") to "carplus_host_identity_mismatch",
+            colorOsCarWindow.replace("u0 ", "u1 ") to absent,
+            colorOsCarWindow.replace("com.oplus.ocar", "com.oplus.ocar.other") to "carplus_host_identity_mismatch")) {
             var reason = ""
             assertNull(colorOsSelect(car = car) { reason = it })
-            assertEquals("no_same_display_carplus_window", reason)
+            assertEquals(expected, reason)
         }
         val ucar = colorOsUcar(10248)
         for (map in listOf(ucar.replace("10314", "10124"), ucar.replace("package=com.autonavi.minimap", "package=other"),

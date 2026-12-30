@@ -24,6 +24,158 @@ class CarPlusLinkOnlyTest {
     private fun plan(length: Int) = JSONObject("""{"highlightRoute":1,"info":{"1":{"segmentInfo":[
         {"iconType":3,"length":600},{"iconType":3,"length":400},{"iconType":3,"length":$length}]}}}""")
 
+    @Test fun destinationIsARealTurnUntilTheRouteEndsAndUnknownIconsStayUnmapped() {
+        val events = mutableListOf<String>()
+        val source = AmapLinkNavigationState(carPlusLog = { events.add(it) }) { 2_000_000L }
+        val id = source.begin()
+        fun read(at: Long) = car.projectedHudSnapshot(at, source.carPlusTrip(at), window, carPlus = true)
+        assertTrue(source.accept(id, 4, right, 1000, carPlus = true))
+        assertTrue(source.accept(id, 14, lanes, 1010, carPlus = true))
+        assertEquals(2, requireNotNull(read(1020)).lanes.size)
+        val finalLeg = right.put("curSegIdx", 3).put("curManeuverID", 15).put("segmentRemainDist", 219)
+            .put("routeRemainDist", 219).put("nextRouteName", "")
+        assertTrue(source.accept(id, 4, finalLeg, 1200, carPlus = true))
+        val flag = requireNotNull(read(1210))
+        assertEquals(NavigationTurn.DESTINATION.wireType, flag.maneuver)
+        assertEquals(219L, flag.distanceMeters)
+        assertTrue(flag.lanes.isEmpty())
+        assertFalse(source.accept(id, 14, lanes, 1220, carPlus = true))
+        assertTrue(requireNotNull(read(1230)).lanes.isEmpty())
+        assertTrue(source.accept(id, 4, finalLeg.put("curManeuverID", 999), 1300, carPlus = true))
+        assertNull(source.snapshot(1310)?.maneuver)
+        assertTrue(events.any { "rawManeuver=15 mapped=12" in it })
+        assertTrue(events.any { "rawManeuver=999 mapped=null" in it })
+        assertTrue(events.any { "lanes=2 back/front=3/-,3/3" in it })
+        assertFalse(events.any { "测试路" in it })
+    }
+
+    @Test fun directionOnlyIntermediateAndContradictoryPlansDoNotRaiseDestinationFlag() {
+        assertTrue(amap.accept(binding, 4, right, 1000, carPlus = true))
+        assertTrue(amap.accept(binding, 5, JSONObject().put("maneuverID", 15), 1010, carPlus = true))
+        assertNull(amap.snapshot(1010)?.maneuver)
+        val flag = right.put("curManeuverID", 15)
+        assertTrue(amap.accept(binding, 4, flag, 1020, carPlus = true))
+        assertNull(amap.snapshot(1020)?.maneuver)
+        assertTrue(amap.accept(binding, 2, plan(600), 1030, carPlus = true))
+        flag.put("routeRemainDist", 286)
+        assertTrue(amap.accept(binding, 4, flag, 1040, carPlus = true))
+        assertNull(amap.snapshot(1040)?.maneuver)
+        val finalPlan = plan(600)
+        finalPlan.getJSONObject("info").getJSONObject("1").getJSONArray("segmentInfo")
+            .getJSONObject(2).put("iconType", 15)
+        assertTrue(amap.accept(binding, 2, finalPlan, 1050, carPlus = true))
+        assertTrue(amap.accept(binding, 4, flag, 1060, carPlus = true))
+        assertEquals(NavigationTurn.DESTINATION.wireType, hud(1060)?.maneuver)
+        assertTrue(amap.accept(binding, 100, null, 1070, carPlus = true))
+        assertNull(hud(1070))
+    }
+
+    @Test fun aPartialDestinationWithdrawsTheFlagAndCannotBorrowThePreviousTrip() {
+        val flag = right.put("curManeuverID", 15).put("routeRemainDist", 286)
+        assertTrue(amap.accept(binding, 4, flag, 1000, carPlus = true))
+        val old = requireNotNull(link(1000))
+        assertEquals(NavigationTurn.DESTINATION.wireType, hud(1000)?.maneuver)
+        flag.remove("segmentRemainDist")
+        assertTrue(amap.accept(binding, 4, flag, 1100, carPlus = true))
+        assertFalse(amap.isCurrentCarPlusTrip(old, 1100))
+        assertNull(amap.snapshot(1100)?.maneuver)
+        assertNull(hud(1100))
+        assertTrue(amap.accept(binding, 4, flag.put("segmentRemainDist", 286), 1200, carPlus = true))
+        assertEquals(NavigationTurn.DESTINATION.wireType, hud(1200)?.maneuver)
+    }
+
+    @Test fun gatewayDestinationCannotReuseContradictoryLinkTotalsWithMatchingRoadAndDistance() {
+        val native = requireNotNull(CarWithCueMapper.map(2, 24, 286, "测试路"))
+        assertTrue(car.update(token, native, 900))
+        val flag = right.put("curManeuverID", 15).put("routeRemainDist", 286)
+        assertTrue(amap.accept(binding, 4, flag, 1000, carPlus = true))
+        assertEquals(286L, hud(1000)?.remainingDistanceMeters)
+        assertTrue(amap.accept(binding, 4, flag.put("routeRemainDist", 3200), 1100, carPlus = true))
+        val withdrawn = requireNotNull(hud(1100))
+        assertNull(withdrawn.remainingDistanceMeters)
+        assertNull(withdrawn.maneuver)
+        assertNull(car.carPlusSnapshot(1101, link(1101), true, window)?.maneuver)
+        assertTrue(car.update(token, native, 1200))
+        assertTrue(amap.accept(binding, 4, flag.put("routeRemainDist", 286), 1210, carPlus = true))
+        assertEquals(NavigationTurn.DESTINATION.wireType, hud(1210)?.maneuver)
+        assertEquals(286L, hud(1210)?.remainingDistanceMeters)
+    }
+
+    @Test fun latePlanCanWithdrawAFlagBeforeTheNextGuidanceSample() {
+        val flag = right.put("curManeuverID", 15).put("routeRemainDist", 286)
+        assertTrue(amap.accept(binding, 4, flag, 1000, carPlus = true))
+        val sample = requireNotNull(link(1000))
+        assertEquals(NavigationTurn.DESTINATION.wireType, hud(1000)?.maneuver)
+        assertTrue(amap.accept(binding, 2, plan(600), 1010, carPlus = true))
+        assertFalse(amap.isCurrentCarPlusTrip(sample, 1010))
+        assertNull(amap.snapshot(1010))
+        assertNull(hud(1010))
+        assertTrue(amap.accept(binding, 4, flag.put("curManeuverID", 3), 1020, carPlus = true))
+        assertEquals(NavigationTurn.RIGHT.wireType, hud(1020)?.maneuver)
+    }
+
+    @Test fun firstTurnCanOnlyInheritAnonymousLanesFromTheSameCallback() {
+        for (order in listOf(2L, 3L)) {
+            val id = amap.begin()
+            assertTrue(amap.accept(id, 2, plan(600), 900, carPlus = true, order = 1))
+            assertTrue(amap.accept(id, 14, lanes, 1000, carPlus = true, order = 2))
+            assertTrue(amap.accept(id, 4, right, 1000, carPlus = true, order = order))
+            assertEquals(if (order == 2L) 2 else 0, requireNotNull(link(1000)).cue.lanes.size)
+        }
+    }
+
+    @Test fun fragmentsOverlappingTheFirstReplannedTurnCannotRestoreOldLanesOrFlag() {
+        fun post(type: Int, data: JSONObject?, start: Long, end: Long = start) =
+            amap.accept(binding, type, data, 1000 + end, carPlus = true,
+                receivedAt = 1000 + start, order = start, completedOrder = end)
+        assertTrue(post(2, plan(600), 1))
+        // Cold start has no previous route. Lanes delivered while the first
+        // guidance is assembling still belong to that first junction.
+        assertTrue(post(4, right, 2, 4))
+        assertTrue(post(14, lanes, 3, 5))
+        val prior = requireNotNull(hud(1005))
+        assertEquals(2, prior.lanes.size)
+        assertTrue(post(2, plan(700), 6))
+        assertNull(hud(1006))
+        assertTrue(post(4, right, 7, 11))
+        assertFalse(post(14, lanes, 8, 12))
+        assertFalse(post(5, JSONObject().put("maneuverID", 15), 9, 13))
+        val oldFlag = JSONObject(right.toString()).put("curManeuverID", 15).put("routeRemainDist", 286)
+        assertFalse(post(4, oldFlag, 10, 14))
+        val live = requireNotNull(hud(1014))
+        assertNotEquals(prior.routeGeneration, live.routeGeneration)
+        assertEquals(prior.maneuver, live.maneuver)
+        assertTrue(live.lanes.isEmpty())
+        assertTrue(post(14, lanes, 15))
+        assertEquals(2, requireNotNull(hud(1015)).lanes.size)
+        assertTrue(post(2, plan(800), 16))
+        assertTrue(post(4, right, 17, 20))
+        assertTrue(post(14, lanes, 17, 20))
+        assertEquals(2, requireNotNull(hud(1020)).lanes.size)
+        assertTrue(post(100, null, 18, 21))
+        assertNull(hud(1021))
+    }
+
+    @Test fun linkChangesDuringWindowProofInvalidateOldLanesEvenWithIdenticalTurn() {
+        assertTrue(amap.accept(binding, 2, plan(600), 900, carPlus = true))
+        assertTrue(amap.accept(binding, 4, right, 1000, carPlus = true))
+        assertTrue(amap.accept(binding, 14, lanes, 1010, carPlus = true))
+        val old = requireNotNull(link(1020))
+        assertTrue(amap.isCurrentCarPlusTrip(old, 1020))
+        assertNull(car.projectedHudSnapshot(1020, old, window, carPlus = true, current = {
+            assertTrue(amap.accept(binding, 2, plan(700), 1021, carPlus = true))
+            assertTrue(amap.accept(binding, 4, right, 1022, carPlus = true))
+            amap.isCurrentCarPlusTrip(old, 1022)
+        }))
+        assertTrue(requireNotNull(hud(1023)).lanes.isEmpty())
+        assertTrue(amap.accept(binding, 14, lanes, 1030, carPlus = true))
+        val fresh = requireNotNull(link(1030))
+        assertTrue(amap.isCurrentCarPlusTrip(fresh, 1030))
+        assertTrue(amap.accept(binding, 14, JSONObject().put("laneCount", 0), 1030, carPlus = true))
+        assertFalse(amap.isCurrentCarPlusTrip(fresh, 1030))
+        assertTrue(requireNotNull(hud(1031)).lanes.isEmpty())
+    }
+
     @Test fun replanReportsWithdrawalRejectedTurnAndRecoveryWithoutRouteText() {
         val events = mutableListOf<String>()
         val source = AmapLinkNavigationState(carPlusLog = { events.add(it) }) { 2_000_000L }
@@ -72,6 +224,7 @@ class CarPlusLinkOnlyTest {
         fun read(now: Long, verified: Boolean) = car.projectedHudSnapshot(now, link(now), window,
             carPlus = true, current = { verified }) { events.add(it) }
         assertTrue(amap.accept(binding, 4, right, 1000, carPlus = true))
+        assertTrue(amap.accept(binding, 14, lanes, 1005, carPlus = true))
         assertNotNull(read(1010, true))
         car.observeMap(MapProvider.AMAP.packageName, 1100, ++window)
         assertNull(read(1110, true))
@@ -82,6 +235,9 @@ class CarPlusLinkOnlyTest {
         assertNotNull(read(1230, true))
         assertNotNull(read(1240, true))
         assertEquals(1, events.count { "fallback=resumed after=before_window" in it })
+        assertTrue(events.any { "laneState=before_window lanes=0" in it })
+        assertTrue(amap.accept(binding, 14, lanes, 1300, carPlus = true))
+        assertEquals(2, requireNotNull(read(1310, true)).lanes.size)
     }
 
     @Test fun repeatedGatewayStartAfterSamePathReplanWaitsForFreshTurnAndLanes() {

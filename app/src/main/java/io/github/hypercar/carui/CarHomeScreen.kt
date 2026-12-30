@@ -2099,18 +2099,51 @@ internal data class MediaProjectionSelection(val launch: MediaProjectionLaunch, 
 
 private class MediaProjectionTextureView(
     context: android.content.Context,
-    projection: MediaCardProjection,
+    private val projection: MediaCardProjection,
     musicCardDensity: Float?,
     onFrame: (android.graphics.SurfaceTexture?) -> Unit,
 ) : android.view.TextureView(context) {
     private val binding = projection.bindView()
     val pane = MediaPaneVisibility()
-    var appliedViewport: MediaCardProjection.WindowViewport? = null
+    private var viewport: MediaCardProjection.WindowViewport? = null
+    private var mapping: MediaCardProjection.WindowMapping? = null
+
+    fun updateViewport(window: MediaCardProjection.WindowViewport?, interactive: Boolean) {
+        val texture = surfaceTexture?.takeIf(binding::owns)
+        val live = texture?.let { projection.readyViewport(it, window) }
+        val enable = interactive && live != null
+        if (isEnabled && !enable && texture != null) projection.cancelTouch()
+        isEnabled = enable
+        if (live === viewport) return
+        viewport = live
+        applyMapping()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        applyMapping()
+    }
+
+    private fun applyMapping() {
+        val next = viewport?.mapping(width, height)
+        if (isEnabled && next == null && mapping != null && surfaceTexture?.let(binding::owns) == true) {
+            projection.cancelTouch()
+        }
+        val transform = android.graphics.Matrix()
+        if (next != null) {
+            transform.setScale(next.scaleX, next.scaleY)
+            transform.postTranslate(next.offsetX, next.offsetY)
+        }
+        clipBounds = next?.target?.let { android.graphics.Rect(it.left, it.top, it.right, it.bottom) }
+        setTransform(transform)
+        mapping = next
+    }
 
     init {
         setOnTouchListener { _, event ->
-            surfaceTexture?.takeIf(binding::owns)?.let {
-                projection.touch(it, event, width, height, appliedViewport)
+            val applied = mapping
+            if (applied != null) surfaceTexture?.takeIf(binding::owns)?.let {
+                projection.touch(it, event, applied)
             }
             true
         }
@@ -2149,7 +2182,8 @@ private class MediaProjectionTextureView(
     fun release() {
         pane.show(false)
         binding.release()
-        appliedViewport = null
+        viewport = null
+        mapping = null
         setOnTouchListener(null)
         // Texture destruction still has to hand the old buffer over after Compose releases the view.
     }
@@ -2192,26 +2226,7 @@ private fun ProjectedMediaPanel(
             update = {
                 it.pane.show(visiblePane)
                 val interactiveNow = allowInput && readyWindow != null && error == null
-                if (it.isEnabled && !interactiveNow) projection.cancelTouch()
-                it.isEnabled = interactiveNow
-                val window = readyWindow
-                val region = window?.visibleRegion
-                val transform = android.graphics.Matrix()
-                if (window != null && it.width > 0 && it.height > 0) {
-                    val fitted = window.fitRegion(it.width, it.height)
-                    val sourceWidth = region?.width ?: window.size.width
-                    val sourceHeight = region?.height ?: window.size.height
-                    val drawWidth = fitted?.width ?: it.width
-                    val drawHeight = fitted?.height ?: it.height
-                    val sx = drawWidth.toFloat() / sourceWidth
-                    val sy = drawHeight.toFloat() / sourceHeight
-                    transform.setScale(sx * window.size.width / it.width, sy * window.size.height / it.height)
-                    transform.postTranslate((fitted?.left ?: 0) - sx * (region?.left ?: 0),
-                        (fitted?.top ?: 0) - sy * (region?.top ?: 0))
-                    it.clipBounds = fitted?.let { bounds -> android.graphics.Rect(bounds.left, bounds.top, bounds.right, bounds.bottom) }
-                } else it.clipBounds = null
-                it.setTransform(transform)
-                it.appliedViewport = window
+                it.updateViewport(readyWindow, interactiveNow)
             },
             onRelease = MediaProjectionTextureView::release,
         )

@@ -10674,12 +10674,10 @@ object HyperCarRepo {
         carWithEntries.monitorHonor(diagnosticId) {
             scope.launch {
                 launch {
-                    try {
-                        HonorStartupDiagnostics.observe(context, diagnosticId, _snapshots, ::current, ::log)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
+                    guardHonorStartup({ error ->
                         if (current()) log("CARLIFE-HONOR: attempt=$diagnosticId startup=unknown reason=${error.javaClass.simpleName}")
+                    }) {
+                        HonorStartupDiagnostics.observe(context, diagnosticId, _snapshots, ::current, ::log)
                     }
                 }
                 try {

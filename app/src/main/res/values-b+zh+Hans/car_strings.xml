@@ -80,7 +80,7 @@
     <string name="car_screenshot">保存车机画面到相册</string>
     <string name="car_screenshot_saved">车机截图已保存到 Pictures/HyperCar</string>
     <string name="car_screenshot_failed">截图失败，请在车机显示自绘界面时重试，并检查手机存储空间。</string>
-    <string name="car_video_crop_hint">用于遮去虚拟屏手势条。重新打开投屏应用后生效，可能裁掉底部按钮。设为 0 恢复完整画面。</string>
+    <string name="car_video_crop_hint">从底部裁掉手势条，再纵向铺满原画面。建议从小比例开始，以免画面拉伸或裁掉按钮。重新打开投屏应用后生效，设为 0 恢复完整画面。</string>
     <string name="car_video_audio">行车时继续播放视频音频</string>
     <string name="car_video_audio_hint">车机限制视频时，隐藏已打开的短视频，仅保留声音。限制解除后自动恢复画面。</string>
     <string name="car_video_audio_disclaimer">行车安全免责声明</string>

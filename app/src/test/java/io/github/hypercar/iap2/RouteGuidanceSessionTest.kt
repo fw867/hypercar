@@ -414,13 +414,15 @@ class RouteGuidanceSessionTest {
     }
 
     @Test fun documentedUTurnLanesAreSentWithoutAFalseJunctionAngle() {
-        val session = RouteGuidanceSession {}
+        val events = mutableListOf<String>()
+        val session = RouteGuidanceSession { events.add(it) }
         session.declareReceiveSupport(true, laneGuidanceSupported = true)
         session.handle(start(42))
         val complete = cue.copy(estimatedArrivalEpochSeconds = 2_000_000, remainingDistanceMeters = 3200,
             lanes = listOf(NavigationLane(5, true, 5), NavigationLane(8, false)))
         val packets = session.updates(0, true, complete)
         assertEquals(listOf(0x5204, 0x5202, 0x5201), packets.map { it.messageId })
+        assertTrue(events.any { "lane5201[component=42 enabled=true index=0]" in it })
         val lanes = Iap2Csm.parseParams(packets[0].body).filter { it.id == 2 }
         assertArrayEquals(byteArrayOf(0xff.toByte(), 0x4c), Iap2Csm.parseParams(lanes[0].value).single { it.id == 2 }.value)
         assertArrayEquals(byteArrayOf(0, 0xb4.toByte()), Iap2Csm.parseParams(lanes[1].value).single { it.id == 2 }.value)

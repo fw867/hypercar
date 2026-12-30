@@ -4,11 +4,29 @@ import io.github.hypercar.core.LinkState
 import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.shizuku.ExecResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
 class HonorStartupDiagnosticsTest {
+    @Test fun initializerAndSubsequentLinkageFailuresStayLocalButCancellationPropagates() = runTest {
+        val failures = mutableListOf<Throwable>()
+        val first = ExceptionInInitializerError("pattern")
+        val retry = NoClassDefFoundError("observer")
+        for (failure in listOf(first, retry)) {
+            guardHonorStartup({ failures.add(it) }) { throw failure }
+        }
+        assertEquals(listOf(first, retry), failures)
+        val cancelled = CancellationException("retired")
+        try {
+            guardHonorStartup({ fail("unexpected report") }) { throw cancelled }
+            fail("cancellation swallowed")
+        } catch (error: CancellationException) {
+            assertSame(cancelled, error)
+        }
+    }
+
     private val probe = HonorStartupDiagnostics
     private val engine = HonorCarLifeShortcut.ENGINE
     private val host = honorCarLifePage.packageName
@@ -29,6 +47,13 @@ class HonorStartupDiagnosticsTest {
     """.trimIndent()
     private fun parse(text: String) = probe.parse(ExecResult(0, text, ""), 10123, 10444)
 
+    @Test fun opaqueWindowNeedsItsLiteralClosingBrace() {
+        val opaque = "mObscuringWindow=Window{ab u0 $host/.SplashActivity}"
+        assertNotNull(parse(splash))
+        assertNull(parse(splash.replace(opaque, opaque.dropLast(1))))
+        assertNull(parse(splash.replace(opaque, opaque + " extra")))
+    }
+
     @Test fun onlyExplicitStartupOnTheEngineDisplayCounts() {
         assertNotNull(parse(splash))
         assertNotNull(parse(splash.replace("$host/.SplashActivity}", "Splash Screen $host}")
@@ -44,6 +69,9 @@ class HonorStartupDiagnosticsTest {
             splash.replace("Transition=false", "Transition=true"),
             splash.replace("mHasContent=true", "mHasContent=false\nmHasContent=true"),
             splash.replace("mFocusedApp=ActivityRecord", "mFocusedApp=UnrelatedRecord"),
+            splash.replace("t107}", "t107"),
+            splash.replace("t107}", "t107} extra"),
+            splash.replace("cd u0", "cd u10"),
             splash.replace("$host/.SplashActivity", "$host/com.autonavi.minimap.SplashActivity"),
             splash.replace("mCurrentFocus=Window{ab u0 $host/.SplashActivity}", "mCurrentFocus=Window{be u0 com.autonavi.minimap/.Map}"),
             splash + "\nDUMP TIMEOUT", splash + "\n" + splash.substringAfter("before 10123 223").substringBefore("Display:"),
@@ -69,7 +97,7 @@ class HonorStartupDiagnosticsTest {
             videoChannelReady = true, screenOwned = true, writtenFrames = 1))
 
     @Test fun requireSameWindowAndSocketThroughFinalReadEvenIfVideoIsStill() = runTest {
-        for (change in listOf("none", "display", "map", "socket", "window", "screen", "grant", "round", "link")) {
+        for (change in listOf("none", "display", "map", "socket", "window", "activity", "screen", "grant", "round", "link")) {
             var snapshot = connected
             var ticket = 7L
             var current = true
@@ -91,6 +119,7 @@ class HonorStartupDiagnosticsTest {
                         "map" -> splash.replace("SplashActivity", "MapActivity")
                         "socket" -> splash.replace("223", "224")
                         "window" -> splash.replace("{ab ", "{bc ")
+                        "activity" -> splash.replace("{cd ", "{ef ")
                         else -> splash
                     })
                 }

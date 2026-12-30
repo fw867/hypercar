@@ -394,7 +394,10 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
     }
     var focusedToken: String? = null
     var mapVerified = !anonymous
-    var hostFailure = "no_same_display_carplus_window"
+    var hostFailure: String? = null
+    var hostElsewhere = false
+    var hostIdentityMismatch = false
+    val hostPackage = CarWithSourceProvider.Oppo.packageName
     val hosts = mutableSetOf<String>()
     val headers = windows.indices.filter { windows[it].trimStart().startsWith("Window #") }
     for ((index, start) in headers.withIndex()) {
@@ -403,8 +406,15 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
         val fields = windows.subList(start + 1, headers.getOrElse(index + 1) { windows.size })
         val display = fields.firstOrNull { "mDisplayId=" in it }
             ?.let { windowDisplayId.find(it)?.groupValues?.get(1)?.toIntOrNull() }
-        if (display != source.id) continue
+        // A host on another display is diagnostic evidence only. Don't inspect
+        // unrelated phone windows or issue another window dump on this path.
+        if (display != source.id && (display == null || display <= 0 || hostPackage !in windows[start])) continue
         val owner = fields.firstOrNull { "mOwnerUid=" in it }?.let { windowOwner.find(it)?.groupValues } ?: continue
+        val hostMatches = owner[2] == hostPackage && owner[1].toIntOrNull() == carUid
+        if (display != source.id) {
+            if (hostMatches) hostElsewhere = true
+            continue
+        }
         val focused = focus != null && windows[start].trimEnd().endsWith(" $focus:")
         if (identity[1] == map.token) {
             if (anonymous && owner[2] == "com.autonavi.minimap" && owner[1].toIntOrNull() == mapUid) {
@@ -413,7 +423,10 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
             }
             continue
         }
-        if (owner[2] != CarWithSourceProvider.Oppo.packageName || owner[1].toIntOrNull() != carUid) continue
+        if (!hostMatches) {
+            if (owner[2] == hostPackage || owner[1].toIntOrNull() == carUid) hostIdentityMismatch = true
+            continue
+        }
         // #609: distinguish a hidden host from a missing host without a second dump.
         val failure = when {
             fields.none { it.trimStart().startsWith("mHasSurface=true isReadyForDisplay()=true") } -> "carplus_surface_unready"
@@ -430,7 +443,11 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
         if (focused) focusedToken = identity[1]
     }
     if (!mapVerified) return denied("unverified_amap_owner")
-    if (hosts.isEmpty()) return denied(hostFailure)
+    if (hosts.isEmpty()) return denied(hostFailure ?: when {
+        hostIdentityMismatch -> "carplus_host_identity_mismatch"
+        hostElsewhere -> "carplus_host_other_display"
+        else -> "no_same_display_carplus_window"
+    })
     if (!anonymous) return source to map
 
     // The two dumps can straddle a card/fullscreen transition. For an unfocused

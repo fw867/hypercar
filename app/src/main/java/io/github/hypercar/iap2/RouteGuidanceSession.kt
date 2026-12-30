@@ -435,6 +435,7 @@ internal class RouteGuidanceSession(
         val routeVersion = guidanceVersion
         val route = guidance
         val source = laneSource
+        var laneStatus = ""
         for ((component, subscription) in subscribers) {
             val hasManeuver = sourceHasManeuver && acceptsManeuver(component)
             val preview = sampledPreview.takeIf { hasManeuver && acceptsPreview(component) }
@@ -659,6 +660,9 @@ internal class RouteGuidanceSession(
                 if (laneGroups != null) fields += Iap2Csm.u16(0x10, 0)
                 fields += Iap2Csm.u16(0x11, if (laneGroups != null) 1 else 0)
                 fields += Iap2Csm.u8(0x12, if (laneGroups != null) 1 else 0)
+                if (laneStatus.length < 256) {
+                    laneStatus += " lane5201[component=$component enabled=${laneGroups != null} index=${if (laneGroups != null) "0" else "-"}]"
+                }
             }
             if (subscription.source) fields += Iap2Csm.string(0x13, current?.sourceName ?: "HyperCar")
             if (subscription.support) fields += Iap2Csm.u8(0x14, if (enabled) 1 else 0)
@@ -721,7 +725,7 @@ internal class RouteGuidanceSession(
             " segment_m=${sampledTrip.segment} route_remaining_m=${sampledTrip.distance}"
         } else ""
         val previewStatus = sampledPreview?.let { " preview=${it.maneuver} preview_components=${subscribers.keys.filter(::acceptsPreview)}" }.orEmpty()
-        log("HUD: QUEUED components=${subscribers.keys} state=${current?.state ?: 0} maneuver=${current?.maneuver} frames=${frames.size} heartbeat=$heartbeat$tripDistances$previewStatus; awaiting vehicle display validation")
+        log("HUD: QUEUED components=${subscribers.keys} state=${current?.state ?: 0} maneuver=${current?.maneuver} frames=${frames.size} heartbeat=$heartbeat$tripDistances$previewStatus$laneStatus; awaiting vehicle display validation")
         previous = baseCue
         previousEnabled = enabled
         published = current != null

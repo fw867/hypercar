@@ -348,8 +348,18 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         currentLink is LinkState.Stopping
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
     val tabStateHolder = rememberSaveableStateHolder()
+    var settingsVisit by rememberSaveable { mutableIntStateOf(0) }
+    fun tabKey(tab: AppTab) = if (tab == AppTab.Settings) "${tab.name}-$settingsVisit" else tab.name
+    fun selectTab(next: Int) {
+        if (next == tabIndex) return
+        if (tabIndex == AppTab.Settings.ordinal) tabStateHolder.removeState(tabKey(AppTab.Settings))
+        // Crossfade can still have the previous settings page mounted on a quick return.
+        // Give a new visit its own composition while retaining it across rotation.
+        if (next == AppTab.Settings.ordinal) settingsVisit++
+        tabIndex = next
+    }
     LaunchedEffect(projectionHomeRequest) {
-        if (projectionHomeRequest > 0) tabIndex = AppTab.Home.ordinal
+        if (projectionHomeRequest > 0) selectTab(AppTab.Home.ordinal)
     }
     val tabs = AppTab.entries
     val current = tabs[tabIndex.coerceIn(tabs.indices)]
@@ -466,7 +476,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                 animationSpec = tween(300),
                                 label = "tab-crossfade",
                             ) { tab ->
-                                tabStateHolder.SaveableStateProvider(tab.name) {
+                                tabStateHolder.SaveableStateProvider(tabKey(tab)) {
                                     when (tab) {
                                         AppTab.Home -> if (showingBrowser) {
                                             io.github.hypercar.webcast.BrowserHome(browser)
@@ -496,7 +506,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                                                     AppPermissions.openAppDetails(context)
                                                 }
                                             },
-                                            onOpenShizukuSettings = { tabIndex = AppTab.Settings.ordinal },
+                                            onOpenShizukuSettings = { selectTab(AppTab.Settings.ordinal) },
                                         )
 
                                         AppTab.Settings -> SettingsScreen(
@@ -519,7 +529,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         LiquidGlassNavBar(
             items = navItems,
             selectedIndex = tabIndex,
-            onSelect = { tabIndex = it },
+            onSelect = ::selectTab,
             backdropLayer = backdropLayer,
             backdropOriginInRoot = backdropOriginInRoot,
             projectionBusy = projectionBusy,

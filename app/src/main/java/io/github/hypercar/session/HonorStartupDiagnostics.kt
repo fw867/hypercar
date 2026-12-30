@@ -6,6 +6,7 @@ import io.github.hypercar.core.RustCoreBridge
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.shizuku.ExecResult
 import io.github.hypercar.shizuku.ShizukuTools
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -13,13 +14,28 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
+// Keep the boundary outside the observer. A platform regex/linkage failure can
+// occur on the very first reference, before observe() even starts.
+internal suspend fun guardHonorStartup(report: (Throwable) -> Unit, observe: suspend () -> Unit) {
+    try {
+        observe()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        report(error)
+    } catch (error: LinkageError) {
+        report(error)
+    }
+}
+
 /** A decoded sync picture may still be the system splash. Never use FPS or pixel stability as evidence. */
 internal object HonorStartupDiagnostics {
     private const val ENGINE = HonorCarLifeShortcut.ENGINE
     private val host = honorCarLifePage.packageName
     private val packages = setOf(ENGINE, host)
-    private val component = Regex("""\bu\d+ ([\w.]+)/([\w.]+)(?:[ }]|$)""")
-    private val window = Regex("""^Window\{([a-fA-F0-9]+) u\d+ (.+)}$""")
+    private val component = Regex("""ActivityRecord\{[a-fA-F0-9]+ (u\d+) ([\w.]+)/([\w.]+)(?: t\d+)?\}""")
+    // Android ICU rejects an unescaped closing brace even when the JVM accepts it.
+    private val window = Regex("""Window\{([a-fA-F0-9]+) (u\d+) ([^{}]+)\}""")
     private val displayId = Regex("""\bdisplayId (\d+)\b""")
     private val uniqueId = Regex("""\buniqueId "([^"]+)"""")
     private val command = """
@@ -60,23 +76,24 @@ internal object HonorStartupDiagnostics {
         val opaque = field("mObscuringWindow") ?: return skip("unknown_window")
         val focus = field("mCurrentFocus") ?: return skip("unknown_focus")
         if (focus != "null" && focus != opaque) return skip("focus_changed")
-        val (windowId, title) = window.matchEntire(opaque)?.destructured ?: return skip("no_opaque_window")
+        val (windowId, user, title) = window.matchEntire(opaque)?.destructured ?: return skip("no_opaque_window")
         val app = field("mFocusedApp") ?: return skip("unknown_app")
-        val activity = component.find(app)?.groupValues?.takeIf { (_, pkg, name) ->
-            app.startsWith("ActivityRecord{") && pkg in packages && (name.startsWith('.') || name.startsWith("$pkg."))
+        val activity = component.matchEntire(app)?.groupValues?.takeIf { (_, appUser, pkg, name) ->
+            appUser == user && pkg in packages && (name.startsWith('.') || name.startsWith("$pkg."))
         }
         val kind = if (title.startsWith("Splash Screen ")) {
             val pkg = title.removePrefix("Splash Screen ")
-            if (pkg !in packages || app != "null" && activity?.get(1) != pkg) return skip("other_app")
+            if (pkg !in packages || app != "null" && activity?.get(2) != pkg) return skip("other_app")
             "system_splash"
         } else {
-            val (_, pkg, name) = activity ?: return skip("other_app")
+            val (_, _, pkg, name) = activity ?: return skip("other_app")
             if (title != "$pkg/$name") return skip("activity_changed")
             val simpleName = name.substringAfterLast('.')
             if (simpleName != "SplashActivity" && simpleName != "SplashScreenActivity")
                 return skip("desktop activity=${simpleName.take(64)}")
             "splash_activity"
         }
+        // Keep the record identity: the same component can restart behind a retained splash window.
         return Sample(inode, id, identity, windowId, kind, activity?.get(0))
     }
 

@@ -128,6 +128,7 @@ internal class MediaCardProjection(
     class WindowViewport(
         val size: PhoneProjectionSize, val region: ProjectionRegion?, private val fit: Boolean,
         val watchRegion: Boolean = false, private val bottomCrop: Int = 0,
+        private val viewWidth: Int? = null, private val viewHeight: Int? = null,
     ) {
         // Keep measured task bounds intact for ownership and resize checks. Only
         // rendering and inverse touch mapping use the same trimmed source.
@@ -135,13 +136,35 @@ internal class MediaCardProjection(
             val source = region ?: ProjectionRegion(0, 0, size.width, size.height)
             source.copy(bottom = source.bottom - source.height * bottomCrop.coerceIn(0, 25) / 100)
         }
-        fun withRegion(region: ProjectionRegion?) = WindowViewport(size, region, fit, watchRegion, bottomCrop)
+        fun withRegion(region: ProjectionRegion?) =
+            WindowViewport(size, region, fit, watchRegion, bottomCrop, viewWidth, viewHeight)
 
+        fun mapping(width: Int, height: Int): WindowMapping? {
+            // Layout can run before Compose retires the previous pane's measured bounds.
+            if (width <= 0 || height <= 0 || viewWidth != null && width != viewWidth ||
+                viewHeight != null && height != viewHeight) return null
+            return WindowMapping(this, width, height)
+        }
+
+        // Keep the original destination. Fitting the shortened source again would
+        // replace the cropped gesture bar with two black bands. Render and touch
+        // both map the trimmed source into this same unchanged rectangle.
         fun fitRegion(width: Int, height: Int): ProjectionRegion? = if (fit ||
-            visibleRegion != null && (visibleRegion.width != size.width || visibleRegion.height != size.height)) {
-            val source = visibleRegion?.let { size.copy(width = it.width, height = it.height) } ?: size
+            region != null && (region.width != size.width || region.height != size.height)) {
+            val source = region?.let { size.copy(width = it.width, height = it.height) } ?: size
             source.fitRegion(width, height)
         } else null
+    }
+    // The texture and its touch listener share this exact layout until the next resize.
+    class WindowMapping(val viewport: WindowViewport, val width: Int, val height: Int) {
+        val target = viewport.fitRegion(width, height)
+        val source = viewport.visibleRegion
+        private val sx = (target?.width ?: width).toFloat() / (source?.width ?: viewport.size.width)
+        private val sy = (target?.height ?: height).toFloat() / (source?.height ?: viewport.size.height)
+        val scaleX = sx * viewport.size.width / width
+        val scaleY = sy * viewport.size.height / height
+        val offsetX = (target?.left ?: 0) - sx * (source?.left ?: 0)
+        val offsetY = (target?.top ?: 0) - sy * (source?.top ?: 0)
     }
     private data class Attachment(
         val request: Request, val surface: Surface, val displayId: Int, val viewport: WindowViewport,
@@ -526,16 +549,16 @@ internal class MediaCardProjection(
         scope.launch { changes.withLock { releaseDisplay() } }
     }
 
-    fun touch(texture: SurfaceTexture, event: MotionEvent, viewWidth: Int, viewHeight: Int, applied: WindowViewport?) {
+    fun touch(texture: SurfaceTexture, event: MotionEvent, applied: WindowMapping) {
         val display = attachment?.takeIf { isCurrent(it.request) && it.request.texture === texture } ?: return
         if (!allowsInteraction(CarReceiverUi.state.value.limits) || videoRestricted(display.request)) {
             cancelTouch()
             return
         }
         val viewport = display.viewport
-        if (applied !== viewport || windowViewport.value !== viewport ||
-            viewWidth != display.request.viewWidth || viewHeight != display.request.viewHeight) return
-        val fitted = viewport.fitRegion(viewWidth, viewHeight)
+        if (applied.viewport !== viewport || windowViewport.value !== viewport ||
+            applied.width != display.request.viewWidth || applied.height != display.request.viewHeight) return
+        val fitted = applied.target
         if (fitted != null && (event.actionMasked == MotionEvent.ACTION_DOWN ||
                 event.actionMasked == MotionEvent.ACTION_POINTER_DOWN)) {
             val index = event.actionIndex
@@ -544,8 +567,8 @@ internal class MediaCardProjection(
                 return
             }
         }
-        val frame = CarTouchFrame.fromView(event, viewWidth, viewHeight, viewport.size.width, viewport.size.height,
-            viewport.visibleRegion, fitted) ?: return
+        val frame = CarTouchFrame.fromView(event, applied.width, applied.height, viewport.size.width, viewport.size.height,
+            applied.source, fitted) ?: return
         if (input.touch(display.request, display.displayId, frame, event.downTime) && frame.masked == MotionEvent.ACTION_UP) {
             observeProjectedPlayback(display)
         }
@@ -682,8 +705,10 @@ internal class MediaCardProjection(
         request: Request, target: SpikeShell.MediaCardDisplay, size: PhoneProjectionSize,
         fitWindow: Boolean = false, checkExpandedBounds: Boolean = false, reusePlayerMode: Boolean = false,
     ): WindowViewport {
-        val measureWindow = request.inMusicCard || fitWindow ||
-            (checkExpandedBounds || isMusicPlayer || shortVideo) && request.expanded &&
+        // expanded controls landscape windowing mode. Portrait and square video
+        // panes can still have scaled input bounds after leaving a card.
+        val measureWindow = request.inMusicCard || fitWindow || shortVideo ||
+            (checkExpandedBounds || isMusicPlayer) && request.expanded &&
             !window.weChatTablet && window.projectedRegion == null
         fun current() = isCurrent(request) && display === target && target.owner.asBinder().isBinderAlive
         suspend fun resizeOwnedPlayer(): ProjectionRegion? {
@@ -704,7 +729,8 @@ internal class MediaCardProjection(
         } else measured?.let { fitPlayer(request, target, it) }
         return WindowViewport(size, fitted ?: window.projectedRegion,
             fit = window.weChatTablet || request.inMusicCard || fitWindow, watchRegion = measureWindow,
-            bottomCrop = if (shortVideo) CarUiSettings.videoBottomCrop else 0)
+            bottomCrop = if (shortVideo) CarUiSettings.videoBottomCrop else 0,
+            viewWidth = request.viewWidth, viewHeight = request.viewHeight)
     }
 
     private suspend fun markWindowReady(request: Request, target: SpikeShell.MediaCardDisplay, viewport: WindowViewport) {
