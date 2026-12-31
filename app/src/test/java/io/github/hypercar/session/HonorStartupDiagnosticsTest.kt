@@ -5,10 +5,14 @@ import io.github.hypercar.core.PipelineDiagnostics
 import io.github.hypercar.core.SessionSnapshot
 import io.github.hypercar.shizuku.ExecResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class HonorStartupDiagnosticsTest {
     @Test fun initializerAndSubsequentLinkageFailuresStayLocalButCancellationPropagates() = runTest {
         val failures = mutableListOf<Throwable>()
@@ -46,6 +50,19 @@ class HonorStartupDiagnosticsTest {
         after 10123 223
     """.trimIndent()
     private fun parse(text: String) = probe.parse(ExecResult(0, text, ""), 10123, 10444)
+
+    @Test fun onlyAnOwnedActiveDisplayReportsItsSizeWithoutChangingSplashDetection() {
+        val sized = splash.replace("state ON,", "state ON, real 1910 x 834,")
+        val sizes = mutableListOf<Pair<Int, Int>>()
+        fun sample(input: String) = probe.parse(ExecResult(0, input, ""), 10123, 10444,
+            onSize = { w, h -> sizes.add(w to h) })
+        assertNull(sample(sized.replace("SplashActivity", "MainActivity")))
+        assertNull(sample(sized.replace("42", "0")))
+        assertNull(sample(sized.replace("10444", "10001")))
+        assertNull(sample(sized.replace("after 10123 223", "after 10123 225")))
+        assertEquals(parse(splash), sample(sized.replace("1910 x 834", "unknown")))
+        assertEquals(listOf(1910 to 834), sizes)
+    }
 
     @Test fun opaqueWindowNeedsItsLiteralClosingBrace() {
         val opaque = "mObscuringWindow=Window{ab u0 $host/.SplashActivity}"
@@ -95,6 +112,71 @@ class HonorStartupDiagnosticsTest {
     private val connected = SessionSnapshot(connectionAttemptId = 8, link = LinkState.Connected("Car", 0),
         pipeline = PipelineDiagnostics(generation = 3, active = true, recordAccepted = true,
             videoChannelReady = true, screenOwned = true, writtenFrames = 1))
+    private val waiting = connected.copy(pipeline = connected.pipeline.copy(writtenFrames = 0))
+
+    @Test fun firstPictureAfterLocalChannelRetryStillGetsThreeWindowChecks() = runTest {
+        val snapshots = MutableStateFlow(waiting.copy(link = LinkState.Negotiating("SETUP"),
+            pipeline = waiting.pipeline.copy(recordAccepted = false, screenOwned = false)))
+        launch {
+            delay(1_000)
+            snapshots.value = waiting
+            delay(25_000)
+            snapshots.value = connected
+        }
+        val start = requireNotNull(probe.firstOwnedVideo(8, snapshots))
+        assertSame(connected, start)
+        val reads = mutableListOf<Long>()
+        var retries = 0
+        probe.monitor(start, 7, { snapshots.value }, { true }, { request ->
+            if (request != 0L) { assertEquals(7L, request); retries++ }
+            7L
+        }, {}) {
+            reads.add(testScheduler.currentTime)
+            parse(splash)
+        }
+        assertEquals(listOf(27_000L, 30_000L, 33_000L), reads)
+        assertEquals(1, retries)
+    }
+
+    @Test fun firstVideoWaitIsBoundedEvenWithNoSource() = runTest {
+        assertNull(probe.firstOwnedVideo(8, MutableStateFlow(waiting)))
+        assertEquals(45_000L, testScheduler.currentTime)
+    }
+
+    @Test fun waitingCannotSkipLostOwnershipOrSwitchToAnotherSession() = runTest {
+        for (changed in listOf(
+            waiting.copy(pipeline = waiting.pipeline.copy(screenOwned = false)),
+            connected.copy(pipeline = connected.pipeline.copy(screenOwned = null)),
+            connected.copy(pipeline = connected.pipeline.copy(rebuilds = 1)),
+            connected.copy(pipeline = connected.pipeline.copy(generation = 4)),
+            connected.copy(link = LinkState.Connected("Car", 0)),
+            connected.copy(connectionAttemptId = 9),
+        )) {
+            val snapshots = MutableStateFlow(waiting)
+            val update = launch {
+                delay(1)
+                snapshots.value = changed
+                delay(1)
+                snapshots.value = connected
+            }
+            assertNull(probe.firstOwnedVideo(8, snapshots))
+            update.join()
+        }
+    }
+
+    @Test fun packageLookupsCannotRebindTheInitialSnapshotOrSocketRound() = runTest {
+        for ((now, round) in listOf(
+            connected to 9L,
+            connected.copy(link = LinkState.Connected("Car", 0)) to 7L,
+            connected.copy(pipeline = connected.pipeline.copy(generation = 4)) to 7L,
+            connected.copy(pipeline = connected.pipeline.copy(rebuilds = 1)) to 7L,
+        )) {
+            probe.monitor(connected, 7, { now }, { true }, { assertEquals(0L, it); round }, {}) {
+                error("stale startup queried the window")
+            }
+        }
+        assertEquals(0L, testScheduler.currentTime)
+    }
 
     @Test fun requireSameWindowAndSocketThroughFinalReadEvenIfVideoIsStill() = runTest {
         for (change in listOf("none", "display", "map", "socket", "window", "activity", "screen", "grant", "round", "link")) {
@@ -103,7 +185,7 @@ class HonorStartupDiagnosticsTest {
             var current = true
             var attempts = 0
             var reads = 0
-            probe.monitor(8, { snapshot }, { current }, { request ->
+            probe.monitor(connected, ticket, { snapshot }, { current }, { request ->
                 if (request != 0L) { assertEquals(7L, request); attempts++ }
                 ticket
             }, {}) {
@@ -131,7 +213,7 @@ class HonorStartupDiagnosticsTest {
 
     @Test fun aSingleStaticMapFrameNeverRearmsRecovery() = runTest {
         var reads = 0
-        probe.monitor(8, { connected }, { true }, { assertEquals(0L, it); 7L }, {}) {
+        probe.monitor(connected, 7, { connected }, { true }, { assertEquals(0L, it); 7L }, {}) {
             reads++
             parse(splash.replace("SplashActivity", "MapActivity"))
         }

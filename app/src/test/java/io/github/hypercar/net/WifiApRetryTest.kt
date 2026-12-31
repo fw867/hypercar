@@ -10,6 +10,31 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WifiApRetryTest {
+    @Test fun synchronousRejectionCountsAsAnAttemptButPreflightAndTimeoutDoNot() {
+        for (error in listOf(IllegalArgumentException(), UnsupportedOperationException(), SecurityException())) {
+            assertTrue(WifiJoiner.platformRejected(true, error))
+            assertFalse(WifiJoiner.platformRejected(false, error))
+        }
+        assertFalse(WifiJoiner.platformRejected(true, CancellationException()))
+        assertFalse(WifiJoiner.platformRejected(true, java.util.concurrent.TimeoutException()))
+        assertNotSame(WifiJoiner.JoinResult.RawRejected, WifiJoiner.JoinResult.Unsupported)
+    }
+
+    @Test fun unsupportedRequestStopsHintFallbackAndFullScan() = runTest {
+        for (bmw in listOf(false, true)) for (outcome in listOf(
+            WifiJoiner.JoinResult.Unsupported, WifiJoiner.JoinResult.RawRejected)) {
+            var attempts = 0
+            val result = WifiApRetry.join<WifiJoiner.JoinResult>(null, 60_000, { true }, { false },
+                protocolFrequency = 5785, preferSuccessfulAp = bmw, now = { testScheduler.currentTime }) { _, _ ->
+                attempts++
+                WifiJoiner.retryOutcome(outcome)
+            }
+            assertSame(outcome, result)
+            assertEquals(1, attempts)
+        }
+        assertNull(WifiJoiner.retryOutcome(WifiJoiner.JoinResult.Failed))
+    }
+
     @Test fun expiredLeaseGetsOneUninterruptedRequestWithinRemainingTime() = runTest {
         val ap = "02:11:22:33:44:55"
         for (source in listOf("iap2_ap", "scan", "full_scan")) {

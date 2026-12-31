@@ -16,6 +16,10 @@ internal data class CarWithMapIdentity(
     val amapWindowToken: String? = null,
     val carPlusDpi: Int? = null,
     val layerPackage: String? = null,
+    // Present only on a verified Car+ card. The host is a bare display, never the capture target.
+    val carPlusSplitHost: CarWithMapIdentity? = null,
+    val carPlusMapLayer: String? = null,
+    val carPlusHostLayer: String? = null,
 ) {
     val xiaomiParent get() = ownerPackage == CarWithSourceProvider.Xiaomi.packageName && name == ownerPackage
     // Preserve the Baidu tag for its HUD and the original UCar wire format.
@@ -68,9 +72,21 @@ internal data class CarWithMapIdentity(
     val boundLinkAmap get() = boundCarPlusAmap || boundXiaomiAmap
     val fastAmapCapture get() = xiaomiAmap || boundCarPlusMap
     val requiresWindowProof get() = systemMapWindow || boundXiaomiWindow || boundCarPlusMap
-    fun displayOnly() = copy(windowToken = null, carPlusHostToken = null, surfaceKey = null, amapWindowToken = null, layerPackage = null)
-    fun wire() = arrayOf(id.toString(), uniqueId, name, ownerUid.toString(), ownerPackage,
-        type.toString(), width.toString(), height.toString()).let { fields ->
+    fun displayOnly() = copy(windowToken = null, carPlusHostToken = null, surfaceKey = null, amapWindowToken = null,
+        layerPackage = null, carPlusSplitHost = null, carPlusMapLayer = null, carPlusHostLayer = null)
+    // Surface recreation invalidates pixels, but does not by itself change the Link route.
+    fun sameSplitWindows(other: CarWithMapIdentity) = carPlusSplitHost != null &&
+        copy(carPlusMapLayer = other.carPlusMapLayer, carPlusHostLayer = other.carPlusHostLayer) == other
+    fun wire(): Array<String> {
+        val host = carPlusSplitHost
+        if (host != null) {
+            require(boundCarPlusAmap && host.carPlusSplitHost == null)
+            return CarPlusHudPair(displayOnly(), host, requireNotNull(windowToken), requireNotNull(carPlusHostToken))
+                .wire().also { it[0] = CarPlusHudPair.VIDEO_TAG } +
+                arrayOf(carPlusMapLayer.orEmpty(), carPlusHostLayer.orEmpty())
+        }
+        return arrayOf(id.toString(), uniqueId, name, ownerUid.toString(), ownerPackage,
+            type.toString(), width.toString(), height.toString()).let { fields ->
             val window = if (boundCarPlusMap && carPlusDpi != null) "carplus:$carPlusDpi:$windowToken" else windowToken
             when {
                 amapWindowToken != null -> fields + (AMAP_WINDOW + amapWindowToken + (surfaceKey?.let { ":$it" } ?: ""))
@@ -81,6 +97,7 @@ internal data class CarWithMapIdentity(
                 else -> fields
             }
         }
+    }
     companion object {
         const val BAIDU_WINDOW = "baidu:"
         const val AMAP_WINDOW = "amap:"
@@ -95,7 +112,10 @@ internal data class CarWithMapIdentity(
             pkg.startsWith("com.oplus.") || pkg.startsWith("com.coloros.")
 
         fun parse(fields: Array<String>?, discoveringCarPlus: Boolean = false): CarWithMapIdentity? {
-            if (fields == null || fields.size !in 8..10) return null
+            if (fields == null) return null
+            if (!discoveringCarPlus && fields.firstOrNull() == CarPlusHudPair.VIDEO_TAG)
+                return CarPlusHudPair.parseVideo(fields)
+            if (fields.size !in 8..10) return null
             val tagged = fields.getOrNull(8)
             val layer = tagged?.takeIf { it.startsWith(MAP_WINDOW) }?.removePrefix(MAP_WINDOW)?.split(':', limit = 3)
             if (layer != null && (fields.size != 9 || layer.size != 3 || !surface.matches(layer[2]))) return null
@@ -151,11 +171,86 @@ internal data class CarWithMapIdentity(
     }
 }
 
+// Both proofs identify the same two displays. The original HUD tag cannot be
+// parsed as video. Only the shell's stricter live check can issue a video ticket.
+internal data class CarPlusHudPair(val card: CarWithMapIdentity, val host: CarWithMapIdentity,
+    val mapWindow: String, val hostWindow: String) {
+    // Bare display records omit DPI. A density-only change can recreate the
+    // card content without changing either window token.
+    fun wire() = arrayOf(TAG, mapWindow, hostWindow) + card.wire() + host.wire() +
+        arrayOf(card.carPlusDpi?.toString().orEmpty(), host.carPlusDpi?.toString().orEmpty())
+
+    internal fun valid(): Boolean {
+        fun anonymous(display: CarWithMapIdentity) = display.id > 0 && display.type == 5 &&
+            display.uniqueId.isNotBlank() && display.name.isNotBlank() && display.ownerPackage.isEmpty() &&
+            display.ownerUid == 1000 && display.width in 1..16384 && display.height in 1..16384 &&
+            (display.carPlusDpi == null || display.carPlusDpi in 72..960) &&
+            display.windowToken == null && display.carPlusHostToken == null && display.carPlusSplitHost == null &&
+            display.carPlusMapLayer == null && display.carPlusHostLayer == null &&
+            display.amapWindowToken == null && display.layerPackage == null && display.surfaceKey == null
+        return anonymous(card) && anonymous(host) && card.id != host.id && card.uniqueId != host.uniqueId &&
+            card.width <= host.width && card.height <= host.height &&
+            (card.width < host.width || card.height < host.height) &&
+            token.matches(mapWindow) && token.matches(hostWindow) && !mapWindow.equals(hostWindow, ignoreCase = true)
+    }
+
+    fun videoSource(mapLayer: String? = null, hostLayer: String? = null): CarWithMapIdentity? {
+        fun validLayer(key: String?) = key == null ||
+            (layer.matches(key) && key.substringAfter('.').any { it != '0' })
+        if (!valid() || !validLayer(mapLayer) || !validLayer(hostLayer)) return null
+        return card.copy(windowToken = mapWindow, carPlusHostToken = hostWindow, carPlusSplitHost = host,
+            carPlusMapLayer = mapLayer, carPlusHostLayer = hostLayer)
+    }
+
+    // A stronger or weaker proof of the exact same windows must not reset Link guidance.
+    fun matchesVideo(source: CarWithMapIdentity?): Boolean = source != null && source.carPlusSplitHost == host &&
+        source.windowToken == mapWindow && source.carPlusHostToken == hostWindow && source.displayOnly() == card
+
+    companion object {
+        const val TAG = "carplus_hud_pair"
+        const val VIDEO_TAG = "carplus_video_pair"
+        const val FIELD_COUNT = 21
+        const val VIDEO_FIELD_COUNT = FIELD_COUNT + 2
+        private val token = Regex("[0-9a-fA-F]{1,16}")
+        private val layer = Regex("""[0-9]{1,20}\.[0-9a-fA-F]{1,16}""")
+        fun parse(fields: Array<String>): CarPlusHudPair? = decode(fields, TAG)?.takeIf { it.valid() }
+        fun parseVideo(fields: Array<String>): CarWithMapIdentity? {
+            if (fields.size != VIDEO_FIELD_COUNT) return null
+            return decode(fields.copyOfRange(0, FIELD_COUNT), VIDEO_TAG)?.videoSource(
+                fields[FIELD_COUNT].takeIf { it.isNotEmpty() }, fields[FIELD_COUNT + 1].takeIf { it.isNotEmpty() })
+        }
+
+        private fun decode(fields: Array<String>, tag: String): CarPlusHudPair? {
+            if (fields.size != FIELD_COUNT || fields[0] != tag) return null
+            fun display(start: Int, density: String): CarWithMapIdentity? {
+                val value = CarWithMapIdentity.parse(fields.copyOfRange(start, start + 8), true) ?: return null
+                if (density.isEmpty()) return value
+                val dpi = density.toIntOrNull()?.takeIf { it in 72..960 } ?: return null
+                return value.copy(carPlusDpi = dpi)
+            }
+            val card = display(3, fields[19]) ?: return null
+            val host = display(11, fields[20]) ?: return null
+            return CarPlusHudPair(card, host, fields[1], fields[2])
+        }
+    }
+}
+
 internal data class CarWithMapObservation(
     val source: CarWithMapIdentity?, val focused: Boolean?, val parentId: String?,
+    val splitHud: CarPlusHudPair? = null,
 ) {
     companion object {
         fun parse(fields: Array<String>?, owner: String = CarWithSourceProvider.Xiaomi.packageName): CarWithMapObservation {
+            if (fields != null && fields.firstOrNull() == CarPlusHudPair.TAG)
+                return CarWithMapObservation(null, false, null,
+                    if (owner == CarWithSourceProvider.Oppo.packageName) CarPlusHudPair.parse(fields) else null)
+            if (fields != null && fields.firstOrNull() == CarPlusHudPair.VIDEO_TAG) {
+                val source = if (owner == CarWithSourceProvider.Oppo.packageName &&
+                    fields.size == CarPlusHudPair.VIDEO_FIELD_COUNT + 1 && fields.last() == "away")
+                    CarPlusHudPair.parseVideo(fields.copyOfRange(0, CarPlusHudPair.VIDEO_FIELD_COUNT)) else null
+                // The desktop has focus. A card must never count as a fullscreen entry.
+                return CarWithMapObservation(source, false, null)
+            }
             if (owner == CarWithSourceProvider.Xiaomi.packageName && fields?.size == 2 && fields[0] == "focused" && fields[1].isNotBlank())
                 return CarWithMapObservation(null, true, fields[1])
             if (fields?.size == 2 && fields[0] == "away") return CarWithMapObservation(null, false, null)
@@ -215,6 +310,32 @@ internal class CarWithHudMapDemand {
         if (previous == null || !verified(previous.sampledAt, finishedAt)) return Proof(request, sampledAt)
         previous.sampledAt = sampledAt
         return previous
+    }
+}
+
+// A capture can notice a layer replacement before the observer does. Remember
+// only the previous HUD identity until the next observation. This is never a
+// published HUD proof or a video ticket. All calls run under the observer lock.
+internal class CarPlusHudHandoff {
+    private class Previous(val source: CarWithMapIdentity, val service: Any, val access: Any,
+        val proof: CarWithHudMapDemand.Proof)
+    private var previous: Previous? = null
+
+    fun retire(ticket: CarWithMapBindingState.Binding<*>, proof: CarWithHudMapDemand.Proof?) {
+        previous = if (ticket.source.carPlusSplitHost != null && proof != null)
+            Previous(ticket.source, ticket.service, ticket.access,
+                CarWithHudMapDemand.Proof(proof.generation, proof.sampledAt)) else null
+    }
+
+    fun clear() { previous = null }
+
+    // Even an empty or different observation ends the handoff. The caller
+    // still checks the original proof's age at completion via demand.confirm.
+    fun take(service: Any, access: Any, source: CarWithMapIdentity?, pair: CarPlusHudPair?): CarWithHudMapDemand.Proof? {
+        val old = previous ?: return null
+        clear()
+        if (service !== old.service || access !== old.access) return null
+        return old.proof.takeIf { source?.sameSplitWindows(old.source) == true || pair?.matchesVideo(old.source) == true }
     }
 }
 

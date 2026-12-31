@@ -445,7 +445,7 @@ pub async fn run_engine(
     // The connection attempt owns the source; a media retry only replaces its subscriber.
     let prepared = if cfg.carlife_source {Some(crate::carwith_source::attach(cfg.carwith_source_owner)?)} else {None};
     let carwith_media_rate = prepared.as_ref().map(|source|source.media_rate.clone());
-    pipeline.lock().source_cadence = prepared.as_ref().and_then(|source| source.cadence.clone());
+    pipeline.lock().source_cadence = prepared.as_ref().map(|source| source.cadence.clone());
     let carwith_display = prepared.as_ref().map(|source|source.display.clone());
     let carlife_theme = prepared.as_ref().and_then(|source| source.theme.clone());
     let microphone_probe = if cfg.carlife_source {

@@ -119,15 +119,17 @@ class CarPlayCtrlAdvertiser internal constructor(
         else networkProof?.select(network)
     }
 
-    internal fun revokeNetworkProof(network: Network? = null, recordLoss: () -> Unit = {}) {
+    internal fun revokeNetworkProof(network: Network? = null, recordLoss: () -> Boolean = { true }) {
         val proof = networkProof
         val gate = ackGate
         if (gate == null) {
-            recordLoss()
+            if (!recordLoss()) return
             proof?.revoke(network)
-        } else gate.publishRevocation({ network == null || invites.current?.network == network }) {
-            recordLoss()
-            proof?.revoke(network)
+        } else {
+            val accepted = gate.publishRevocation({ network == null || invites.current?.network == network }, recordLoss) {
+                proof?.revoke(network)
+            }
+            if (!accepted) return
         }
         if (proof != null) withdrawRevokedRegistration()
     }
@@ -859,9 +861,14 @@ internal class CtrlAckGate {
         generation++
         updateProof()
     }
-    @Synchronized fun publishRevocation(revokesListener: () -> Boolean, publish: () -> Unit) {
+    @Synchronized fun publishRevocation(revokesListener: () -> Boolean, recordLoss: () -> Boolean = { true },
+                                         publish: () -> Unit): Boolean {
+        // A specifier can redeliver the same handle while this callback waits
+        // for the first ACK byte. A stale loss must not invalidate either proof.
+        if (!recordLoss()) return false
         if (revokesListener()) generation++
         publish()
+        return true
     }
     @Synchronized fun revokeIf(condition: () -> Boolean, updateProof: () -> Unit): Boolean {
         if (!condition()) return false

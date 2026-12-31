@@ -405,9 +405,10 @@ object SpikeShell {
     }
 
     internal fun captureCarWithMap(expected: IBinder, source: CarWithMapIdentity, plan: InstrumentMapCapture,
+        reuse: CarPlusFrameMemory? = null,
         onWindowLost: () -> Unit): android.graphics.Bitmap? {
         val bound = mapService()?.takeIf { it.asBinder() === expected } ?: return null
-        val image = readMapPixels(plan) { memory ->
+        val image = readMapPixels(plan, reuse) { memory ->
             bound.captureCarWithMap(processHost, source.wire(), plan.areaWidth, plan.areaHeight,
                 plan.fillBackground, plan.left, plan.top, memory).also { size ->
                 if ((source.windowToken != null || source.amapWindowToken != null) &&
@@ -419,22 +420,23 @@ object SpikeShell {
         return null
     }
 
-    private inline fun readMapPixels(plan: InstrumentMapCapture,
+    private fun readMapPixels(plan: InstrumentMapCapture, reuse: CarPlusFrameMemory? = null,
         capture: (android.os.SharedMemory) -> IntArray?): android.graphics.Bitmap? {
+        fun read(memory: android.os.SharedMemory): android.graphics.Bitmap? {
+            val size = capture(memory) ?: return null
+            if (size.size != 2 || !plan.accepts(size[0], size[1])) return null
+            val buffer = memory.mapReadOnly()
+            try {
+                // A legacy capture may still include a side panel outside the final crop.
+                if (plan.isFallback && !plan.hasMapPixels(buffer.asIntBuffer(), size[0], size[1])) return null
+                val bitmap = android.graphics.Bitmap.createBitmap(size[0], size[1], android.graphics.Bitmap.Config.ARGB_8888)
+                return try { bitmap.apply { copyPixelsFromBuffer(buffer) } }
+                catch (error: Throwable) { bitmap.recycle(); throw error }
+            } finally { android.os.SharedMemory.unmap(buffer) }
+        }
         return runCatching {
-            android.os.SharedMemory.create("hypercar-instrument-map", plan.byteCount).use { memory ->
-                val size = capture(memory) ?: return null
-                if (size.size != 2 || !plan.accepts(size[0], size[1])) return null
-                val buffer = memory.mapReadOnly()
-                try {
-                    // The shell checks the complete readback. Only the client knows which
-                    // part of a legacy image will remain after cropping away the side panel.
-                    if (plan.isFallback && !plan.hasMapPixels(buffer.asIntBuffer(), size[0], size[1])) return null
-                    val bitmap = android.graphics.Bitmap.createBitmap(size[0], size[1], android.graphics.Bitmap.Config.ARGB_8888)
-                    try { bitmap.apply { copyPixelsFromBuffer(buffer) } }
-                    catch (error: Throwable) { bitmap.recycle(); throw error }
-                } finally { android.os.SharedMemory.unmap(buffer) }
-            }
+            if (reuse != null && plan.fillBackground) reuse.capture(plan.byteCount, ::read)
+            else android.os.SharedMemory.create("hypercar-instrument-map", plan.byteCount).use(::read)
         }.getOrNull()
     }
 

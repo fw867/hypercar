@@ -6,7 +6,7 @@ internal class CarWifiRequestIdentity(val ssid: String, val passphrase: String, 
     fun requiresDifferentHotspot(requestedSsid: String?): Boolean =
         !requestedSsid.isNullOrBlank() && requestedSsid != ssid
     fun matches(requestedSsid: String?, requestedPassphrase: String?): Boolean =
-        !requestedSsid.isNullOrBlank() && requestedSsid == ssid && requestedPassphrase == passphrase
+        !requestedSsid.isNullOrBlank() && requestedSsid == ssid && RawWpaKey.same(passphrase, requestedPassphrase)
 
     fun matchesRequest(requestedSsid: String?, requestedPassphrase: String?, requestedSecurity: Int?, associated: Boolean = false): Boolean =
         matches(requestedSsid, requestedPassphrase) && (associated || securityMatches(requestedSecurity))

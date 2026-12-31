@@ -175,6 +175,10 @@ class Iap2SenderSession internal constructor(
         if (context == null) io.github.hypercar.net.CarWifiJoinPolicy.security(security, password) != null
         else io.github.hypercar.net.WifiJoiner.supportedSecurity(context, security, password) != null
     },
+    private val rawWifiRequestSupported: (Iap2Messages.WifiConfiguration) -> Boolean = { ap ->
+        io.github.hypercar.net.WifiJoiner.canRequestHotspot(
+            ap.ssid, ap.passphrase, ap.securityType, ap.bssid)
+    },
     private val mediaOutput: Iap2NowPlayingSession.QueuedOutput? = null,
     private val onMfiResult: (Boolean) -> Unit = {},
 ) {
@@ -1323,8 +1327,15 @@ class Iap2SenderSession internal constructor(
     }
 
     private fun canUseConfiguration(configuration: Iap2Messages.WifiConfiguration?, messageId: Int): Boolean {
-        if (configuration == null || wifiSecuritySupported(configuration.securityType, configuration.passphrase)) return true
-        val reason = io.github.hypercar.net.CarWifiJoinPolicy.rejectionReason(configuration.securityType, configuration.passphrase)
+        if (configuration == null) return true
+        // Do not retire working credentials for a key this ROM cannot actually submit.
+        val reason = when {
+            !wifiSecuritySupported(configuration.securityType, configuration.passphrase) ->
+                io.github.hypercar.net.CarWifiJoinPolicy.rejectionReason(configuration.securityType, configuration.passphrase)
+            io.github.hypercar.net.RawWpaKey.matches(configuration.passphrase) &&
+                !rawWifiRequestSupported(configuration) -> "raw_wpa_key_unsupported"
+            else -> return true
+        }
         log("iap2 rx=0x${messageId.toString(16)} Wi-Fi credentials ignored: reason=$reason security=${configuration.securityType}")
         return false
     }

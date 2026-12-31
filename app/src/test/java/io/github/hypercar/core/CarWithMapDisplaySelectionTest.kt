@@ -114,7 +114,7 @@ class CarWithMapDisplaySelectionTest {
         focus: String = display(10248, true), main: String = display(10247, false), reject: (String) -> Unit = {}) =
         carPlusMapWindow(listOf(colorOsMain, colorOsMap),
             listOf(display(0, true), main, focus).joinToString("\n").lines(),
-            listOf(car, map).joinToString("\n").lines(), 10124, { 10314 }, reject)?.first
+            listOf(car, map).joinToString("\n").lines(), 10124, { 10314 }, reject = reject)?.first
 
     private val cardFocus = display(10248, false).replace("abc10248 u0 com.miui.carlink/com.carwith.launcher.MainActivity",
         "1234 u0 com.oplus.ocar/.Launcher")
@@ -402,9 +402,119 @@ class CarWithMapDisplaySelectionTest {
         }
     }
 
+    @Test fun splitCarPlusHudRequiresTwoVerifiedWindowsAndNeverCreatesACaptureIdentity() {
+        val host = colorOsCarWindow.replace("10248", "10247")
+        val focus = cardFocus.replace("10248", "10247")
+        val card = colorOsUcar(10248)
+        fun split(car: String = host, map: String = card, main: String = focus,
+                  mobile: String = display(10248, true), hosts: List<CarWithMapIdentity> = listOf(colorOsMain, colorOsMap)): CarPlusHudPair? {
+            var pair: CarPlusHudPair? = null
+            assertNull(carPlusMapWindow(hosts, listOf(display(0, true), main, mobile).joinToString("\n").lines(),
+                (car + "\n" + map).lines(), 10124, { 10314 }, splitHud = { pair = it }))
+            return pair
+        }
+        val pair = requireNotNull(split())
+        val fields = pair.wire()
+        val observed = CarWithMapObservation.parse(fields, CarWithSourceProvider.Oppo.packageName)
+        assertEquals(pair, observed.splitHud)
+        assertNull(observed.source)
+        assertNull(CarWithMapIdentity.parse(fields))
+        assertNull(CarWithMapObservation.parse(fields).splitHud)
+        assertNull(CarWithMapObservation.parse(fields, "com.baidu.carlife.vivo").splitHud)
+        assertNull(CarPlusHudPair.parse(fields.copyOfRange(0, fields.size - 1)))
+        assertNull(CarPlusHudPair.parse(pair.copy(card = pair.card.copy(id = 0)).wire()))
+        assertNull(CarPlusHudPair.parse(pair.copy(host = pair.card).wire()))
+        assertNull(CarPlusHudPair.parse(pair.copy(hostWindow = pair.mapWindow).wire()))
+        val resized = pair.copy(card = pair.card.copy(carPlusDpi = 280), host = pair.host.copy(carPlusDpi = 320))
+        assertEquals(resized, CarPlusHudPair.parse(resized.wire()))
+        assertNull(CarPlusHudPair.parse(resized.copy(card = pair.card.copy(carPlusDpi = 0)).wire()))
+        assertNull(CarPlusHudPair.parse(resized.copy(host = pair.host.copy(carPlusDpi = 961)).wire()))
+        assertNull(split(car = host.replace("10247", "0")))
+        assertNull(split(car = host.replace("10124", "10125")))
+        assertNull(split(car = host.replace("isVisible=true", "isVisible=false")))
+        assertNull(split(car = host + "\n  mObscured=true"))
+        assertNull(split(car = host + "\n  mDestroying=true"))
+        assertNull(split(map = card + "\n  mAnimatingExit=true"))
+        val competing = card.replace("abc10248", "bb").replace("com.autonavi.minimap", "com.baidu.BaiduMap")
+            .replace("com.autonavi.map.activity.UcarMapActivity", ".MainActivity")
+        assertNull(split(map = card + "\n" + competing))
+        assertNull(split(car = host + "\n" + competing.replace("10248", "10247")))
+        val similarName = competing.replace("com.baidu.BaiduMap", "com.oplus.ocar.other")
+        assertNull(split(map = card + "\n" + similarName))
+        assertNull(split(car = host + "\n" + similarName.replace("10248", "10247")))
+        assertEquals(pair, split(map = card + "\n" + competing.replace("10248", "0")))
+        assertNull(split(map = card.replace("10314", "10315")))
+        assertNull(split(map = card + "\n" + colorOsUcar(10247)))
+        assertNull(split(main = display(10247, false)))
+        assertNull(split(main = focus.replace("visible=false", "visible=true")))
+        assertNull(split(mobile = display(10248, false)))
+        assertNull(split(hosts = listOf(colorOsMain, colorOsMap, colorOsMap.copy(id = 10249))))
+    }
+
+    @Test fun carPlusSplitVideoIsAnExplicitCardProofAndNeverPromotesTheOldHudReply() {
+        val pair = CarPlusHudPair(colorOsMap.copy(carPlusDpi = 280), colorOsMain.copy(carPlusDpi = 320), "ef34", "ab12")
+        val video = requireNotNull(pair.videoSource())
+        val wire = video.wire()
+        val owner = CarWithSourceProvider.Oppo.packageName
+        val observation = CarWithMapObservation.parse(wire + "away", owner)
+        assertEquals(video, observation.source)
+        assertNull(observation.splitHud)
+        assertFalse(observation.focused!!)
+        assertNull(observation.parentId)
+        assertEquals(video, CarWithMapIdentity.parse(wire))
+        assertEquals(pair.card, video.displayOnly())
+        assertEquals(pair.host, video.carPlusSplitHost)
+        assertTrue(video.requiresWindowProof && video.boundCarPlusAmap && video.fastAmapCapture)
+        assertTrue(pair.matchesVideo(video))
+        assertNull(CarPlusHudPair.parse(wire))
+        assertNull(CarWithMapIdentity.parse(pair.wire()))
+        assertNull(CarWithMapObservation.parse(pair.wire() + "away", owner).source)
+        assertNull(CarWithMapObservation.parse(wire + "focused", owner).source)
+        assertNull(CarWithMapObservation.parse(wire, owner).source)
+        assertNull(CarWithMapObservation.parse(wire + "away", CarWithSourceProvider.Xiaomi.packageName).source)
+        assertNull(CarWithMapObservation.parse(wire + "away", "com.baidu.carlife.vivo").source)
+        for ((field, invalid) in listOf(1 to "ab12", 2 to "EF34", 3 to "0", 8 to "1", 11 to "0",
+            12 to pair.card.uniqueId, 14 to "10001", 15 to "android", 16 to "1", 19 to "71", 20 to "961",
+            21 to "1.0000", 22 to "not-a-surface")) {
+            val bad = wire.copyOf().also { it[field] = invalid }
+            assertNull(CarWithMapIdentity.parse(bad))
+            assertNull(CarWithMapObservation.parse(bad + "away", owner).source)
+        }
+        assertNull(CarWithMapIdentity.parse(wire.copyOfRange(0, wire.lastIndex)))
+        assertNull(CarWithMapIdentity.parse(wire + "extra"))
+    }
+
+    @Test fun eitherSplitWindowChangingRevokesTheOldCaptureAndHudProofOnTheSameMapId() {
+        val pair = CarPlusHudPair(colorOsMap, colorOsMain, "ef34", "ab12")
+        val first = requireNotNull(pair.videoSource())
+        for (changed in listOf(pair.copy(mapWindow = "c1"), pair.copy(hostWindow = "c2"),
+            pair.copy(host = pair.host.copy(carPlusDpi = 280)),
+            pair.copy(host = pair.host.copy(uniqueId = "virtual:replacement")))) {
+            val state = CarWithMapBindingState<Any>()
+            val service = Any()
+            val old = state.update(first, service)
+            val replacement = requireNotNull(changed.videoSource())
+            assertFalse(pair.matchesVideo(replacement))
+            assertFalse(state.verifyWindow(old) {
+                state.update(replacement, service)
+                true
+            })
+            val latest = requireNotNull(state.current)
+            assertNotEquals(old.generation, latest.generation)
+            assertEquals(0L, state.acquireWrite(old))
+            assertFalse(state.clearAfterCapture(old, 1L, 1L))
+            assertTrue(state.verifyWindow(latest) { changed.matchesVideo(it) })
+            val rebound = state.update(replacement, Any())
+            assertFalse(state.isCurrent(latest))
+            assertTrue(state.isCurrent(rebound))
+        }
+    }
+
     @Test fun colorOsRequiresACarPlusWindowOnTheExactDisplayAndTheOwnerOfTheExactMapToken() {
         val bound = colorOsMap.copy(windowToken = "abc10248", carPlusHostToken = "1234")
         assertEquals(bound, colorOsSelect())
+        assertNull(colorOsSelect(map = colorOsUcar(10248) + "\n  mRemoveOnExit=true"))
+        assertNull(colorOsSelect(car = colorOsCarWindow + "\n  mAnimatingExit=true"))
         assertEquals(bound, colorOsSelect(map = colorOsUcar(0) + "\n" + colorOsUcar(10248)))
         assertNull(colorOsSelect(map = colorOsUcar(0)))
         assertNull(colorOsSelect(map = colorOsUcar(10247) + "\n" + colorOsUcar(10248)))

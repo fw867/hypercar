@@ -64,7 +64,7 @@ internal object ShellInstrumentMap {
                     bound().also { current -> if (trackedWindow && !current) lostWindow = true }
                 }
             },
-            captureUid = { ownerUid -> captureLayers(id, plan, ownerUid, source?.contentWindow == true) },
+            captureUid = { ownerUid -> captureLayers(id, plan, ownerUid, earlyMirrorRetry(source)) },
             publish = publish@{ image ->
                 if (image.rowBytes != image.width * 4) return@publish null
                 val buffer = pixels.mapReadWrite()
@@ -89,8 +89,8 @@ internal object ShellInstrumentMap {
             if (!ShellCarWithMap.currentXiaomiAmap(source, false, onWindowLost)) return null
             return io.github.hypercar.carui.InstrumentMapWindow(token, uid / 100_000)
         }
-        if (direct && source?.boundCarPlusMap == true)
-            return ShellCarWithMap.captureCarPlusWindow(context, source, onWindowLost)
+        if (source?.boundCarPlusMap == true)
+            return ShellCarWithMap.captureCarPlusWindow(context, source, direct, onWindowLost)
         // System CarLife+ needs two full sections, each with its own capture budget.
         val displays = (if (source?.systemMapWindow == true) ShellCarWithMap.systemWindowDump("displays")
             else windowDump("displays", direct)) ?: return null
@@ -179,7 +179,10 @@ internal object ShellInstrumentMap {
         }
     }
 
-    private fun captureLayers(id: Int, plan: InstrumentMapCapture, uid: Int, contentWindow: Boolean): Bitmap? {
+    internal fun earlyMirrorRetry(source: CarWithMapIdentity?) =
+        source?.contentWindow == true || source?.boundCarPlusAmap == true
+
+    private fun captureLayers(id: Int, plan: InstrumentMapCapture, uid: Int, earlyRetry: Boolean): Bitmap? {
         val binder = windowService()
         val windowApi = Class.forName("android.view.IWindowManager")
         val wm = Class.forName("android.view.IWindowManager\$Stub").getMethod("asInterface", IBinder::class.java)
@@ -201,7 +204,7 @@ internal object ShellInstrumentMap {
             builderType.getMethod("setFrameScale", Float::class.javaPrimitiveType).invoke(builder, plan.scale)
             val args = filteredArgs(builder, uid)
             val capture = api.getMethod("captureLayers", argsType)
-            val shot = if (contentWindow) captureContentMirror { capture.invoke(null, args) }
+            val shot = if (earlyRetry) captureContentMirror { capture.invoke(null, args) }
                 else captureLatchedMirror { capture.invoke(null, args) }
             if (shot == null) return null
             val shotType = shot.javaClass
@@ -223,7 +226,7 @@ internal object ShellInstrumentMap {
         return capture()
     }
 
-    // A Xiaomi mirror often commits within one refresh. Try it early while
+    // A projected app mirror can commit within one refresh. Try it early while
     // retaining the same 40 ms wait budget and the original UID-filtered mirror.
     internal inline fun <T> captureContentMirror(waitMs: (Long) -> Unit = { Thread.sleep(it) }, capture: () -> T?): T? {
         capture()?.let { return it }

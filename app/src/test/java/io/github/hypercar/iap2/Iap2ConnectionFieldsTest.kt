@@ -4,6 +4,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2ConnectionFieldsTest {
+    @Test fun caseOnlyRawReportsShareRecoveryHistoryButOrdinaryPasswordsStayDistinct() {
+        val history = Iap2WifiCredentialHistory().forReceiver("10:11:22:33:44:55")
+        val key = "0123456789abcdef".repeat(4)
+        val ap = Iap2Messages.WifiConfiguration("fixture", key.uppercase(), 6, 2)
+        history.remember(ap)
+        val repeated = ap.copy(passphrase = key, securityType = 0, securityTypeDeclared = false)
+        assertEquals(2, history.resolveLegacy(repeated)?.securityType)
+        history.retireRecoveryCredential("fixture", key.uppercase(), 2)
+        assertTrue(history.isRetiredRecoveryCredential("fixture", key, 3))
+        assertNull(history.resolveLegacy(repeated))
+        history.retireRecoveryCredential("fixture", "ordinary-password", 2)
+        assertFalse(history.isRetiredRecoveryCredential("fixture", "ORDINARY-PASSWORD", 2))
+    }
+
+    @Test fun rawHexCaseIsStableAcrossBothStartLayoutsAndLegacyReports() {
+        val key = "abcdef0123456789".repeat(4)
+        val legacy = Iap2Csm.string(1, "fixture") + Iap2Csm.string(2, key.uppercase()) +
+            Iap2Csm.string(2, key) + Iap2Csm.u8(3, 2) + Iap2Csm.u8(4, 6)
+        val first = requireNotNull(Iap2Messages.parseWifiConfiguration(legacy))
+        assertEquals(key, first.passphrase)
+        val alternate = Iap2Csm.param(0, byteArrayOf(2, 3, 4, 5, 6, 7)) + legacy
+        for (fields in listOf(standard(password = key.uppercase(), security = 3) + Iap2Csm.string(1, key), alternate)) {
+            val ap = requireNotNull(Iap2Messages.parseStartSession(Iap2Csm.group(1, fields))?.wirelessAp)
+            assertEquals(key, ap.passphrase)
+            assertTrue(first.matchesCredentials(ap))
+        }
+        assertNull(Iap2Messages.parseWifiConfiguration(legacy + Iap2Csm.string(2, "1".repeat(64))))
+        assertNull(Iap2Messages.parseWifiConfiguration(Iap2Csm.string(1, "fixture") +
+            Iap2Csm.string(2, key.take(63)) + Iap2Csm.string(2, key.take(63).uppercase()) + Iap2Csm.u8(3, 2)))
+    }
+
     @Test fun wifiCredentialsRequireACompleteConsistentReport() {
         val ssid = Iap2Csm.string(1, "known-ap")
         val password = Iap2Csm.string(2, "known-pass")

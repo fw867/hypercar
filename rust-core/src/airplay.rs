@@ -582,7 +582,7 @@ async fn negotiate_connection(
     let local_focus = options.local_focus;
     let cluster = if options.wireless_box { None } else {
         crate::cluster_screen::Offer::prepare(&info, shared_secret.is_some(), p.mbux_screen_bootstrap,
-            p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff)
+            p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff, options.id9_instrument)
     };
     let (root, session_info, hevc_proposed, buffered_offered) = setup_and_read_info(
         &channel, &p.device_id, &p.device_name, timing.port, shared_secret.is_some(), info, p.mbux_screen_bootstrap, p.id9_screen_bootstrap, mbux_media_compat, p.bmw_capabilities, prefer_hevc, propose_buffered, Some(&mut *cleanup), p.wifi_mac_address.as_deref(), cluster, options).await?;
@@ -3915,11 +3915,21 @@ pub(crate) fn display_uuid(display: &Value) -> Option<String> {
 }
 
 /// Match the explicit main screen before considering the legacy type=0/unspecified form.
-fn select_id9_display(info: &Value) -> Option<&Value> {
+fn select_id9_display(info: &Value, bmw_id9: bool) -> Option<&Value> {
     let displays = info.get("displays")?.as_array()?;
+    let dual_panel = bmw_id9 && displays.iter().any(crate::cluster_screen::id9_auxiliary_layout);
     let valid = |d: &&Value| {
         let (w,h) = read_display_size(d);
-        w >= 2 && h >= 2 && w <= 16384 && h <= 16384 && display_uuid(d).is_some()
+        if !(2..=16384).contains(&w) || !(2..=16384).contains(&h) { return false; }
+        let Some(id) = display_uuid(d) else { return false; };
+        if !bmw_id9 { return true; }
+        // Both /info reads can precede instrument selection. A mislabelled
+        // IC/Stage cannot supply the main UUID, canvas or maxFPS. The CarKit
+        // uid may disqualify a conflicting declaration, never authorize it.
+        !crate::cluster_screen::mgu_reserved_panel(d, Some(id.trim())) &&
+            !crate::cluster_screen::id9_auxiliary_layout(d) &&
+            !crate::cluster_screen::mgu_reserved_panel(d, None) &&
+            (!dual_panel || crate::cluster_screen::panel_aliases_match(d, &id))
     };
     for kind in [Some(110), Some(0), None] {
         if let Some(display) = displays.iter().filter(valid).find(|d| match kind {
@@ -4068,11 +4078,11 @@ mod id9_tests {
     #[test]
     fn explicit_main_screen_wins_when_auxiliary_and_legacy_entries_come_first() {
         let info=Value::dict(vec![("displays",Value::array(vec![display("aux",111,2240),display("legacy",0,1024),display("main",110,2880)]))]);
-        let selected=select_id9_display(&info).unwrap();
+        let selected=select_id9_display(&info, true).unwrap();
         assert_eq!(selected.get("uuid").and_then(Value::as_str),Some("main"));
         assert_eq!(read_display_size(selected),(2880,960));
         for displays in [vec![display("aux",111,2240)],vec![display("bad",110,0)],vec![]] {
-            assert!(select_id9_display(&Value::dict(vec![("displays",Value::array(displays))])).is_none());
+            assert!(select_id9_display(&Value::dict(vec![("displays",Value::array(displays))]), true).is_none());
         }
     }
     #[test]
@@ -4335,7 +4345,7 @@ pub(crate) fn mgu_model_compatible(info: &Value) -> bool {
 }
 
 fn receiver_main_display<'a>(info: &'a Value, p: &AirplayParams) -> Option<&'a Value> {
-    if p.id9_screen_bootstrap { return select_id9_display(info); }
+    if p.id9_screen_bootstrap { return select_id9_display(info, SessionOptions::is_id9(p)); }
     if SessionOptions::is_mgu(p) && mgu_model_compatible(info) {
         return select_main(info, true);
     }
@@ -4436,7 +4446,7 @@ mod display_selection_tests {
         }
         let fallback = info(vec![auxiliary, main.clone(), empty.clone()]);
         assert_eq!(select_display(&fallback), Some(&empty));
-        assert_eq!(select_id9_display(&fallback), Some(&main));
+        assert_eq!(select_id9_display(&fallback, true), Some(&main));
         let ordinary = info(vec![display("no-size", Some(110)), main.clone()]);
         assert_eq!(select_display(&ordinary), Some(&main));
         let tied = info(vec![valid.clone(), panel(Value::int(0), "uuid", Value::str("later"))]);
@@ -4486,6 +4496,92 @@ mod display_selection_tests {
     }
 
     #[test]
+    fn id9_reserved_panels_never_become_main_even_before_alt_screen_negotiation() {
+        const IC: &str = "dd44b566-fa53-4893-b573-b6344b262958";
+        const STAGE: &str = "513c7fee-d270-4ee2-8c85-514d425899e4";
+        let mut p = buffered_profile_params_for_test();
+        let main = panel(Value::int(0), "uuid", Value::str("real-main"));
+        for id in [IC, STAGE] {
+            let bytes = uuid::Uuid::parse_str(id).unwrap().as_bytes().to_vec();
+            for (key, value) in [("uuid", Value::str(id)), ("UUID", Value::str(&id.to_uppercase())),
+                                 ("displayUUID", Value::Data(bytes))] {
+                for kind in [Some(110), Some(0), None] {
+                    let mut fields = vec![(key, value.clone()), ("widthPixels", Value::int(2880)),
+                        ("heightPixels", Value::int(960)), ("maxFPS", Value::int(30))];
+                    if let Some(kind) = kind { fields.push(("type", Value::int(kind))); }
+                    let wrong = Value::dict(fields);
+                    assert!(receiver_main_display(&info(vec![wrong.clone()]), &p).is_none());
+                    for screens in [vec![wrong.clone(), main.clone()], vec![main.clone(), wrong]] {
+                        assert_eq!(receiver_main_display(&info(screens), &p), Some(&main));
+                    }
+                }
+            }
+        }
+        let wrong = panel(Value::int(110), "uuid", Value::str(STAGE));
+        let both = info(vec![main, wrong.clone()]);
+        // Other profiles can reuse the ID9 startup order without BMW screen identities.
+        for (profile, desktop) in [("generic", false), ("bmw_id85", false), ("bmw_id9", true)] {
+            p.head_unit_profile = profile.into();
+            p.desktop_receiver = desktop;
+            assert_eq!(receiver_main_display(&both, &p), Some(&wrong));
+        }
+    }
+
+    #[test]
+    fn id9_known_auxiliary_layout_never_wins_main_selection_by_order_or_missing_type() {
+        let p = buffered_profile_params_for_test();
+        let main = panel(Value::int(0), "uuid", Value::str("real-main"));
+        let rect = |x, y, w, h| Value::dict(vec![("originXPixels", Value::int(x)), ("originYPixels", Value::int(y)),
+            ("widthPixels", Value::int(w)), ("heightPixels", Value::int(h))]);
+        for (w, h, area) in [
+            (2880, 960, rect(894,84,1922,716)),
+            (2240, 896, Value::dict(vec![("widthPixels", Value::int(2240)), ("heightPixels", Value::int(896)),
+                ("safeArea", rect(814,188,612,526))])),
+        ] {
+            for kind in [None, Some(0), Some(110)] {
+                let mut fields = vec![("uuid", Value::str("fc507e30-80a7-4fa4-9ff0-de15941b6641")),
+                    ("widthPixels", Value::int(w)), ("heightPixels", Value::int(h)),
+                    ("viewAreas", Value::array(vec![area.clone()]))];
+                if let Some(kind) = kind { fields.push(("type", Value::int(kind))); }
+                let aux = Value::dict(fields);
+                assert!(receiver_main_display(&info(vec![aux.clone()]), &p).is_none());
+                for screens in [vec![aux.clone(), main.clone()], vec![main.clone(), aux]] {
+                    assert_eq!(receiver_main_display(&info(screens), &p), Some(&main));
+                }
+            }
+        }
+        let ordinary = Value::dict(vec![("uuid", Value::str("regular")), ("type", Value::int(110)),
+            ("widthPixels", Value::int(2880)), ("heightPixels", Value::int(960)),
+            ("viewAreas", Value::array(vec![rect(895,84,1922,716)]))]);
+        assert_eq!(receiver_main_display(&info(vec![ordinary.clone(), main]), &p), Some(&ordinary));
+    }
+
+    #[test]
+    fn id9_main_requires_consistent_airplay_and_carkit_aliases_and_keeps_main_priority() {
+        let p = buffered_profile_params_for_test();
+        let main_id = "13997179-6b5c-4b0c-b182-4de0b4b3ff43";
+        let screen = |key, id: &str| Value::dict(vec![("type", Value::int(110)), ("uuid", Value::str(main_id)),
+            (key, Value::str(id)), ("widthPixels", Value::int(2880)), ("heightPixels", Value::int(960))]);
+        let main = screen("uid", &main_id.to_uppercase());
+        let legacy = panel(Value::int(0), "uuid", Value::str("legacy"));
+        let later = panel(Value::int(110), "uuid", Value::str("later"));
+        let stage = Value::dict(vec![("type", Value::int(111)), ("uuid", Value::str("fc507e30-80a7-4fa4-9ff0-de15941b6641")),
+            ("widthPixels", Value::int(2880)), ("heightPixels", Value::int(960)),
+            ("viewAreas", Value::array(vec![Value::dict(vec![("originXPixels", Value::int(894)),
+                ("originYPixels", Value::int(84)), ("widthPixels", Value::int(1922)), ("heightPixels", Value::int(716))])]))]);
+        let plain = screen("uid", "legacy-local-id");
+        assert_eq!(receiver_main_display(&info(vec![plain.clone()]), &p), Some(&plain));
+        for alias in ["uuid", "UUID", "displayUUID", "uid"] {
+            for id in ["513c7fee-d270-4ee2-8c85-514d425899e4", "other"] {
+                let wrong = screen(alias, id);
+                assert!(receiver_main_display(&info(vec![wrong.clone(), stage.clone()]), &p).is_none());
+                let list = info(vec![wrong, legacy.clone(), main.clone(), later.clone(), stage.clone()]);
+                assert_eq!(receiver_main_display(&list, &p), Some(&main));
+            }
+        }
+    }
+
+    #[test]
     fn receiver_compat_main_uses_valid_alias_when_primary_pixel_value_is_unusable() {
         for bad in [Value::int(0), Value::int(1), Value::int(16385), Value::str("bad"), Value::Real(24.5)] {
             let main = Value::dict(vec![("type",Value::int(110)),("uuid",Value::str("main")),
@@ -4494,7 +4590,7 @@ mod display_selection_tests {
                 ("width",Value::int(800)),("height",Value::int(480))]);
             let caps = Value::dict(vec![("displays",Value::array(vec![main]))]);
             assert_eq!(select_display(&caps).map(read_display_size), Some((1920,720)));
-            assert_eq!(select_id9_display(&caps).map(read_display_size), Some((1920,720)));
+            assert_eq!(select_id9_display(&caps, true).map(read_display_size), Some((1920,720)));
         }
     }
 
@@ -4513,7 +4609,7 @@ mod display_selection_tests {
             let parsed = bplist::parse(&bplist::encode(&root)).unwrap();
             let id = selected_uuid(&parsed);
             assert_eq!(id.as_deref(), Some("77"), "{key}");
-            assert_eq!(select_id9_display(&parsed), select_display(&parsed));
+            assert_eq!(select_id9_display(&parsed, true), select_display(&parsed));
             assert_eq!(build_screen_setup(42, id.as_deref().unwrap()), build_screen_setup(42, "77"));
             assert_eq!(id9_hid_ids(&parsed, id.as_deref()), vec![Value::int(2)]);
             assert_eq!(crate::display_layout::read(&parsed, 1280, 720, id.as_deref()).unwrap().view.h, 680);
@@ -4527,15 +4623,15 @@ mod display_selection_tests {
         let legacy = panel(Value::real(0.0), "uuid", Value::str("legacy"));
         let both = info(vec![main.clone(), legacy.clone()]);
         assert_eq!(select_display(&both), Some(&legacy));
-        assert_eq!(select_id9_display(&both), Some(&main));
+        assert_eq!(select_id9_display(&both, true), Some(&main));
         for kind in [Value::str("111"), Value::real(111.0), Value::real(110.5), Value::str("bad"), Value::bool(false)] {
             let aux = panel(kind, "uuid", Value::str("aux"));
             let only = info(vec![aux.clone()]);
             assert!(select_display(&only).is_none());
-            assert!(select_id9_display(&only).is_none());
+            assert!(select_id9_display(&only, true).is_none());
             let mixed = info(vec![aux, main.clone()]);
             assert_eq!(select_display(&mixed), Some(&main));
-            assert_eq!(select_id9_display(&mixed), Some(&main));
+            assert_eq!(select_id9_display(&mixed, true), Some(&main));
         }
     }
 
@@ -4552,11 +4648,11 @@ mod display_selection_tests {
         for invalid in [duplicate, conflict, panel(Value::int(110), "uuid", Value::Data(vec![0; 15]))] {
             let list = info(vec![invalid, legacy.clone()]);
             assert_eq!(select_display(&list), Some(&legacy));
-            assert_eq!(select_id9_display(&list), Some(&legacy));
+            assert_eq!(select_id9_display(&list, true), Some(&legacy));
         }
         let unbound = info(vec![Value::dict(vec![("type", Value::int(0))])]);
         assert!(select_display(&unbound).is_some());
-        assert!(select_id9_display(&unbound).is_none());
+        assert!(select_id9_display(&unbound, true).is_none());
     }
 
     #[test]
@@ -6759,6 +6855,10 @@ struct SessionOptions {
 }
 
 impl SessionOptions {
+    fn is_id9(p: &AirplayParams) -> bool {
+        p.head_unit_profile == "bmw_id9" && p.id9_screen_bootstrap && !p.desktop_receiver
+    }
+
     fn is_mgu(p: &AirplayParams) -> bool {
         p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff && !p.desktop_receiver
     }
@@ -6768,7 +6868,7 @@ impl SessionOptions {
             ccnc: p.ccnc_startup(),
             hcp3_diagnostics: p.head_unit_profile == "audi_hcp3" && !p.desktop_receiver,
             request_receiver_stats: p.request_receiver_stats,
-            id9_instrument: p.head_unit_profile == "bmw_id9" && p.id9_screen_bootstrap && !p.desktop_receiver,
+            id9_instrument: Self::is_id9(p),
             bmw_mgu: Self::is_mgu(p),
             local_focus: !p.is_wireless_box() && p.carwith_display.is_none() && !p.mbux_screen_bootstrap && !p.desktop_receiver,
             wireless_box: p.is_wireless_box(),
@@ -6787,6 +6887,10 @@ async fn setup_and_read_info(
     let request_receiver_stats = request_receiver_stats && !wireless_box;
     let prefer_hevc = prefer_hevc && !wireless_box;
     let cluster = cluster.filter(|_| !wireless_box);
+    if id9_instrument && cluster.is_some() {
+        // The first IC show/stop can race the authenticated /info response.
+        channel.cluster_ingress().track_pending_id9_selections();
+    }
     emit_log(&format!("AIRPLAY: session device name={device_name} statsCollectionEnabled={request_receiver_stats}"));
     let mut buffered_offered = propose_buffered && !wireless_box;
     let mut cluster_offered = cluster.is_some();
@@ -6922,9 +7026,9 @@ async fn setup_and_read_info(
         emit_log(&line);
     }
     if let Some(offer) = cluster.filter(|_| cluster_offered) {
-        let deferred = matches!(offer, crate::cluster_screen::Offer::AwaitingDisplays | crate::cluster_screen::Offer::BmwInstrument);
+        let deferred = !matches!(offer, crate::cluster_screen::Offer::Declared(_));
         if info_source == "session_info" {
-            if let Some(display) = offer.resolve_with_diagnostics(&info, &setup, |line| {
+            if let Some(display) = offer.resolve_with_diagnostics(&info, &setup, id9_instrument, |line| {
                 emit_log(&format!("CLUSTER: RTSP#{} /info {line}", channel.trace_id()));
             }) {
                 channel.cluster_ingress().configure_views(&display);

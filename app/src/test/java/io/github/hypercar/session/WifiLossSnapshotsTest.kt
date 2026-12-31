@@ -2,6 +2,7 @@ package io.github.hypercar.session
 
 import io.github.hypercar.iap2.RfcommClose
 import io.github.hypercar.iap2.RfcommTransport
+import io.github.hypercar.net.CtrlAckGate
 import io.github.hypercar.net.WifiRequestAssociation
 import org.junit.Assert.*
 import org.junit.Test
@@ -13,6 +14,59 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class WifiLossSnapshotsTest {
+    @Test fun delayedLossCannotRevokeTheReplacementCtrlListenerOnTheSameNetwork() {
+        val losses = WifiLossSnapshots<Int>(1)
+        val request = WifiRequestAssociation<Any, Int>(1)
+        val owner = Any()
+        request.register(owner)
+        request.available(owner, 7)
+        val old = requireNotNull(request.lostDelivery(owner, 7))
+        val gate = CtrlAckGate()
+        request.available(owner, 7)
+        val listener = gate.generation()
+        fun publish(loss: WifiRequestAssociation.Delivery) = gate.publishRevocation(
+            revokesListener = { true },
+            recordLoss = { losses.observeNetworkLoss(7) { request.ownsLoss(owner, loss) } },
+        ) { assertTrue(losses.observedNetworkLoss(7)) }
+
+        assertFalse(publish(old))
+        assertEquals(1, gate.write(listener, { true }) { 1 })
+        assertTrue(publish(requireNotNull(request.lostDelivery(owner, 7))))
+        assertNull(gate.write(listener, { true }) { error("lost listener wrote an ACK") })
+    }
+
+    @Test fun sameHandleRedeliveryRetiresOnlyItsOwnLossAndRejectsLateCallbacks() {
+        val losses = WifiLossSnapshots<Int>(1)
+        val request = WifiRequestAssociation<Any, Int>(1)
+        val owner = Any()
+        request.register(owner)
+        request.available(owner, 7)
+        val loss = request.lostDelivery(owner, 7)!!
+        val monitor = request.monitorLost(1, 7)!!
+        losses.observeNetworkLoss(7, monitor::isCurrent)
+        losses.observeNetworkLoss(8)
+        val old = RfcommClose({}) {}
+        assertSame(old, losses.first(7) { old })
+        assertSame(old, losses.first(8) { old })
+        losses.redelivered(7) { request.owns(7) }
+        assertTrue(losses.observedNetworkLoss(7))
+        request.available(owner, 7)
+        val newDelivery = requireNotNull(request.deliveryOf(7))
+        losses.redelivered(7) { request.deliveryOf(7) == newDelivery }
+        losses.observeNetworkLoss(7, monitor::isCurrent)
+        losses.observeNetworkLoss(7) { request.ownsLoss(owner, loss) }
+        assertFalse(losses.observedNetworkLoss(7))
+        assertNull(losses.first(7, monitor::isCurrent) { error("stale cutoff") })
+        assertTrue(losses.observedNetworkLoss(8))
+        assertSame(old, losses.first(8) { error("lost other network's cutoff") })
+        losses.bindRfcomm(7, 42)
+        val nextLoss = request.lostDelivery(owner, 7)!!
+        losses.observeNetworkLoss(7) { request.ownsLoss(owner, nextLoss) }
+        losses.redelivered(7) { request.deliveryOf(7) == newDelivery }
+        assertTrue(losses.observedNetworkLoss(7))
+        assertEquals(42L, losses.first(7) { RfcommClose({}, exactRegistration = it) {} }?.exactRegistration)
+    }
+
     @Test fun ctrlOnlyLeaseRetainsTheHotspotFirstPairGuardAcrossTargetChanges() {
         val targets = ProjectionTargetEpoch()
         var target = "A"

@@ -44,7 +44,7 @@ pub(crate) mod keyframe;
 
 #[derive(Clone, Copy)]
 enum VideoWrite<'a> {
-    Instrument { check: CheckedWrite<'a>, first_write_budget: Duration },
+    Instrument { check: CheckedWrite<'a>, first_write_budget: Duration, repeat_config: bool },
     External { check: CheckedWrite<'a> },
     M2ProPreview { check: CheckedWrite<'a> },
 }
@@ -951,7 +951,7 @@ impl ScreenSender {
                 self.w.write_all(bytes).await?;
                 return Ok(true);
             }
-            Some(VideoWrite::Instrument { check, first_write_budget }) => {
+            Some(VideoWrite::Instrument { check, first_write_budget, .. }) => {
                 tokio::time::timeout(first_write_budget, checked_prefix(&self.w, bytes, check))
                     .await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, InstrumentFirstWriteTimeout))??
             }
@@ -1056,9 +1056,10 @@ impl ScreenSender {
     }
 
     pub(crate) async fn send_instrument_map_while(&mut self, annexb: &[u8], pts_us: u64,
-        check: CheckedWrite<'_>, first_write_budget: Duration) -> std::io::Result<bool> {
+        check: CheckedWrite<'_>, first_write_budget: Duration, repeat_config: bool) -> std::io::Result<bool> {
         self.instrument_tcp_elapsed = Duration::ZERO;
-        self.send_video_access_unit(annexb, pts_us, FrameOrigin::Live, None, Some(VideoWrite::Instrument { check, first_write_budget })).await
+        self.send_video_access_unit(annexb, pts_us, FrameOrigin::Live, None,
+            Some(VideoWrite::Instrument { check, first_write_budget, repeat_config })).await
     }
 
     // Both VideoConfig and picture records of this access unit, from writable
@@ -1225,7 +1226,10 @@ impl ScreenSender {
         }
         if let (Some(s), Some(p)) = (sps, pps) {
             let changed = self.last_sps.as_deref() != Some(s) || self.last_pps.as_deref() != Some(p);
-            if changed || !self.config_sent {
+            // Scoped to this verified live AU. A denied prefix must not arm
+            // replay on a later clear frame or after a main-screen borrow.
+            let repeat = is_idr && matches!(scope, Some(VideoWrite::Instrument { repeat_config: true, .. }));
+            if changed || !self.config_sent || repeat {
                 let avcc = build_avcc(s, p);
                 if !avcc.is_empty() {
                     let size = crate::h264::avcc_dimensions(&avcc);
@@ -2138,14 +2142,14 @@ mod tests {
         sender.mark_instrument_map();
         sender.set_instrument_connection(336);
         let idr = [0,0,1,0x67,0x42,0,0x1e,0xf4,0,0,1,0x68,0xce,0x3c,0x80,0,0,1,0x65,0x88,0x84];
-        assert!(!sender.send_instrument_map_while(&idr, 1_000, &|_| None, Duration::from_millis(750)).await.unwrap());
+        assert!(!sender.send_instrument_map_while(&idr, 1_000, &|_| None, Duration::from_millis(750), false).await.unwrap());
         assert!(!sender.config_sent);
 
         let checks = AtomicUsize::new(0);
         let config_only = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
             (checks.fetch_add(1, Ordering::Relaxed) == 0).then(write)
         };
-        assert!(!sender.send_instrument_map_while(&idr, 2_000, &config_only, Duration::from_millis(750)).await.unwrap());
+        assert!(!sender.send_instrument_map_while(&idr, 2_000, &config_only, Duration::from_millis(750), false).await.unwrap());
         assert_eq!(checks.load(Ordering::Relaxed), 2);
         assert_eq!(sender.frame_counter, 0);
         let mut header = [0; HEADER_LEN];
@@ -2155,7 +2159,7 @@ mod tests {
         peer.read_exact(&mut body).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(40), peer.read_exact(&mut header)).await.is_err());
 
-        assert!(sender.send_instrument_map_while(&idr, 3_000, &|write| Some(write()), Duration::from_millis(750)).await.unwrap());
+        assert!(sender.send_instrument_map_while(&idr, 3_000, &|write| Some(write()), Duration::from_millis(750), false).await.unwrap());
         peer.read_exact(&mut header).await.unwrap();
         assert_eq!(header[4], OP_FRAME);
         body.resize(u32::from_le_bytes(header[..4].try_into().unwrap()) as usize, 0);
@@ -2166,10 +2170,10 @@ mod tests {
         assert!(report.contains("idr_gap_ms=-1 "));
         let config_at = sender.instrument_config_at().unwrap();
         sender.rearm_instrument_config();
-        assert!(!sender.send_instrument_map_while(&idr, 3_500, &|_| None, Duration::from_millis(750)).await.unwrap());
+        assert!(!sender.send_instrument_map_while(&idr, 3_500, &|_| None, Duration::from_millis(750), false).await.unwrap());
         assert_eq!(sender.instrument_config_at(), Some(config_at));
         assert_eq!(sender.frame_counter, 1);
-        assert!(sender.send_instrument_map_while(&idr, 4_000, &|write| Some(write()), Duration::from_millis(750)).await.unwrap());
+        assert!(sender.send_instrument_map_while(&idr, 4_000, &|write| Some(write()), Duration::from_millis(750), false).await.unwrap());
         for opcode in [OP_CONFIG, OP_FRAME] {
             tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut header)).await.unwrap().unwrap();
             assert_eq!(header[4], opcode);
@@ -2178,6 +2182,24 @@ mod tests {
         }
         assert!(crate::crypto::chacha_open(&key, &nonce64(1), &body, &header).is_ok());
         assert!(sender.instrument_idr_gap_ms.is_some());
+
+        // A withdrawn ID8.5 delayed refresh cannot leak into a clear frame
+        // or the next normal IDR after the main screen is returned.
+        let budget = Duration::from_millis(750);
+        let current = |write: &mut dyn FnMut() -> std::io::Result<usize>| Some(write());
+        assert!(!sender.send_instrument_map_while(&idr, 5_000, &|_| None, budget, true).await.unwrap());
+        assert!(sender.send_instrument_map_while(&idr, 6_000, &current, budget, false).await.unwrap());
+        checks.store(0, Ordering::Relaxed);
+        assert!(!sender.send_instrument_map_while(&idr, 7_000, &config_only, budget, true).await.unwrap());
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+        assert!(sender.send_instrument_map_while(&idr, 8_000, &current, budget, false).await.unwrap());
+        for opcode in [OP_FRAME, OP_CONFIG, OP_FRAME] {
+            tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut header)).await.unwrap().unwrap();
+            assert_eq!(header[4], opcode);
+            body.resize(u32::from_le_bytes(header[..4].try_into().unwrap()) as usize, 0);
+            peer.read_exact(&mut body).await.unwrap();
+        }
+        assert!(crate::crypto::chacha_open(&key, &nonce64(3), &body, &header).is_ok());
     }
 
     #[tokio::test]
@@ -2269,7 +2291,7 @@ mod tests {
         sample.extend_from_slice(&[0,0,1,0x68,0xce,0x3c,0x80,0,0,1,0x65,0x88,0x84]);
         let write = |write: &mut dyn FnMut() -> std::io::Result<usize>| Some(write());
         let budget = Duration::from_millis(750);
-        assert!(sender.send_instrument_map_while(&sample, 1_000, &write, budget).await.unwrap());
+        assert!(sender.send_instrument_map_while(&sample, 1_000, &write, budget, false).await.unwrap());
         for opcode in [OP_CONFIG, OP_FRAME] {
             let mut header = [0; HEADER_LEN];
             peer.read_exact(&mut header).await.unwrap();
@@ -2284,7 +2306,7 @@ mod tests {
         }
 
         let changed = [0,0,1,0x67,0x42,0,0x1e,0xf4,0,0,1,0x68,0xce,0x3c,0x80,0,0,1,0x41,0x88,0x84];
-        let error = sender.send_instrument_map_while(&changed, 2_000, &write, budget).await.unwrap_err();
+        let error = sender.send_instrument_map_while(&changed, 2_000, &write, budget, false).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(tokio::time::timeout(Duration::from_millis(40), peer.read_u8()).await.is_err());
     }
@@ -2329,10 +2351,10 @@ mod tests {
                 }
             }
         };
-        let send = sender.send_instrument_map_while(&idr, 1_000, &write_while_bound, Duration::from_millis(750));
+        let send = sender.send_instrument_map_while(&idr, 1_000, &write_while_bound, Duration::from_millis(750), false);
         let (sent, _) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(send, receive) }).await.unwrap();
         assert!(sent.unwrap());
-        assert!(!sender.send_instrument_map_while(&idr, 2_000, &write_while_bound, Duration::from_millis(750)).await.unwrap());
+        assert!(!sender.send_instrument_map_while(&idr, 2_000, &write_while_bound, Duration::from_millis(750), false).await.unwrap());
         assert_eq!(sender.frames_sent(), 1);
     }
 

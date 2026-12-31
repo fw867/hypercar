@@ -10,8 +10,10 @@ import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.net.BluetoothHotspot
 import io.github.hypercar.net.CarWifiApMemory
 import io.github.hypercar.net.CarWifiJoinPolicy
+import io.github.hypercar.net.RawWpaKey
 import io.github.hypercar.net.CarWifiRequestIdentity
 import io.github.hypercar.net.CtrlInvitation
+import io.github.hypercar.net.WifiRequestAssociation
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -89,7 +91,8 @@ internal object CarHotspotReconnect {
             network == boundNetwork && credentials.canRequestHotspot(hotspot)
     }
 
-    class Credentials(val ssid: String, val passphrase: String, val securityType: Int? = null) {
+    class Credentials(val ssid: String, passphrase: String, val securityType: Int? = null) {
+        val passphrase = RawWpaKey.canonical(passphrase)
         internal fun matchesLiveReport(receiver: String, endpoint: CarPlayEndpoint): Boolean =
             endpoint.bluetoothHotspot?.peer.equals(receiver, ignoreCase = true) &&
                 CarWifiRequestIdentity(ssid, passphrase, securityType)
@@ -255,6 +258,14 @@ internal object CarHotspotReconnect {
         fun matchesAssociatedAp(report: CarPlayEndpoint, observedBssid: String?): Boolean =
             canReuse(report) && CarWifiApMemory.matchesAdvertised(
                 report.bluetoothHotspot?.bssid, observedBssid, submittedAp?.bssid)
+
+        // BMW also uses compatibility after onUnavailable to classify its manual
+        // reconnect. Other profiles can only share a still-live raw WPA2 request.
+        fun sharesSubmission(report: CarPlayEndpoint, bmwRecovery: Boolean): Boolean =
+            if (bmwRecovery) canReuse(report)
+            else RawWpaKey.matches(credentials.passphrase) && report.wifiSecurityType != null &&
+                CarWifiJoinPolicy.security(credentials.securityType, credentials.passphrase) == CarWifiJoinPolicy.Security.WPA2 &&
+                canReuse(report, requireLive = true)
     }
 
     /** Serialize endpoint arrivals with the decision to activate on a cached network. */
@@ -320,6 +331,16 @@ internal object CarHotspotReconnect {
         private val wake = Channel<Unit>(Channel.CONFLATED)
         private var latestReceivedCredentials: CarPlayEndpoint? = null
         private var latestCtrlCredentials: CarPlayEndpoint? = null
+        // Scoped to this inbox and the exact retained Wi-Fi lease. Route fields
+        // (including a late 0x4301 address) are not part of requestNetwork identity.
+        private class FailedRawJoin(val report: CarPlayEndpoint, val owner: Any?, val handle: Long?,
+                                    val delivery: WifiRequestAssociation.Delivery?) {
+            fun matches(next: CarPlayEndpoint): Boolean =
+                report.sourceIsCurrent && report.sourceGeneration === next.sourceGeneration &&
+                    report.bluetoothHotspot == next.bluetoothHotspot && report.matchesHotspotRequest(next) &&
+                    (next.wifiChannel?.takeIf { it > 0 } ?: report.wifiChannel) == report.wifiChannel
+        }
+        private var failedRawJoin: FailedRawJoin? = null
         private var wifiRecovery: WifiRecovery? = null
         private var closed = false
 
@@ -476,6 +497,7 @@ internal object CarHotspotReconnect {
         }
 
         private fun noteFreshCtrlCredentials(endpoint: CarPlayEndpoint) {
+            if (failedRawJoin?.matches(endpoint) == false) failedRawJoin = null
             latestCtrlCredentials = endpoint
             onFreshCredentialsEnqueued(endpoint)
         }
@@ -552,6 +574,39 @@ internal object CarHotspotReconnect {
             newestPendingCredentials()?.let { !matchesApplied(it) } == true
         }
 
+        fun rememberFailedRawJoin(report: CarPlayEndpoint, owner: Any?, handle: Long?,
+                                  delivery: WifiRequestAssociation.Delivery? = null) = synchronized(lock) {
+            if (closed || !report.sourceIsCurrent || report.passphrase?.let(RawWpaKey::matches) != true)
+                return@synchronized
+            val failed = FailedRawJoin(report, owner, handle, delivery)
+            // A successor may already have been queued during rollback.
+            if (newestPendingCredentials()?.let(failed::matches) != false) failedRawJoin = failed
+        }
+
+        fun repeatsFailedRawJoin(report: CarPlayEndpoint, owner: Any?, handle: Long?,
+                                 delivery: WifiRequestAssociation.Delivery? = null): Boolean = synchronized(lock) {
+            val failed = failedRawJoin ?: return@synchronized false
+            if (failed.owner !== owner || failed.handle != handle || failed.delivery != delivery || !failed.matches(report)) {
+                failedRawJoin = null
+                return@synchronized false
+            }
+            true
+        }
+
+        // Drain only credential-only duplicates. Leave any new route for normal processing.
+        fun consumeFailedRawRepeats(failed: CarPlayEndpoint) = synchronized(lock) {
+            if (failed.passphrase?.let(RawWpaKey::matches) != true) return@synchronized
+            while (pending.isNotEmpty()) {
+                val first = pending.first()
+                val next = first.endpoint
+                if (!first.freshAtEnqueue || next.sourceGeneration !== failed.sourceGeneration ||
+                    !next.legacyWifiConfiguration || next.airPlayPort != 0 || next.ipAddresses.isNotEmpty() ||
+                    next.gateway != null || next.bluetoothHotspot != failed.bluetoothHotspot ||
+                    next.wifiChannel != failed.wifiChannel || !failed.matchesHotspotRequest(next)) break
+                pending.removeFirst()
+            }
+        }
+
         fun joinChannelChanged(endpoint: CarPlayEndpoint): Boolean {
             val latest = newestCredentials(endpoint)
             return endpoint.bluetoothHotspot == latest.bluetoothHotspot && endpoint.matchesHotspotRequest(latest) &&
@@ -564,7 +619,10 @@ internal object CarHotspotReconnect {
                 checkJoinChannel && joinChannelChanged(endpoint)
 
         fun beginWifiRecovery(lost: CarWifiRequestIdentity?, deadlineMillis: Long) = synchronized(lock) {
-            if (!closed && wifiRecovery?.deadlineMillis != deadlineMillis) wifiRecovery = WifiRecovery(lost, deadlineMillis)
+            if (!closed && wifiRecovery?.deadlineMillis != deadlineMillis) {
+                failedRawJoin = null
+                wifiRecovery = WifiRecovery(lost, deadlineMillis)
+            }
         }
 
         private fun timelyReplacement(recovery: WifiRecovery): CarPlayEndpoint? {
@@ -695,6 +753,7 @@ internal object CarHotspotReconnect {
             pending.clear()
             latestReceivedCredentials = null
             latestCtrlCredentials = null
+            failedRawJoin = null
             wifiRecovery = null
         }
     }
@@ -750,6 +809,24 @@ internal object CarHotspotReconnect {
         }
 
         fun provisionalRequest(network: N): R? = state.get().takeIf { it.provisional && it.network == network }?.request
+
+        // The failed replacement's address, AP and credentials are never copied.
+        // A live cache delivery on the same car can earn a new listener ticket
+        // only after the caller independently verifies the old route.
+        fun revalidateCtrl(expected: CtrlBinding<R, N>, failed: CarPlayEndpoint, revision: Long,
+                           verifyRoute: () -> Boolean): Boolean {
+            val before = state.get()
+            val password = failed.passphrase ?: return false
+            if (!before.provisional || before.ctrlBinding !== expected || revision <= expected.credentialRevision ||
+                !failed.sourceIsCurrent || failed.fromInvite || failed.proactive ||
+                !failed.bluetoothHotspot?.peer.equals(expected.receiver, true) ||
+                !RawWpaKey.matches(password) ||
+                CarWifiJoinPolicy.security(failed.wifiSecurityType, password) != CarWifiJoinPolicy.Security.WPA2 ||
+                !verifyRoute() || !failed.sourceIsCurrent) return false
+            val renewed = CtrlBinding(expected.request, expected.network, expected.receiver,
+                expected.ssid, expected.bssid, revision)
+            return state.compareAndSet(before, before.copy(ctrlBinding = renewed))
+        }
 
         fun clear(request: R) {
             val previous = state.get()

@@ -9,6 +9,7 @@ pub(crate) struct SourceCadence {
     pictures: u64,
     bytes: u64,
     syncs: u64,
+    source_sps: Option<(u32, u32)>,
     last_picture: Option<Instant>,
     last_sync: Option<Instant>,
     max_gap: Duration,
@@ -26,7 +27,17 @@ impl SourceCadence {
         self.bind(self.connection);
     }
 
-    pub(super) fn observe(&mut self, now: Instant, sync: bool, bytes: usize) {
+    pub(super) fn observe_live(&mut self, now: Instant, sync: bool, bytes: usize,
+                              codec: crate::video_format::VideoCodec, nals: &[&[u8]]) {
+        // Sample only the first live sync of this reporting window. Never substitute
+        // INIT/ACK dimensions or parameter sets from a cached GOP for an absent SPS.
+        if self.connection.is_some() && sync && self.syncs == 0 {
+            self.source_sps = crate::carlife::source_dimensions_from_nals(codec, nals);
+        }
+        self.observe(now, sync, bytes);
+    }
+
+    fn observe(&mut self, now: Instant, sync: bool, bytes: usize) {
         if self.connection.is_none() { return; }
         self.start.get_or_insert(now);
         self.pictures += 1;
@@ -48,7 +59,8 @@ impl SourceCadence {
         if elapsed < Duration::from_secs(10) { return None; }
         let ms = |d: Option<Duration>| d.map_or_else(|| "na".to_string(), |v| v.as_millis().to_string());
         let age = |t: Option<Instant>| ms(t.map(|t| now.saturating_duration_since(t)));
-        let report = format!("conn={} windowMs={} frames={} fps={:.2} kbps={:.0} maxGapMs={} idleMs={} idrs={} maxIdrGapMs={} idrAgeMs={}",
+        let sps = self.source_sps.map_or_else(|| "na".to_string(), |(w, h)| format!("{w}x{h}"));
+        let report = format!("conn={} windowMs={} frames={} fps={:.2} kbps={:.0} maxGapMs={} idleMs={} idrs={} maxIdrGapMs={} idrAgeMs={} sourceSps={sps}",
             connection?, elapsed.as_millis(), self.pictures, self.pictures as f64 / elapsed.as_secs_f64(),
             self.bytes as f64 * 0.008 / elapsed.as_secs_f64(), self.max_gap.as_millis(),
             age(self.last_picture), self.syncs, ms(self.max_sync_gap), age(self.last_sync));
@@ -87,6 +99,18 @@ mod tests {
             stats.lock().observe(end, false, 128);
             assert!(stats.lock().report(Some(id), end + Duration::from_secs(10)).is_none());
         }
+    }
+
+    #[test]
+    fn hevc_source_size_expires_with_its_reporting_window() {
+        let mut stats = SourceCadence::default();
+        let start = Instant::now();
+        let sps = crate::hevc::tests::fixture_sps();
+        stats.bind(Some(1));
+        stats.observe_live(start, true, 1024, crate::video_format::VideoCodec::Hevc,
+            &[&[0x40, 1, 12], &sps, &[0x44, 1, 0xc0], &[38, 1, 0x80]]);
+        assert!(stats.report(Some(1), start + Duration::from_secs(10)).unwrap().contains("sourceSps=1920x1080"));
+        assert!(stats.report(Some(1), start + Duration::from_secs(20)).unwrap().contains("sourceSps=na"));
     }
 
     #[test]

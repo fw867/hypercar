@@ -51,7 +51,8 @@ internal class WifiChannelHistory {
         if (attempt < latestAttempt) return Trial(attempt, false)
         latestAttempt = attempt
         val digest = MessageDigest.getInstance("SHA-256")
-        for (part in listOf(hotspot.peer.uppercase(), hotspot.ssid, channel.toString(), security.toString(), password)) {
+        for (part in listOf(hotspot.peer.uppercase(), hotspot.ssid, channel.toString(), security.toString(),
+                RawWpaKey.canonical(password))) {
             val bytes = part.toByteArray()
             digest.update(bytes.size.toByte())
             digest.update(bytes)

@@ -177,7 +177,8 @@ impl Feed {
             }
             let mut idr=false;
             let mut picture=false;
-            for nal in crate::screen::annexb_nals(data) {
+            let nals = crate::screen::annexb_nals(data);
+            for &nal in &nals {
                 let kind=match codec {VideoCodec::H264=>nal[0]&31, VideoCodec::Hevc=>crate::hevc::nal_type(nal).unwrap_or(255)};
                 idr |= match codec {VideoCodec::H264=>kind==5, VideoCodec::Hevc=>matches!(kind,19..=21)};
                 picture |= match codec {VideoCodec::H264=>matches!(kind,1..=5), VideoCodec::Hevc=>kind<=31};
@@ -194,7 +195,9 @@ impl Feed {
                 }
             }
             if picture {
-                if let Some(stats) = &self.cadence { stats.lock().observe(Instant::now(), idr, data.len()); }
+                if let Some(stats) = &self.cadence {
+                    stats.lock().observe_live(Instant::now(), idr, data.len(), codec, &nals);
+                }
             }
             if idr {self.clear_video();self.since=Some(Instant::now());self.replay_wait=None;}
             if self.since.is_some() {
@@ -257,7 +260,6 @@ impl Feed {
 }
 
 struct Prepared {
-    system: bool,
     theme: Option<crate::carlife::theme::ThemeSource>,
     owner: u64, hub: Arc<CarLifeHub>, feed: Arc<Mutex<Feed>>,
     display: crate::carlife::DisplayRequest, microphone: Option<Arc<crate::mic_probe::ProbeControl>>,
@@ -378,13 +380,13 @@ fn prepare_source(
     }));
     let sink = feed.clone();
     let task=tokio::spawn(async move {while let Some(event)=events.recv().await {sink.lock().receive(event);}});
-    slot.current=Some(Prepared{system,owner,hub,feed,display,microphone,vehicle_gps,theme,source_budget,stop,task});
+    slot.current=Some(Prepared{owner,hub,feed,display,microphone,vehicle_gps,theme,source_budget,stop,task});
     drop(slot);
     crate::emit_log(&format!("CARWITH-SOURCE: owner={owner} seven-channel service prepared independently of AirPlay"));
     Ok(())
 }
 pub(crate) struct Attachment {
-    pub cadence: Option<Arc<Mutex<SourceCadence>>>,
+    pub cadence: Arc<Mutex<SourceCadence>>,
     pub theme: Option<Arc<crate::carlife::theme::ThemeLink>>,
     pub media_rate:tokio::sync::watch::Receiver<Option<u32>>,
     pub hub:Arc<CarLifeHub>, pub events:mpsc::UnboundedReceiver<(CarLifeEvent, FrameOrigin)>,
@@ -394,10 +396,10 @@ pub(crate) struct InputLease(pub Arc<CarLifeHub>);
 impl Drop for InputLease {fn drop(&mut self) {self.0.release_touch();}}
 pub(crate) fn attach(owner:u64)->Result<Attachment,String> {
     let slot=SOURCE.lock();let source=slot.current.as_ref().filter(|s|s.owner==owner).ok_or("CarWith source not prepared for this attempt")?;
-    let cadence = (!source.system).then(|| Arc::new(Mutex::new(SourceCadence::default())));
+    let cadence = Arc::new(Mutex::new(SourceCadence::default()));
     let (media_rate, events, compact) = {
         let mut feed = source.feed.lock();
-        feed.cadence = cadence.clone();
+        feed.cadence = Some(cadence.clone());
         (feed.media_rate.subscribe(), feed.attach(), feed.replay_wait.is_some())
     };
     source.hub.request_keyframe();
@@ -704,7 +706,7 @@ mod tests {
         prepare(711, &config, None, None).unwrap();
         let next_engine = attach(711).unwrap();
         assert!(Arc::ptr_eq(&first.hub, &next_engine.hub));
-        assert!(!Arc::ptr_eq(first.cadence.as_ref().unwrap(), next_engine.cadence.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(&first.cadence, &next_engine.cadence));
         let confirmed = *next_engine.display.borrow();
         assert!(confirmed.confirmed);
         assert_eq!(confirmed.effective_fps(config.carwith_fps()), 50);
@@ -714,7 +716,8 @@ mod tests {
         let hint = crate::carlife::SystemCanvasHint { size: (2880, 960), is_current: Arc::new(|| true) };
         prepare(712, &system_config, Some(hint), None).unwrap();
         let system = attach(712).unwrap();
-        assert!(system.cadence.is_none());
+        let reattached = attach(712).unwrap();
+        assert!(!Arc::ptr_eq(&system.cadence, &reattached.cadence));
         let system_hint = *system.display.borrow();
         stop(712);
         assert_eq!(system_hint.size, (0, 0));
@@ -783,6 +786,29 @@ mod tests {
         let mut kinds = Vec::new();
         while let Ok((CarLifeEvent::VideoFrame{data,..}, FrameOrigin::Cached)) = rx.try_recv() {kinds.push(data[4]);}
         assert_eq!(kinds,vec![0x67,0x68,0x65,0x41]);
+    }
+
+    #[test]
+    fn cadence_samples_live_sps_not_encoder_ack_or_cached_parameters() {
+        let stats = Arc::new(Mutex::new(SourceCadence::default()));
+        let mut feed = Feed { cadence: Some(stats.clone()), ..Feed::default() };
+        feed.receive(CarLifeEvent::EncoderResolution { width: 1910, height: 834 });
+        let sps = [0x67, 0x42, 0xc0, 0x28, 0xda, 0x01, 0xe0, 0x08, 0x9f, 0x97, 1, 1, 1, 2];
+        let sync = || CarLifeEvent::VideoFrame {
+            pts_us: 1,
+            data: [&[0, 0, 0, 1][..], &sps, &[0, 0, 0, 1, 0x65, 0x80]].concat(),
+        };
+        feed.receive(sync());
+        let _rx = feed.attach();
+        stats.lock().bind(Some(10));
+        let report = |id| stats.lock().report(Some(id), Instant::now() + Duration::from_secs(10)).unwrap();
+        feed.receive(sync());
+        feed.receive(video(0x41));
+        let first = report(10);
+        assert!(first.contains("frames=2 ") && first.contains("sourceSps=1920x1080"), "{first}");
+        stats.lock().bind(Some(11));
+        feed.receive(video(0x65));
+        assert!(report(11).contains("sourceSps=na"));
     }
 
     #[test]

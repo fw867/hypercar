@@ -14,6 +14,7 @@ pub(crate) mod vehicle_gps;
 pub(crate) mod theme;
 mod log_sampling;
 mod video;
+pub(crate) use video::source_dimensions_from_nals;
 mod recovery;
 use recovery::{ListenerWait, SyncRetry};
 pub(crate) mod microphone;

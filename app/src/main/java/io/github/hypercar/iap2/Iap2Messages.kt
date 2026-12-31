@@ -1,5 +1,6 @@
 ﻿package io.github.hypercar.iap2
 
+import io.github.hypercar.net.RawWpaKey
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
@@ -292,7 +293,7 @@ object Iap2Messages {
     ) {
         internal fun agreesWith(current: WifiConfiguration): Boolean =
             (ssid == null || ssid == current.ssid) &&
-                (passphrase == null || passphrase == current.passphrase) &&
+                (passphrase == null || RawWpaKey.same(passphrase, current.passphrase)) &&
                 (bssid == null || bssid == current.bssid) &&
                 (channel == null || channel == current.channel ||
                     current.channel == 0 && (ssid != null || bssid != null)) &&
@@ -456,7 +457,10 @@ object Iap2Messages {
             field.value.decodeToString(throwOnInvalidSequence = true).trimEnd('\u0000')
         }.getOrNull()?.takeUnless { '\u0000' in it }
         fun uniqueText(id: Int): String? {
-            val values = params[id]?.map { text(it) ?: return null }?.distinct() ?: return null
+            val values = params[id]?.map {
+                val value = text(it) ?: return null
+                if (id == WIFI_PASSPHRASE) RawWpaKey.canonical(value) else value
+            }?.distinct() ?: return null
             return values.singleOrNull()
         }
         fun uniqueByte(id: Int, default: Int): Int? {
@@ -638,11 +642,14 @@ object Iap2Messages {
     private fun decodeStartSessionWirelessGroup(group: List<Iap2Csm.Param>, layout: WirelessLayout): StartSessionWirelessGroup? {
         val fields = group.groupBy { it.id }
         val layoutB = layout == WirelessLayout.WIFI_CONFIGURATION
+        val passwordField = if (layoutB) 2 else 1
         // Textual and binary fields can share a number across layouts. Compare
         // textual values without padding and compare binary values by content.
         val credentialFields = (0..2).associateWith { id ->
             val values = fields[id].orEmpty().distinctBy { field ->
-                if (layoutB && id == 0) wirelessBssid(field) ?: field else wirelessText(field) ?: field
+                if (layoutB && id == 0) wirelessBssid(field) ?: field
+                else if (id == passwordField) wirelessText(field)?.let(RawWpaKey::canonical) ?: field
+                else wirelessText(field) ?: field
             }
             if (values.size > 1) return null
             values.singleOrNull()
@@ -666,7 +673,7 @@ object Iap2Messages {
             wirelessText(it)?.takeIf { name -> name.isNotBlank() && name.toByteArray(Charsets.UTF_8).size <= 32 }
                 ?: return null
         }
-        val passphrase = credentialFields[if (layoutB) 2 else 1]?.let { wirelessText(it) ?: return null }
+        val passphrase = credentialFields[passwordField]?.let { RawWpaKey.canonical(wirelessText(it) ?: return null) }
         val channel = numeric[channelField]?.singleOrNull()
         val security = numeric[securityField]?.singleOrNull()
         val bssid = if (layoutB) wirelessBssid(credentialFields[0]) else null

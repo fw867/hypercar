@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.IBinder
 import android.os.SystemClock
 import io.github.hypercar.core.CarWithMapIdentity
+import io.github.hypercar.core.CarPlusHudPair
 import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.session.StartupRequirements
 import io.github.hypercar.carui.InstrumentMapWindow
@@ -65,6 +66,13 @@ private fun retiredMapLayer(line: String) =
 
 // A resize can replace the drawing surface without replacing the activity or
 // window. Never carry a sample over that boundary. Exclude volatile layout seqs.
+private fun surfaceKeyOf(line: String): String? {
+    if (!line.substringAfter('=').startsWith("Surface(")) return null
+    val match = mapSurfaceId.find(line)?.groupValues ?: return null
+    if (match[2].all { it == '0' }) return null
+    return match[1].ifEmpty { "0" } + "." + match[2]
+}
+
 private fun mapSurfaceKey(fields: List<String>, uid: Int, mini: Boolean): String? {
     var surface: String? = null
     var dpi: String? = null
@@ -74,10 +82,7 @@ private fun mapSurfaceKey(fields: List<String>, uid: Int, mini: Boolean): String
         if (retiredMapLayer(line)) return null
         when {
             line.startsWith("mSurfaceController=") || line.startsWith("mSurface=") -> {
-                if (!line.substringAfter('=').startsWith("Surface(")) return null
-                val match = mapSurfaceId.find(line)?.groupValues ?: return null
-                if (match[2].all { it == '0' }) return null
-                val key = match[1].ifEmpty { "0" } + "." + match[2]
+                val key = surfaceKeyOf(line) ?: return null
                 if (surface != null && surface != key) return null
                 surface = key
             }
@@ -177,14 +182,18 @@ internal fun projectedWindows(inTime: () -> Boolean = { true },
     }
 }
 
+// Drop layout, decor and transition history before scanning the same display
+// section for focus, IME and top-window evidence on both screens.
+private fun projectedDisplayLines(lines: List<String>) = lines.filter {
+    "Display: mDisplayId=" in it || "mCurrentFocus=" in it || "mImeWindow=" in it ||
+        "type=ime" in it || "mTopFullscreenOpaqueWindowState=" in it
+}
+
 private inline fun combinedWindows(lines: List<String>, unsupported: () -> ProjectedWindows?): ProjectedWindows? {
     val boundary = lines.indexOfFirst { it.isWindowHeader() }
     if (boundary > 0 && lines.first().startsWith("WINDOW MANAGER DISPLAY CONTENTS")) {
         // Keep complete lines (including Xiaomi's joined display headers).
-        val displays = lines.subList(0, boundary).filter {
-            "Display: mDisplayId=" in it || "mCurrentFocus=" in it || "mImeWindow=" in it ||
-                "type=ime" in it || "mTopFullscreenOpaqueWindowState=" in it
-        }
+        val displays = projectedDisplayLines(lines.subList(0, boundary))
         // A partial dump may already contain a complete old card but omit
         // the competing fullscreen window. Require the end of the window list.
         val end = lines.indexOfLast { it.trimStart().startsWith("mGlobalConfiguration=") }
@@ -195,18 +204,24 @@ private inline fun combinedWindows(lines: List<String>, unsupported: () -> Proje
     return unsupported()
 }
 
+internal sealed interface CarPlusDiscovery {
+    class Video(val source: CarWithMapIdentity, val displays: List<String>) : CarPlusDiscovery
+    class Hud(val pair: CarPlusHudPair) : CarPlusDiscovery
+    class Away(val reason: String) : CarPlusDiscovery
+}
+
 // Cache only a short negative capability hint. Capture, post-capture and TCP
 // verification must each observe a new snapshot, even on a static card.
 internal class CarPlusCombinedQuery {
     private data class Backoff(val until: Long, val window: CarWithMapIdentity?)
     @Volatile private var backoff: Backoff? = null
 
-    fun read(source: CarWithMapIdentity, deadline: Long, now: () -> Long,
+    fun read(source: CarWithMapIdentity?, deadline: Long, now: () -> Long,
         query: (String) -> List<String>?,
         select: (List<String>, List<String>) -> Pair<CarWithMapIdentity, InstrumentMapWindow>?
     ): Pair<CarWithMapIdentity, InstrumentMapWindow>? {
         val started = now()
-        if (!source.boundCarPlusMap || started >= deadline) return null
+        if ((source != null && !source.boundCarPlusMap) || started >= deadline) return null
         val wait = backoff
         if (wait != null && started < wait.until && (wait.window == null || wait.window == source)) return null
         // Include visible non-app windows as well. ColorOS may use a system
@@ -234,14 +249,60 @@ internal class CarPlusCombinedQuery {
         if (expired()) return null
         val result = dump?.let { select(it.displays, it.windows) }
         if (expired()) return null
+        // The compact dump can omit SurfaceController even though "windows"
+        // reports it. Recheck missing fields, but never retry an explicit token
+        // or layer change against another snapshot of this frame.
+        if (result != null && source?.carPlusSplitHost != null) {
+            val seen = result.first
+            val omitted = (seen.carPlusMapLayer == null && source.carPlusMapLayer != null) ||
+                (seen.carPlusHostLayer == null && source.carPlusHostLayer != null)
+            if (omitted && seen.sameSplitWindows(source) &&
+                (seen.carPlusMapLayer == null || seen.carPlusMapLayer == source.carPlusMapLayer) &&
+                (seen.carPlusHostLayer == null || seen.carPlusHostLayer == source.carPlusHostLayer)) {
+                backoff = Backoff(started + 2_000L, source)
+                return null
+            }
+        }
         // A ROM may omit the host or the display section. Recheck with the
         // original full queries; never splice half a dump into another one.
         if (result == null) backoff = when {
             windowsOnly -> Backoff(started + 30_000L, null)
-            dump == null -> Backoff(started + 2_000L, source)
+            dump == null || source == null -> Backoff(started + 2_000L, source)
             else -> Backoff(started + 250L, source) // IME, overlapping windows or a temporarily hidden host
         }
         return result
+    }
+
+    // Some ROMs omit the card's explicit null focus only in "visible".
+    // Trust a complete video result immediately. Before downgrading to HUD,
+    // select again from two fresh sections, never from a mixture of the two.
+    fun discover(now: () -> Long, query: (String, Long) -> List<String>?,
+        select: (List<String>, List<String>, (CarPlusHudPair) -> Unit, (String) -> Unit) ->
+            Pair<CarWithMapIdentity, InstrumentMapWindow>?): CarPlusDiscovery {
+        val start = now()
+        val fast = start + 120L
+        val deadline = start + 500L // below one observer interval, independent of frame reads
+        var focus: List<String> = emptyList()
+        val quick = read(null, fast, now, { query(it, fast) }) { displays, windows ->
+            focus = displays
+            select(displays, windows, {}, {})?.takeUnless { (source, _) ->
+                // Only a full query can establish that this ROM does not
+                // supply layer identities. Frame checks can then stay fast.
+                source.carPlusSplitHost != null && (source.carPlusMapLayer == null || source.carPlusHostLayer == null)
+            }
+        }
+        if (quick != null) return CarPlusDiscovery.Video(quick.first, focus)
+        var stage = "display"
+        val full = carPlusSections({ now() < deadline }) {
+            if (it == "windows") stage = "window"
+            query(it, deadline)
+        } ?: return CarPlusDiscovery.Away(if (now() >= deadline) "dump_timeout stage=$stage" else "${stage}_dump_failed")
+        var reason = "no_verified_carplus_window"
+        var hud: CarPlusHudPair? = null
+        val video = select(full.displays, full.windows, { hud = it }, { reason = it })
+        if (now() >= deadline) return CarPlusDiscovery.Away("dump_timeout stage=selection")
+        if (video != null) return CarPlusDiscovery.Video(video.first, full.displays)
+        return hud?.let { CarPlusDiscovery.Hud(it) } ?: CarPlusDiscovery.Away(reason)
     }
 }
 
@@ -364,10 +425,68 @@ internal fun visibleProjectedMap(candidates: List<CarWithMapIdentity>, displays:
     return selected?.takeUnless { it.first.id in occupied }
 }
 
-// A system virtual display alone is not proof of Car+ ownership. Require a window
-// attributed by WindowManager to the installed Car+ UID on this very display.
+// A card may have explicit null focus, but not missing focus or an opaque
+// window belonging to a different activity. The host must own the focus.
+private fun splitDisplayMatches(displays: List<String>, id: Int, title: String, card: Boolean): Boolean {
+    var focused = false
+    var conflict = false
+    val complete = forDisplayLines(displays.asSequence(), id) { raw ->
+        val line = raw.trim()
+        if (line.startsWith("mCurrentFocus=")) {
+            if (focused || (line != "mCurrentFocus=$title" && !(card && line == "mCurrentFocus=null")))
+                conflict = true
+            focused = true
+        }
+        if (line.startsWith("mTopFullscreenOpaqueWindowState=") &&
+            line != "mTopFullscreenOpaqueWindowState=null" && line != "mTopFullscreenOpaqueWindowState=$title")
+            conflict = true
+    }
+    return complete && focused && !conflict
+}
+
+// Only promote a HUD pair to video when both activity records are unambiguous.
+// The caller has already authenticated the package UIDs and visibility. Some
+// ColorOS builds omit SurfaceController, but an explicitly invalid layer fails.
+// Empty means omitted. A null return must never be upgraded to video.
+private fun splitWindowLayer(fields: List<String>): String? {
+    var owner = false
+    var display = false
+    var layer: String? = null
+    for (raw in fields) {
+        val line = raw.trimStart()
+        when {
+            line.startsWith("mDisplayId=") -> {
+                if (display) return null
+                display = true
+            }
+            line.startsWith("mOwnerUid=") -> {
+                if (owner) return null
+                owner = true
+            }
+            line.startsWith("mSurfaceController=") || line.startsWith("mSurface=") -> {
+                val key = surfaceKeyOf(line) ?: return null
+                if (layer != null && layer != key) return null
+                layer = key
+            }
+        }
+    }
+    return if (owner && display) layer.orEmpty() else null
+}
+
+// Some ColorOS launcher windows carry a private title instead of an activity.
+// They still need the exact focus record, installed host UID and package.
+private fun carPlusTitle(title: String, pkg: String): Boolean {
+    val component = title.substringAfter(' ').substringAfter(' ').removeSuffix("}")
+    if (component.isBlank() || '{' in component || '}' in component) return false
+    return '/' !in component || component.startsWith("$pkg/") && activityClass.matches(component.substringAfter('/'))
+}
+
+// Prefer a Car+ host on the map display. A separate host is eligible only
+// under the stricter two-display proof, never by display geometry alone.
 internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: List<String>,
     windows: List<String>, carUid: Int, amapUid: () -> Int? = { null },
+    splitHud: ((CarPlusHudPair) -> Unit)? = null,
+    splitVideo: Boolean = false,
     reject: (String) -> Unit = {}): Pair<CarWithMapIdentity, InstrumentMapWindow>? {
     fun denied(reason: String): Nothing? {
         reject(reason)
@@ -396,28 +515,68 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
     var mapVerified = !anonymous
     var hostFailure: String? = null
     var hostElsewhere = false
+    val sibling = if ((splitVideo || splitHud != null) && anonymous && candidates.size == 2)
+        candidates.singleOrNull { it.id != source.id && it.id > 0 && it.type == 5 &&
+            it.ownerPackage.isEmpty() && it.ownerUid == 1000 } else null
+    val siblingFocus = sibling?.let { instrumentMapFocus(displays.asSequence(), it.id) }
+        ?.substringAfter("mCurrentFocus=")?.trim()?.takeIf { it.startsWith("Window{") }
+    var siblingToken: String? = null
+    var mapTitle: String? = null
+    var hostLayer: String? = null
+    var mapLayer: String? = null
+    var unsafeVideo = false
+    val checkPair = splitVideo && siblingFocus != null && carUid != mapUid
+    var competingActivity = false
     var hostIdentityMismatch = false
     val hostPackage = CarWithSourceProvider.Oppo.packageName
     val hosts = mutableSetOf<String>()
     val headers = windows.indices.filter { windows[it].trimStart().startsWith("Window #") }
     for ((index, start) in headers.withIndex()) {
         val identity = windowIdentity.find(windows[start])?.groupValues ?: continue
-        if (identity[2].toIntOrNull() != map.userId) continue
         val fields = windows.subList(start + 1, headers.getOrElse(index + 1) { windows.size })
         val display = fields.firstOrNull { "mDisplayId=" in it }
             ?.let { windowDisplayId.find(it)?.groupValues?.get(1)?.toIntOrNull() }
-        // A host on another display is diagnostic evidence only. Don't inspect
-        // unrelated phone windows or issue another window dump on this path.
-        if (display != source.id && (display == null || display <= 0 || hostPackage !in windows[start])) continue
-        val owner = fields.firstOrNull { "mOwnerUid=" in it }?.let { windowOwner.find(it)?.groupValues } ?: continue
-        val hostMatches = owner[2] == hostPackage && owner[1].toIntOrNull() == carUid
+        // The other screen can prove the host. It is never a pixel source.
+        val onSibling = sibling != null && display == sibling.id
+        if (!onSibling && display != source.id && (display == null || display <= 0 || hostPackage !in windows[start])) continue
+        if (identity[2].toIntOrNull() != map.userId) {
+            if (checkPair && (onSibling || display == source.id) && visibleMapSurface(fields)) unsafeVideo = true
+            continue
+        }
+        val owner = fields.firstOrNull { "mOwnerUid=" in it }?.let { windowOwner.find(it)?.groupValues }
+        val hostMatches = owner != null && owner[2] == hostPackage && owner[1].toIntOrNull() == carUid
+        // A package prefix or a class name containing the host's name does not
+        // make another visible activity part of the Car+ desktop.
+        if (sibling != null && (display == source.id || onSibling) && '/' in windows[start] &&
+            !(display == source.id && identity[1] == map.token) && !hostMatches && visibleMapSurface(fields))
+            competingActivity = true
+        if (checkPair && display == source.id && identity[1] != map.token &&
+            (owner?.get(1)?.toIntOrNull() == mapUid || '/' in windows[start]) && visibleMapSurface(fields))
+            unsafeVideo = true
+        if (owner == null) continue
         if (display != source.id) {
             if (hostMatches) hostElsewhere = true
+            if (hostMatches && onSibling &&
+                siblingFocus != null && windows[start].trimEnd().endsWith(" $siblingFocus:") &&
+                visibleMapSurface(fields) && fields.none(::retiredMapLayer)) {
+                if (siblingToken != null) unsafeVideo = true
+                siblingToken = identity[1]
+                if (checkPair && siblingFocus.startsWith("Window{${identity[1]} u${map.userId} ") &&
+                    siblingFocus.endsWith('}') && carPlusTitle(siblingFocus, hostPackage))
+                    hostLayer = splitWindowLayer(fields)
+            }
             continue
         }
         val focused = focus != null && windows[start].trimEnd().endsWith(" $focus:")
         if (identity[1] == map.token) {
             if (anonymous && owner[2] == "com.autonavi.minimap" && owner[1].toIntOrNull() == mapUid) {
+                if (fields.any(::retiredMapLayer)) return denied("amap_window_retiring")
+                if (checkPair) {
+                    mapLayer = splitWindowLayer(fields)
+                    if (mapVerified || ucarWindowHeader(windows[start]) != map || !visibleMapSurface(fields) ||
+                        mapLayer == null) unsafeVideo = true
+                    mapTitle = windows[start].trimEnd().substringAfter("Window #").substringAfter(' ').removeSuffix(":")
+                }
                 mapVerified = true
                 if (focused) focusedToken = map.token
             }
@@ -433,6 +592,7 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
             fields.none { it.trim() == "isVisible=true" } -> "carplus_host_hidden"
             fields.none { it.trim() == "isOnScreen=true" } -> "carplus_host_offscreen"
             anonymous && fields.any { "mObscured=true" in it } -> "carplus_host_obscured"
+            anonymous && fields.any(::retiredMapLayer) -> "carplus_host_retiring"
             else -> null
         }
         if (failure != null) {
@@ -443,6 +603,20 @@ internal fun carPlusMapWindow(candidates: List<CarWithMapIdentity>, displays: Li
         if (focused) focusedToken = identity[1]
     }
     if (!mapVerified) return denied("unverified_amap_owner")
+    if (hosts.isEmpty() && sibling != null && !competingActivity && hostFailure == null && !hostIdentityMismatch &&
+        (focus == null || focusedToken == map.token)) {
+        siblingToken?.let { token ->
+            val pair = CarPlusHudPair(source.displayOnly(), sibling, map.token, token)
+            val title = mapTitle
+            if (hostLayer != null && mapLayer != null && !unsafeVideo && title != null && siblingFocus != null &&
+                splitDisplayMatches(displays, source.id, title, card = true) &&
+                splitDisplayMatches(displays, sibling.id, siblingFocus, card = false)) {
+                pair.videoSource(mapLayer?.takeIf { it.isNotEmpty() }, hostLayer?.takeIf { it.isNotEmpty() })
+                    ?.let { return it to map }
+            }
+            if (splitHud != null && pair.valid()) splitHud(pair)
+        }
+    }
     if (hosts.isEmpty()) return denied(hostFailure ?: when {
         hostIdentityMismatch -> "carplus_host_identity_mismatch"
         hostElsewhere -> "carplus_host_other_display"
@@ -481,6 +655,23 @@ private fun systemMapWindow(candidates: List<CarWithMapIdentity>, displays: List
         return null
     }
     return source.copy(windowToken = visible.token) to visible
+}
+
+// With one focused UCar in the entire snapshot the current display is the
+// only possible match. The caller still checks its live DisplayInfo at the
+// capture/write boundary. Split cards always need a fresh inventory of both.
+internal fun carPlusProofCandidates(source: CarWithMapIdentity, displays: List<String>, windows: List<String>,
+    enumerate: () -> List<CarWithMapIdentity>): List<CarWithMapIdentity> {
+    if (source.carPlusSplitHost != null || !source.boundCarPlusMap ||
+        instrumentMapWindow(displays.asSequence(), source.id)?.token != source.windowToken) return enumerate()
+    var found = false
+    for (line in windows) {
+        if (!line.isWindowHeader()) continue
+        val window = ucarWindowHeader(line) ?: continue
+        if (found || window.token != source.windowToken) return enumerate()
+        found = true
+    }
+    return if (found) listOf(source.displayOnly()) else enumerate()
 }
 
 /** One immutable window dump distinguishes a cached card from the active full map. */
@@ -572,12 +763,13 @@ internal object ShellCarWithMap {
     }.getOrDefault(false)
 
     private fun verifiedCarPlusWindow(context: Context, hosts: List<CarWithMapIdentity>, displays: List<String>,
-        windows: List<String>, reject: (String) -> Unit = {}): Pair<CarWithMapIdentity, InstrumentMapWindow>? {
+        windows: List<String>, splitHud: ((CarPlusHudPair) -> Unit)? = null,
+        reject: (String) -> Unit = {}): Pair<CarWithMapIdentity, InstrumentMapWindow>? {
         val pm = context.packageManager
         val uid = pm.getApplicationInfo(CarWithSourceProvider.Oppo.packageName, 0).uid
         val selected = carPlusMapWindow(hosts, displays, windows, uid, amapUid = {
             runCatching { pm.getApplicationInfo("com.autonavi.minimap", 0).uid }.getOrNull()
-        }, reject = reject) ?: return null
+        }, splitHud = splitHud, splitVideo = true, reject = reject) ?: return null
         if (!trustedCarPlusHost(context, selected.first)) {
             reject("unverified_carplus_host")
             return null
@@ -615,31 +807,41 @@ internal object ShellCarWithMap {
     }
 
     private val carPlusCombined = CarPlusCombinedQuery()
+    // Discovery may run concurrently with a frame. Share neither answers
+    // nor a slow discovery's capability backoff with the frame verifier.
+    private val carPlusDiscovery = CarPlusCombinedQuery()
+    private val discoveryShell = CarPlusShellProof()
 
-    private fun currentCarPlusPair(context: Context, displays: List<String>, windows: List<String>):
+    private fun currentCarPlusPair(context: Context, source: CarWithMapIdentity, displays: List<String>, windows: List<String>):
         Pair<CarWithMapIdentity, InstrumentMapWindow>? {
-        val (api, service) = manager()
-        return verifiedCarPlusWindow(context, candidates(api, service, CarWithSourceProvider.Oppo.packageName),
-            displays, windows)
+        val hosts = carPlusProofCandidates(source, displays, windows) {
+            val (api, service) = manager()
+            candidates(api, service, CarWithSourceProvider.Oppo.packageName)
+        }
+        return verifiedCarPlusWindow(context, hosts, displays, windows)
     }
 
     private fun combinedCarPlusWindow(context: Context, source: CarWithMapIdentity, deadline: Long) =
         carPlusCombined.read(source, deadline, SystemClock::elapsedRealtime,
             { ShellInstrumentMap.binderWindowDump(it, deadline) },
-            { displays, windows -> currentCarPlusPair(context, displays, windows) })
+            { displays, windows -> currentCarPlusPair(context, source, displays, windows) })
 
-    private fun carPlusSection(section: String, deadline: Long) =
+    private fun carPlusSection(section: String, deadline: Long, shell: CarPlusShellProof = carPlusShell,
+        binderDeadline: Long = deadline) =
         carPlusProofDump({ SystemClock.elapsedRealtime() < deadline },
-            { ShellInstrumentMap.binderWindowDump(section, deadline) },
-            { carPlusShell.read(deadline, SystemClock::elapsedRealtime) { ShellInstrumentMap.shellWindowDump(section, it) } })
+            { ShellInstrumentMap.binderWindowDump(section, binderDeadline) },
+            { shell.read(deadline, SystemClock::elapsedRealtime) { ShellInstrumentMap.shellWindowDump(section, it) } })
 
-    internal fun captureCarPlusWindow(context: Context, source: CarWithMapIdentity,
+    internal fun captureCarPlusWindow(context: Context, source: CarWithMapIdentity, direct: Boolean,
         onWindowLost: () -> Unit): InstrumentMapWindow? {
-        val deadline = SystemClock.elapsedRealtime() + 120L
+        // Preserve the independent dumpsys fallback for oversized Binder
+        // sections, but never wait several seconds on each half of a sample.
+        val deadline = SystemClock.elapsedRealtime() + if (direct) 120L else 240L
         return carPlusCaptureProof(source, { SystemClock.elapsedRealtime() < deadline },
-            combined = { combinedCarPlusWindow(context, source, deadline) },
-            query = { carPlusSection(it, deadline) },
-            select = { displays, windows -> currentCarPlusPair(context, displays, windows) },
+            combined = { if (direct) combinedCarPlusWindow(context, source, deadline) else null },
+            query = { section -> if (direct) carPlusSection(section, deadline)
+                else carPlusShell.read(deadline, SystemClock::elapsedRealtime) { ShellInstrumentMap.shellWindowDump(section, it) } },
+            select = { displays, windows -> currentCarPlusPair(context, source, displays, windows) },
             onWindowLost = onWindowLost)
     }
 
@@ -653,7 +855,7 @@ internal object ShellCarWithMap {
                 SystemClock.elapsedRealtime() < deadline
             return carPlusWriteProof(source, { SystemClock.elapsedRealtime() < deadline },
                 query = { carPlusSection(it, deadline) },
-                select = { displays, windows -> currentCarPlusPair(context, displays, windows)?.first },
+                select = { displays, windows -> currentCarPlusPair(context, source, displays, windows)?.first },
                 stillBound = { matches(context, source) })
         }
         if (source.contentWindow || source.systemMapWindow)
@@ -689,19 +891,12 @@ internal object ShellCarWithMap {
 
     fun currentSystemWindow(context: Context, source: CarWithMapIdentity, displays: List<String>,
         direct: Boolean, onWindowLost: () -> Unit): InstrumentMapWindow? {
+        if (source.carPlusOwner) return null
         val (api, service) = manager()
-        val windows by lazy {
-            if (source.systemMapWindow) systemWindowDump("windows")
+        val owned = candidates(api, service, source.ownerPackage).filter { it.ownerUid == source.ownerUid }
+        val windows = if (source.systemMapWindow) systemWindowDump("windows")
             else ShellInstrumentMap.windowDump("windows", direct)
-        }
-        val selected = if (source.carPlusOwner) {
-            val details = windows ?: return null
-            if (!completeCarPlusDump(displays) || !completeCarPlusDump(details)) return null
-            verifiedCarPlusWindow(context, candidates(api, service, CarWithSourceProvider.Oppo.packageName), displays, details)
-        } else {
-            val owned = candidates(api, service, source.ownerPackage).filter { it.ownerUid == source.ownerUid }
-            visibleProjectedMap(owned, displays, windows ?: return null) { layerUid(context, it) }
-        }
+        val selected = visibleProjectedMap(owned, displays, windows ?: return null) { layerUid(context, it) }
         if (selected == null || selected.first != source) {
             onWindowLost()
             return null
@@ -764,33 +959,46 @@ internal object ShellCarWithMap {
         if (candidates.isEmpty()) return away(if (!carPlus && !diagnostic.isNullOrEmpty())
             "no_carwith_candidate" else "no_virtual_display")
         if (matches.isEmpty() && !carPlus) return away("unverified_owner")
+        fun carPlusReply(source: CarWithMapIdentity, displays: List<String>): Array<String> {
+            if (!matchesDisplays(api, service, source)) return away("display_identity_changed")
+            // A card can own input focus on its private screen while Car+ is
+            // showing the launcher on the host. Don't announce fullscreen.
+            val focused = source.carPlusSplitHost == null &&
+                instrumentMapWindow(displays.asSequence(), source.id)?.userId == source.ownerUid / 100_000
+            return source.wire() + if (focused) "focused" else "away"
+        }
+        fun hudReply(pair: CarPlusHudPair): Array<String> {
+            if (read(api, service, pair.card.id, true, requirePowered = true) != pair.card ||
+                read(api, service, pair.host.id, true, requirePowered = true) != pair.host)
+                return away("display_identity_changed")
+            return pair.wire()
+        }
+        if (carPlus) {
+            val result = carPlusDiscovery.discover(SystemClock::elapsedRealtime, { section, deadline ->
+                if (section == "visible") ShellInstrumentMap.binderWindowDump(section, deadline)
+                else carPlusSection(section, deadline, discoveryShell, minOf(deadline, SystemClock.elapsedRealtime() + 120L))
+            }) { displays, windows, hud, reject ->
+                verifiedCarPlusWindow(context, candidates, displays, windows, hud, reject)
+            }
+            return when (result) {
+                is CarPlusDiscovery.Video -> carPlusReply(result.source, result.displays)
+                is CarPlusDiscovery.Hud -> hudReply(result.pair)
+                is CarPlusDiscovery.Away -> away(result.reason)
+            }
+        }
         // One bounded query for all candidates, independent of frame capture and off the UI thread.
         val combined = if (owner == CarWithSourceProvider.Xiaomi.packageName)
             runCatching { projectedWindows { ShellInstrumentMap.binderWindowDump(it) } }.getOrNull() else null
-        var dumpTimedOut = false
-        fun observed(section: String): List<String>? {
-            dumpTimedOut = false
-            val timeout = { dumpTimedOut = true }
-            return carPlusProofDump({ true },
-                { ShellInstrumentMap.binderWindowDump(section, onTimeout = timeout) },
-                { ShellInstrumentMap.shellWindowDump(section, onTimeout = timeout) }, timeout)
-        }
-        fun failure(stage: String) = away(if (dumpTimedOut) "dump_timeout stage=$stage" else "${stage}_dump_failed")
-        val windows = combined?.displays ?: (if (carPlus) observed("displays") else ShellInstrumentMap.windowDump("displays"))
-            ?: return if (carPlus) failure("display") else null
+        val windows = combined?.displays ?: ShellInstrumentMap.windowDump("displays") ?: return null
         val details by lazy {
-            combined?.windows ?: if (carPlus) observed("windows").orEmpty() else ShellInstrumentMap.windowDump("windows").orEmpty()
+            combined?.windows ?: ShellInstrumentMap.windowDump("windows").orEmpty()
         }
-        val selected = if (carPlus) {
-            if (details.isEmpty()) return failure("window")
-            var reason = "no_verified_carplus_window"
-            verifiedCarPlusWindow(context, candidates, windows, details) { reason = it }?.first ?: return away(reason)
-        } else if (owner == CarWithSourceProvider.Xiaomi.packageName) {
+        val selected = if (owner == CarWithSourceProvider.Xiaomi.packageName) {
             xiaomiMapDisplay(matches, windows, { details }) { layerUid(context, it) }
         } else activeCarWithMapDisplay(matches, windows, { layerUid(context, it) }) { details }
         if (selected != null) {
             if (read(api, service, selected.id, selected.carPlusOwner, requirePowered = selected.requiresWindowProof) != selected.displayOnly())
-                return if (carPlus) away("display_identity_changed") else null
+                return null
             if (!selected.carPlusOwner && !dedicatedOwner(context, selected)) return null
         }
         if (selected?.contentWindow == true) return selected.wire() + projectedWindowFocus(selected, windows)
@@ -818,8 +1026,15 @@ internal object ShellCarWithMap {
     fun matches(context: Context, source: CarWithMapIdentity): Boolean {
         val (api, service) = manager()
         if (source.carPlusOwner && source.windowToken == null) return false
-        return read(api, service, source.id, source.carPlusOwner, requirePowered = source.requiresWindowProof) == source.displayOnly() &&
+        return matchesDisplays(api, service, source) &&
             if (source.carPlusOwner) trustedCarPlusHost(context, source) else dedicatedOwner(context, source)
+    }
+
+    private fun matchesDisplays(api: Class<*>, service: Any, source: CarWithMapIdentity): Boolean {
+        if (read(api, service, source.id, source.carPlusOwner, requirePowered = source.requiresWindowProof) != source.displayOnly())
+            return false
+        val host = source.carPlusSplitHost ?: return true
+        return read(api, service, host.id, true, requirePowered = true) == host
     }
 
     // Discovery runs off the capture path. If the bounded Binder dump failed,
@@ -901,7 +1116,7 @@ private inline fun carPlusSections(inTime: () -> Boolean, query: (String) -> Lis
     val displays = query("displays")?.takeIf(::completeCarPlusDump) ?: return null
     if (!inTime()) return null
     val windows = query("windows")?.takeIf(::completeCarPlusDump) ?: return null
-    return if (inTime()) ProjectedWindows(displays, windows) else null
+    return if (inTime()) ProjectedWindows(projectedDisplayLines(displays), windows) else null
 }
 
 // One budget per observation, including fallback. A timeout is a missed frame,

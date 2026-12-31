@@ -12,6 +12,17 @@ class WifiChannelHistoryTest {
 
     private fun miss(attempt: Long) = history.finish(begin(attempt), true, attempt * 70_000 + 60_000)
 
+    @Test fun onlyRawHexCasePreservesChannelHistory() {
+        for (password in listOf("abcdef01".repeat(8), "ordinary-password")) {
+            history = WifiChannelHistory()
+            assertEquals(1, history.finish(begin(1, password = password), true, 130_000))
+            val raw = password.length == 64
+            assertEquals(if (raw) 2 else 1,
+                history.finish(begin(2, password = password.uppercase()), true, 200_000))
+            assertEquals(raw, begin(3, password = password).fullScan)
+        }
+    }
+
     @Test fun temporaryPolicyRequiresFreshBmwChannelWithoutApOrReconnect() {
         fun eligible(bmw: Boolean = true, sdk: Int = 37, channel: Int = 157, reconnect: Boolean = false,
                      learned: Boolean = false, explicit: Boolean = false) =

@@ -12,9 +12,15 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     interface MonitorLoss {
         fun confirm()
         fun retain()
+        fun isCurrent(): Boolean
     }
 
     private inner class ObservedLoss(val observedAttempt: Long, val observedDelivery: Long, val network: N) : MonitorLoss {
+        private val observedOwner = callback
+        override fun isCurrent() = synchronized(this@WifiRequestAssociation) {
+            callback === observedOwner && attempt == observedAttempt && delivery == observedDelivery
+        }
+
         override fun confirm() = synchronized(this@WifiRequestAssociation) {
             if (attempt == observedAttempt && delivery == observedDelivery && association == network)
                 association = null
@@ -51,8 +57,13 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
         association.takeIf { current(owner, expectedAttempt) }
     data class Delivery(val attempt: Long, val sequence: Long)
     @Synchronized fun deliveryOf(network: N): Delivery? = if (owns(network)) Delivery(attempt, delivery) else null
+    // A monitor may be installed after specifier onLost, while the process
+    // binding is still being verified. Pin that delivery even in this gap.
+    @Synchronized fun monitorDelivery(): Delivery? = if (callback != null) Delivery(attempt, delivery) else null
     @Synchronized fun unchangedSince(token: Delivery): Boolean =
         !finished && attempt == token.attempt && delivery == token.sequence && callback != null
+    @Synchronized fun ownsLoss(owner: O, loss: Delivery): Boolean =
+        callback === owner && association == null && unchangedSince(loss)
     @Synchronized fun owns(network: N): Boolean = callback != null && association == network
     @Synchronized fun available(owner: O, network: N): Boolean {
         if (callback !== owner || unavailableSignal?.get() == true) return false
@@ -70,14 +81,23 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
         return true
     }
 
-    @Synchronized fun monitorLost(monitorAttempt: Long, network: N): MonitorLoss? {
-        if (attempt != monitorAttempt || association != network) return null
+    @Synchronized fun monitorLost(monitorAttempt: Long, network: N, watched: Delivery? = null): MonitorLoss? {
+        if (attempt != monitorAttempt || callback == null || watched != null && !unchangedSince(watched)) return null
+        // The specifier may have cleared this delivery before the monitor saw
+        // the same loss. Guard deferred cleanup, but do not queue a second
+        // marker for a specifier callback that already arrived.
+        if (association == null) return ObservedLoss(attempt, delivery, network)
+        if (association != network) return null
         val pending = monitoredLosses.getOrPut(network) { ArrayDeque() }
         return pending.lastOrNull()?.takeIf { it.observedAttempt == attempt && it.observedDelivery == delivery }
             ?: ObservedLoss(attempt, delivery, network).also(pending::addLast)
     }
 
-    @Synchronized fun lost(owner: O, network: N, boundFallback: Boolean = false): Long? {
+    fun lost(owner: O, network: N, boundFallback: Boolean = false): Long? =
+        lostDelivery(owner, network, boundFallback)?.attempt
+
+    // Capture the delivery before yielding to the asynchronous loss verifier.
+    @Synchronized fun lostDelivery(owner: O, network: N, boundFallback: Boolean = false): Delivery? {
         if (callback !== owner) return null
         val monitored = monitoredLosses[network]?.let { pending ->
             val first = pending.removeFirst()
@@ -87,7 +107,7 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
         if (monitored != null && (monitored.observedAttempt != attempt || monitored.observedDelivery != delivery)) return null
         if (association != network && (association != null || (!boundFallback && monitored == null))) return null
         association = null
-        return attempt
+        return Delivery(attempt, delivery)
     }
     @Synchronized fun cancelPending(owner: O, expectedAttempt: Long? = null): O? {
         if (!current(owner, expectedAttempt) || association != null) return null
@@ -107,6 +127,9 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     }
     @Synchronized fun release(): O? {
         val previous = callback
+        // An old delivery must not match a newly registered callback during
+        // the interval before that callback's first onAvailable.
+        if (previous != null) delivery++
         callback = null
         unavailableSignal = null
         association = null

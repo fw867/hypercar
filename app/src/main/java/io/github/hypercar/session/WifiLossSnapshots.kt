@@ -29,8 +29,19 @@ internal class WifiLossSnapshots<N>(val attempt: Long) {
         }
     }
 
-    @Synchronized fun observeNetworkLoss(network: N) {
-        if (!retired) lostNetworks = lostNetworks + network
+    @Synchronized fun observeNetworkLoss(network: N, current: () -> Boolean = { true }): Boolean {
+        if (retired || !current()) return false
+        lostNetworks = lostNetworks + network
+        return true
+    }
+
+    // A new Android delivery can reuse the lost Network within this same attempt.
+    // Only its owner may reopen that handle. Other networks keep their first cutoff.
+    @Synchronized fun redelivered(network: N, current: () -> Boolean) {
+        if (retired || network !in lostNetworks || !current()) return
+        lostNetworks = lostNetworks - network
+        snapshots.remove(network)
+        rfcommBindings.remove(network)
     }
 
     fun observedNetworkLoss(network: N): Boolean = network in lostNetworks
@@ -42,8 +53,8 @@ internal class WifiLossSnapshots<N>(val attempt: Long) {
         return true
     }
 
-    @Synchronized fun first(network: N, capture: (Long?) -> RfcommClose?): RfcommClose? {
-        if (retired) return null
+    @Synchronized fun first(network: N, current: () -> Boolean = { true }, capture: (Long?) -> RfcommClose?): RfcommClose? {
+        if (retired || !current()) return null
         if (!snapshots.containsKey(network)) snapshots[network] = capture(rfcommBindings.remove(network)?.registration)
         return snapshots[network]
     }

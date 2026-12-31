@@ -67,7 +67,7 @@ data class CarPlayEndpoint(
         } } == true
     internal fun changesHotspotCredentials(next: CarPlayEndpoint): Boolean =
         ssid != null && next.ssid != null && ssid != next.ssid ||
-            passphrase != null && next.passphrase != null && (passphrase != next.passphrase ||
+            passphrase != null && next.passphrase != null && (!io.github.hypercar.net.RawWpaKey.same(passphrase, next.passphrase) ||
                 ssid != null && next.ssid != null && !matchesHotspotRequest(next))
     internal val sourceIsCurrent: Boolean get() = sourceGeneration?.isCurrent != false
 

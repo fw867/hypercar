@@ -7,6 +7,127 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WifiRequestAssociationTest {
+    @Test fun monitorInstalledWhileBindingSurvivesSpecifierLossCannotClaimARedelivery() {
+        val request = WifiRequestAssociation<Any, Int>(1)
+        val owner = Any()
+        request.register(owner)
+        request.available(owner, 7)
+        val loss = requireNotNull(request.lostDelivery(owner, 7))
+        assertNull(request.deliveryOf(7))
+        val watched = requireNotNull(request.monitorDelivery())
+        assertEquals(loss, watched)
+        assertTrue(request.monitorLost(1, 7, watched)!!.isCurrent())
+        request.available(owner, 7)
+        assertNull(request.monitorLost(1, 7, watched))
+        assertTrue(request.owns(7))
+        assertEquals(request.monitorDelivery(), request.lostDelivery(owner, 7))
+    }
+
+    @Test fun replacingAnUndeliveredRegistrationAlsoRetiresItsMonitor() {
+        val request = WifiRequestAssociation<Any, Int>(1)
+        assertNull(request.monitorDelivery())
+        val owner = Any()
+        request.register(owner)
+        val watched = requireNotNull(request.monitorDelivery())
+        assertSame(owner, request.release())
+        request.register(Any())
+        assertNull(request.monitorLost(1, 7, watched))
+    }
+
+    @Test fun retiredMonitorCannotAttachItsFirstLossToANewerDelivery() {
+        for (next in listOf(7, 8)) {
+            val request = WifiRequestAssociation<Any, Int>(1)
+            val owner = Any()
+            request.register(owner)
+            request.available(owner, 7)
+            val watched = requireNotNull(request.deliveryOf(7))
+            request.lostDelivery(owner, 7)
+            request.available(owner, next)
+            assertNull(request.monitorLost(1, 7, watched))
+            assertTrue(request.owns(next))
+            val current = requireNotNull(request.deliveryOf(next))
+            request.monitorLost(1, next, current)!!.confirm()
+            assertEquals(current, request.lostDelivery(owner, next))
+        }
+    }
+
+    @Test fun specifierFirstStillGuardsTheMonitorsDeferredCleanupAndDoesNotEatTheNextLoss() {
+        for (next in listOf(7, 8)) {
+            val request = WifiRequestAssociation<Any, Int>(1)
+            val owner = Any()
+            assertTrue(request.register(owner))
+            assertTrue(request.available(owner, 7))
+            val first = request.lostDelivery(owner, 7)!!
+            val monitor = request.monitorLost(1, 7)!!
+            assertTrue(monitor.isCurrent())
+            assertTrue(request.available(owner, next))
+            assertFalse(request.ownsLoss(owner, first))
+            assertFalse(monitor.isCurrent())
+            monitor.confirm()
+            assertTrue(request.owns(next))
+            val genuine = request.monitorLost(1, next)!!
+            genuine.confirm()
+            val second = request.lostDelivery(owner, next)!!
+            assertTrue(genuine.isCurrent())
+            assertTrue(request.ownsLoss(owner, second))
+        }
+    }
+
+    @Test fun queuedLossOfEitherKindCannotRetireARedeliveryDuringBindingRollback() {
+        for (replacement in listOf(7, 8)) for (monitorFirst in listOf(false, true)) {
+            val request = WifiRequestAssociation<Any, Int>(1)
+            val owner = Any()
+            assertTrue(request.register(owner))
+            assertTrue(request.available(owner, 7))
+            val monitor = request.monitorLost(1, 7)!!
+            if (monitorFirst) monitor.confirm()
+            val loss = request.lostDelivery(owner, 7, boundFallback = true)!!
+            assertTrue(monitor.isCurrent())
+            assertTrue(request.ownsLoss(owner, loss))
+
+            // Both callbacks are queued behind the candidate's binding and rollback.
+            assertTrue(request.available(owner, replacement))
+            assertFalse(monitor.isCurrent())
+            assertFalse(request.ownsLoss(owner, loss))
+            monitor.confirm()
+            assertEquals(replacement, request.finish(keepConnected = true) { fail("withdrew new callback") })
+            assertTrue(request.owns(replacement))
+            val latest = request.lostDelivery(owner, replacement)!!
+            assertTrue(request.ownsLoss(owner, latest))
+            assertFalse(request.ownsLoss(owner, loss))
+            assertNull(request.finish(keepConnected = true) { assertSame(owner, it) })
+            assertFalse(request.ownsLoss(owner, latest))
+        }
+    }
+
+    @Test fun lossCannotFollowARegistrationReplacedBeforeItsFirstDelivery() {
+        val request = WifiRequestAssociation<Any, Int>(1)
+        val old = Any()
+        request.register(old)
+        request.available(old, 7)
+        val monitor = request.monitorLost(1, 7)!!
+        val loss = request.lostDelivery(old, 7)!!
+        assertSame(old, request.cancelPending(old))
+        assertTrue(request.register(Any()))
+        assertFalse(monitor.isCurrent())
+        assertFalse(request.ownsLoss(old, loss))
+        assertFalse(request.unchangedSince(loss))
+        assertNull(request.monitorLost(1, 7, loss))
+    }
+
+    @Test fun pendingLossCheckCannotFollowACachedRequestIntoANewConnection() {
+        val request = WifiRequestAssociation<Any, Int>(10)
+        val owner = Any()
+        request.register(owner)
+        request.available(owner, 7)
+        val monitor = request.monitorLost(10, 7)!!
+        assertTrue(request.adopt(7, 11) { true })
+        assertFalse(monitor.isCurrent())
+        monitor.confirm()
+        assertNull(request.lostDelivery(owner, 7, boundFallback = true))
+        assertTrue(request.owns(7))
+    }
+
     @Test fun adoptedCallbackCannotBeRetiredByOldTimeoutOrCredentialCleanup() {
         val state = WifiRequestAssociation<Any, Int>(1)
         val owner = Any()

@@ -30,6 +30,7 @@ import io.github.hypercar.settings.InstrumentCrop
 import io.github.hypercar.settings.SettingsStore
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.spike.InstrumentMapCapture
+import io.github.hypercar.spike.CarPlusFrameMemory
 import io.github.hypercar.spike.SpikeCaster
 import io.github.hypercar.spike.SpikeShell
 import java.time.Instant
@@ -94,6 +95,14 @@ class ClusterMapEncoder private constructor(
         val xiaomi = binding.ticket.source.boundXiaomiWindow
         val fastAmap get() = binding.ticket.source.fastAmapCapture
         val carPlus get() = binding.ticket.source.boundCarPlusMap
+        @Volatile private var memory: CarPlusFrameMemory? = null
+        private var captureReleased = false
+        fun releaseCapture() {
+            synchronized(this) {
+                captureReleased = true
+                memory.also { memory = null }
+            }?.close()
+        }
         val carPlusDpi get() = binding.ticket.source.carPlusDpi
         fun forEncoder() = CarWithInstrumentMap.forEncoder(binding)?.let(::CarWithMap)
         fun verifyWrite() = CarWithInstrumentMap.verifyWrite(binding)
@@ -103,6 +112,18 @@ class ClusterMapEncoder private constructor(
         override val hasGuidancePanel get() = binding.ticket.source.xiaomiParent
         override fun isCurrent() = CarWithInstrumentMap.isCurrent(binding)
         override fun snapshot(plan: InstrumentMapCapture) = CarWithInstrumentMap.snapshot(binding, plan)
+        fun captureCarPlus(plan: InstrumentMapCapture, onWindowLost: () -> Unit): Bitmap? {
+            // Readiness and legacy full-source checks remain one-shot. Native
+            // captures are serialized and own their slot only until rebind/close.
+            val slot = if (!plan.fillBackground) null else memory ?: synchronized(this) {
+                // A late sampler must not recreate the retired window's slot.
+                if (captureReleased) return null
+                memory ?: CarPlusFrameMemory {
+                    android.os.SharedMemory.create("hypercar-carplus-map", it)
+                }.also { memory = it }
+            }
+            return CarWithInstrumentMap.snapshot(binding, plan, slot, onWindowLost)
+        }
         override fun acquireWrite() = CarWithInstrumentMap.acquireWrite(binding)
         override fun releaseWrite(stamp: Long) = CarWithInstrumentMap.releaseWrite(stamp)
     }
@@ -245,7 +266,8 @@ class ClusterMapEncoder private constructor(
     private var lastGpuGuidance = -1L
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     @Volatile private var card = card
-    private var layout = ClusterMapLayout(requireNotNull(clusterViewport(width, height, initialSafe)), initialSafe)
+    @Volatile private var closed = false
+    @Volatile private var layout = ClusterMapLayout(requireNotNull(clusterViewport(width, height, initialSafe)), initialSafe)
     private data class CaptureLog(val card: Long, val view: DisplayRect, val safe: DisplayRect,
                                   val width: Int, val height: Int, val nativeCrop: Boolean, val cropLeft: Int,
                                   val cropTop: Int, val scene: Long, val gpu: Boolean = false, val cropSteps: Int = 0)
@@ -278,7 +300,9 @@ class ClusterMapEncoder private constructor(
         val next = currentMap() ?: return false
         if (next.generation != generation || next.javaClass != card.javaClass || !next.isCurrent()) return false
         pixels.reset()
+        val previous = card
         card = next
+        (previous as? CarWithMap)?.releaseCapture()
         return true
     }
 
@@ -372,9 +396,13 @@ class ClusterMapEncoder private constructor(
         val plan = layout.capture(source.width, source.height, fullscreenGuidance, before.routeActive, inset, steps) ?: return null
         val traceAmap = source is CarWithMap && source.fastAmap
         val start = if (traceAmap) System.nanoTime() else 0L
-        val native = source.snapshot(plan)
+        var windowLost = false
+        val native = if (projected != null && carPlus) projected.captureCarPlus(plan) { windowLost = true }
+            else source.snapshot(plan)
         if (traceAmap) performance.amapSnapshot(false, System.nanoTime() - start, native != null, carPlus)
-        val fallback = if (native == null && source.isCurrent()) plan.fallback(source.width, source.height) else null
+        // A concurrent discovery may protect a renewed ticket from retirement.
+        // An explicit mismatch still invalidates this attempt, including a full-size retry.
+        val fallback = if (native == null && !windowLost && source.isCurrent()) plan.fallback(source.width, source.height) else null
         val map = native ?: fallback?.let {
             val retryAt = if (traceAmap) System.nanoTime() else 0L
             val image = source.snapshot(it)
@@ -623,7 +651,19 @@ class ClusterMapEncoder private constructor(
         return samples.await(700)?.takeIf { permitted() }
     }
 
-    fun nextSample(sync: Boolean, options: Int): ByteArray? = renderSample(sync, options, 700)
+    fun nextSample(sync: Boolean, options: Int): ByteArray? {
+        val bytes = renderSample(sync, options and ClusterIdrProbe.DIAGNOSE.inv(), 700) ?: return null
+        if (sync && options and ClusterIdrProbe.DIAGNOSE != 0 && HyperCarRepo.instrumentPixelDiagnostics) {
+            val source = card
+            val view = layout
+            if (source is CarWithMap && source.carPlus) {
+                ClusterIdrProbe.offer(bytes, width, height, view.safe, source.generation, lastSampleGuidance) {
+                    !closed && card === source && layout === view && source.isCurrent()
+                }
+            }
+        }
+        return bytes
+    }
 
     fun lastSampleGuidance(): Long = lastSampleGuidance
 
@@ -690,6 +730,8 @@ class ClusterMapEncoder private constructor(
     }
 
     override fun close() {
+        closed = true
+        (card as? CarWithMap)?.releaseCapture()
         val outSurface = caster.encoderSurface
         if (outSurface != null) {
             boundGpuBridge?.detachClusterSurface(outSurface)

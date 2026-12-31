@@ -55,7 +55,17 @@ internal class CarWithNavigationState {
     private var joinedCarRoute: Long? = null
     private var latestLinkEpoch = 0L
     private var latestLinkAt = Long.MIN_VALUE
+    // A replan can retire a verified sample before the HUD reader regains
+    // this monitor, even in the same millisecond as the old turn.
+    private var carPlusRevision = 0L
     private var joinedAt = Long.MIN_VALUE
+    // Window changes invalidate live trip/lanes and restart evidence. Neither
+    // they nor a verbatim gateway replay can resurrect a disproved flag.
+    private class DestinationMatch(val epoch: Long, val confirmedAt: Long) {
+        var withdrawn: NavigationCue? = null
+        var withdrawnAt = Long.MIN_VALUE
+    }
+    private var destinationMatch: DestinationMatch? = null
     private var restartEpoch: Long? = null
     private var consumedCrossing = Long.MIN_VALUE
     private var lastCarStopAt = Long.MIN_VALUE
@@ -166,13 +176,28 @@ internal class CarWithNavigationState {
                 if (guidanceMissing) transition(Transition.RESUMED)
                 missingSince = null
                 val sampledAt = replaySampledAt ?: now
-                sourceAt = sampledAt
-                if (store.put(store.generation(), "carwith", cue.copy(routeGeneration = routeGeneration), sampledAt)) {
+                val report = cue.copy(routeGeneration = routeGeneration)
+                // The gateway can keep counting down the old destination while
+                // Link replans. A distance tick neither breaks the match before
+                // withdrawal nor proves a new destination after it.
+                val sameDestination = destinationMatch != null && liveTurn &&
+                    report.maneuver == NavigationTurn.DESTINATION.wireType && store.snapshot(now)?.let {
+                        it.routeGeneration == report.routeGeneration && it.maneuver == report.maneuver &&
+                            it.nextRoad == report.nextRoad
+                    } == true
+                if (store.put(store.generation(), "carwith", report, sampledAt)) {
+                    sourceAt = sampledAt
+                    if (!sameDestination) destinationMatch = null
                     this.replaySampledAt = replaySampledAt
                     if (liveTurn) {
                         carPlusStopped = false
-                        liveTurnAt = now
-                        linkHudRoute = null
+                        // A disproved flag can be replayed throughout a replan.
+                        // Its new receipt time is evidence for a future match,
+                        // not a reason to evict the current Link-only turn.
+                        if (destinationMatch?.withdrawn == null) {
+                            liveTurnAt = now
+                            linkHudRoute = null
+                        }
                     }
                 }
             }
@@ -208,6 +233,7 @@ internal class CarWithNavigationState {
             joinedCarRoute = null
         }
         routeGeneration = null
+        destinationMatch = null
         liveTurnAt = Long.MIN_VALUE
         retireLinkHud()
         restartEpoch = null
@@ -238,11 +264,11 @@ internal class CarWithNavigationState {
     @Synchronized fun allowsAmapLink() = mapPackage == null || mapPackage == MapProvider.AMAP.packageName
 
     @Synchronized fun gatewaySnapshot(now: Long): NavigationCue? =
-        if (replayCurrent(now)) store.snapshot(now) else null
+        if (replayCurrent(now)) destinationMatch?.withdrawn ?: store.snapshot(now) else null
 
     @Synchronized fun liveGatewayTurn(now: Long): NavigationCue? =
         if (replaySampledAt == null && !guidanceMissing && routeGeneration != null)
-            store.snapshot(now)?.takeIf { it.routeGeneration == routeGeneration } else null
+            gatewaySnapshot(now)?.takeIf { it.routeGeneration == routeGeneration } else null
     @Synchronized fun ownedRouteGeneration(now: Long): Long? = routeGeneration.takeIf { replayCurrent(now) }
 
     // A replay, a change of road or another distance update is not a new navigation start.
@@ -277,12 +303,19 @@ internal class CarWithNavigationState {
     // Do not run the native turn matcher (or consume its crossing) on this poll.
     fun projectedHudOwner(now: Long, sample: CarPlusLinkTrip?, window: Long?, carPlus: Boolean,
         current: () -> Boolean = { true }, log: (String) -> Unit = {}): Long? {
+        val revision: Long
         val cue = synchronized(this) {
             if (!allowsAmapLink()) return ownedRouteGeneration(now)
             if (liveGatewayTurn(now)?.hasTurn() == true) return routeGeneration
+            if (carPlus && canRecheckDestination(sample)) return null
+            revision = carPlusRevision
             selectProjectedHud(now, sample, window, continuity = false, carPlus = carPlus, log = log, reportGap = false)
         }
-        return cue?.withCurrentHudProof(current)?.routeGeneration
+        val verified = cue?.withCurrentHudProof(current) ?: return null
+        if (verified.projectedHudSource?.carPlus == true) synchronized(this) {
+            if (revision != carPlusRevision || window != amapWindow || verified.routeGeneration != linkHudRoute) return null
+        }
+        return verified.routeGeneration
     }
 
     private fun carPlusGap(reason: String, sample: CarPlusLinkTrip?, now: Long, log: (String) -> Unit) {
@@ -298,13 +331,45 @@ internal class CarWithNavigationState {
     fun projectedHudSnapshot(now: Long, sample: CarPlusLinkTrip?, window: Long?,
         continuity: Boolean = false, carPlus: Boolean = false, current: () -> Boolean = { true },
         log: (String) -> Unit = {}): NavigationCue? {
-        val cue = selectProjectedHud(now, sample, window, continuity, carPlus, log, reportGap = true)
-            ?.withCurrentHudProof(current) ?: return null
+        val gatewayReport: NavigationCue?
+        val recheck: Boolean
+        val revision: Long
+        val candidate = synchronized(this) {
+            revision = carPlusRevision
+            recheck = carPlus && canRecheckDestination(sample)
+            if (recheck) {
+                // Only the HUD reader can reverse a withdrawal. Defer even
+                // running the mutable matcher until the window proof succeeds.
+                if (window != amapWindow || sample == null || sample.guidanceAt <= linkAfter ||
+                    !allowsAmapLink() || guidanceMissing) return null
+                val report = store.snapshot(now) ?: return null
+                gatewayReport = report
+                return@synchronized report.copy(projectedHudSource = ProjectedHudSource(window, sample.epoch, carPlus = true))
+            }
+            val selected = selectProjectedHud(now, sample, window, continuity, carPlus, log, reportGap = true)
+                ?: return null
+            gatewayReport = if (carPlus && selected.usesMatchedTrip && selected.projectedHudSource != null)
+                liveGatewayTurn(now) else null
+            selected
+        }
+        val cue = candidate.withCurrentHudProof(current) ?: return null
         val proof = cue.projectedHudSource
         // The window check can run outside this monitor. A lane-owner poll or
         // a candidate rejected by the window check must not consume recovery.
-        if (carPlus && proof?.carPlus == true && !cue.usesMatchedTrip) synchronized(this) {
-            if (proof.window != amapWindow || proof.linkEpoch != linkHudEpoch ||
+        if (carPlus && proof?.carPlus == true) synchronized(this) {
+            if (revision != carPlusRevision || proof.window != amapWindow) return null
+            if (recheck) {
+                if (store.snapshot(now) !== gatewayReport || !canRecheckDestination(sample) || guidanceMissing ||
+                    !allowsAmapLink() || sample == null || sample.guidanceAt <= linkAfter) return null
+                return linkedSnapshot(now, sample, continuity, trip, verifiedDestination = gatewayReport)
+                    ?.matchedHud(sample, carPlus = true)
+            }
+            // Each accepted native update has its own immutable report, even
+            // for two turns on the same road in one elapsedRealtime tick.
+            if (cue.usesMatchedTrip) return cue.takeIf {
+                it.routeGeneration == routeGeneration && gatewayReport != null && liveGatewayTurn(now) === gatewayReport
+            }
+            if (proof.linkEpoch != linkHudEpoch ||
                 cue.routeGeneration != linkHudRoute || sample?.guidanceAt != linkHudAt ||
                 lastCarPlusGap != null && now < carPlusGapAt) return null
             if (reportedCarPlusRoute != linkHudRoute) {
@@ -328,7 +393,8 @@ internal class CarWithNavigationState {
         return cue
     }
 
-    @Synchronized private fun selectProjectedHud(now: Long, sample: CarPlusLinkTrip?, window: Long?,
+    // Called under this monitor by both the owner's poll and the HUD reader.
+    private fun selectProjectedHud(now: Long, sample: CarPlusLinkTrip?, window: Long?,
         continuity: Boolean, carPlus: Boolean, log: (String) -> Unit, reportGap: Boolean): NavigationCue? {
         if (token == 0L || !allowsAmapLink()) return null
         // Ownership can be polled while a HUD reader is verifying its window outside this lock.
@@ -429,8 +495,40 @@ internal class CarWithNavigationState {
         return linkedSnapshot(now, link, allowRouteContinuity, trip)
     }
 
+    // A repeated gateway flag needs a fresh matching Link turn to become
+    // visible again. A different native report already reset destinationMatch.
+    private fun canRecheckDestination(link: CarPlusLinkTrip?): Boolean {
+        val match = destinationMatch ?: return false
+        return match.withdrawn != null && sourceAt > match.withdrawnAt &&
+            link != null && link.epoch >= match.epoch && link.guidanceAt >= sourceAt &&
+            link.cue.maneuver == NavigationTurn.DESTINATION.wireType
+    }
+
+    @Synchronized fun onCarPlusReplan(epoch: Long, now: Long) {
+        if (epoch < latestLinkEpoch || now <= linkAfter) return
+        carPlusRevision++
+        val match = destinationMatch ?: return
+        if (epoch < match.epoch || now < match.confirmedAt) return
+        if (match.withdrawn != null) {
+            // A replay may be awaiting its final HUD check outside this lock.
+            // It cannot prove a destination after another withdrawal.
+            match.withdrawnAt = maxOf(match.withdrawnAt, now)
+            return
+        }
+        if (epoch != match.epoch) return
+        val flag = gatewaySnapshot(now) ?: return
+        withdrawDestination(match, flag, now)
+    }
+
+    private fun withdrawDestination(match: DestinationMatch, flag: NavigationCue, at: Long) {
+        trip.clear()
+        match.withdrawnAt = at
+        match.withdrawn = flag.copy(maneuver = null, instruction = "", generatedTurnLabel = null, distanceMeters = null,
+            nextRoad = "", lanes = emptyList(), upcomingManeuver = null, hudSignal = null)
+    }
+
     private fun linkedSnapshot(now: Long, link: CarPlusLinkTrip?, allowRouteContinuity: Boolean,
-        matcher: CarWithHudTrip): NavigationCue? {
+        matcher: CarWithHudTrip, verifiedDestination: NavigationCue? = null): NavigationCue? {
         val cue = gatewaySnapshot(now)
         if (!allowsAmapLink()) return cue
         // A caller can have captured a Link snapshot just before a path/binding switch.
@@ -440,6 +538,7 @@ internal class CarWithNavigationState {
             latestLinkEpoch = link.epoch
             latestLinkAt = link.guidanceAt
         }
+        if (matcher === trip && destinationMatch?.withdrawn != null && verifiedDestination == null) return cue
         val sameLink = link != null && joinedLinkEpoch == link.epoch
         // Only a previously joined Link path can prove a repeated start was a junction.
         // The old match was cleared on start, so enrich must independently match the new turn.
@@ -457,13 +556,13 @@ internal class CarWithNavigationState {
         val continuing = sameLink && joinedCarRoute == routeGeneration
         // The gateway can keep replaying the old destination after Link has
         // disproved it. Removing totals alone still leaves the instrument arrow.
+        val destination = destinationMatch
         if (matcher === trip && cue?.maneuver == NavigationTurn.DESTINATION.wireType &&
-            joinedCarRoute == routeGeneration && joinedAt >= sourceAt && link != null &&
-            link.guidanceAt > sourceAt && now - link.guidanceAt in 0..LINK_GUIDANCE_MAX_AGE_MS &&
-            (link.epoch != joinedLinkEpoch || link.cue.maneuver != cue.maneuver)) {
-            matcher.clear()
-            return cue.copy(maneuver = null, instruction = "", generatedTurnLabel = null, distanceMeters = null,
-                nextRoad = "", lanes = emptyList(), upcomingManeuver = null, hudSignal = null)
+            destination != null && joinedCarRoute == routeGeneration && link != null &&
+            link.guidanceAt >= destination.confirmedAt && now - link.guidanceAt in 0..LINK_GUIDANCE_MAX_AGE_MS &&
+            (link.epoch != destination.epoch || link.cue.maneuver != cue.maneuver)) {
+            withdrawDestination(destination, cue, link.guidanceAt)
+            return destination.withdrawn
         }
         if (cue == null || link == null || replaySampledAt != null ||
             !continuing && crossing == null && !rerouted && (link.startedAt <= lastCarStopAt || sameLink) ||
@@ -477,7 +576,8 @@ internal class CarWithNavigationState {
         val turn = link.cue.copy(routeGeneration = link.epoch,
             lanes = link.currentLanes(now, laneFloor, floor, carPlus = matcher === trip))
         val matchStart = crossing?.let { minOf(routeStartedAt, it) } ?: routeStartedAt
-        val joined = matcher.enrich(cue, sourceAt, matchStart, turn, link.guidanceAt, now, link.startedAt,
+        val source = verifiedDestination ?: cue
+        val joined = matcher.enrich(source, sourceAt, matchStart, turn, link.guidanceAt, now, link.startedAt,
             allowRouteContinuity, canMatchJunction = link.sameRoadJunctionChangedAt?.let { sourceAt > it } != false,
             carPlus = matcher === trip)
         if (joined.remainingDistanceMeters != null) {
@@ -489,8 +589,18 @@ internal class CarWithNavigationState {
             joinedAt = matcher.confirmedAt
             joinedLinkEpoch = link.epoch
             joinedCarRoute = routeGeneration
+            if (matcher === trip && source.maneuver == NavigationTurn.DESTINATION.wireType && joinedAt >= sourceAt &&
+                (destination == null || destination.epoch != link.epoch || destination.confirmedAt != joinedAt ||
+                    destination.withdrawn != null)) {
+                destinationMatch = DestinationMatch(link.epoch, joinedAt)
+                if (verifiedDestination != null) {
+                    liveTurnAt = sourceAt
+                    linkHudRoute = null
+                    lastCarPlusGap = null
+                }
+            }
         }
-        return joined
+        return destinationMatch?.withdrawn ?: joined
     }
 
     @Synchronized fun systemHudSnapshot(now: Long, link: CarPlusLinkTrip?,

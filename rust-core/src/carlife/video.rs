@@ -50,9 +50,15 @@ pub(super) fn is_configured_sync(codec: VideoCodec, data: &[u8]) -> bool {
 }
 
 pub(super) fn source_dimensions(codec: VideoCodec, data: &[u8]) -> Option<(u32, u32)> {
-    let nals = crate::screen::annexb_nals(data);
+    source_dimensions_from_nals(codec, &crate::screen::annexb_nals(data))
+}
+
+pub(crate) fn source_dimensions_from_nals(codec: VideoCodec, nals: &[&[u8]]) -> Option<(u32, u32)> {
     match codec {
-        VideoCodec::H264 => crate::h264::sps_dimensions(nals.into_iter().find(|nal| nal[0] & 31 == 7)?),
+        VideoCodec::H264 => {
+            let sps = nals.iter().copied().find(|nal| nal.first().is_some_and(|b| b & 31 == 7))?;
+            crate::h264::sps_dimensions(sps)
+        }
         VideoCodec::Hevc => {
             let find = |kind| nals.iter().copied().find(|nal| crate::hevc::nal_type(nal) == Some(kind));
             crate::hevc::build_config(find(32)?, find(33)?, find(34)?).map(|(_, size)| size)

@@ -4,12 +4,14 @@ import android.graphics.Bitmap
 import android.os.IBinder
 import android.os.SystemClock
 import io.github.hypercar.carui.CarDisplayLayout
+import io.github.hypercar.carui.MapProvider
 import io.github.hypercar.navigation.CarWithNavigation
 import io.github.hypercar.navigation.HudSourceWrites
 import io.github.hypercar.settings.InstrumentCrop
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.session.CarWithSourceProvider
 import io.github.hypercar.spike.InstrumentMapCapture
+import io.github.hypercar.spike.CarPlusFrameMemory
 import io.github.hypercar.spike.SpikeShell
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -25,7 +27,8 @@ internal object CarWithInstrumentMap {
         }?.generation
         val cropRegion get() = ticket.source.let { source ->
             val view = CarDisplayLayout.state.value?.view
-            if (source.boundXiaomiWindow) InstrumentCrop.select(source.xiaomiParent)
+            if (source.carPlusSplitHost != null) InstrumentCrop.Card
+            else if (source.boundXiaomiWindow) InstrumentCrop.select(source.xiaomiParent)
             else InstrumentCrop.projected(source.width, source.height,
                 view?.width ?: 0, view?.height ?: 0)
         }
@@ -44,6 +47,7 @@ internal object CarWithInstrumentMap {
     private val revisions = AtomicLong()
     private val probes = CarWithMapProbes()
     private val hudDemand = CarWithHudMapDemand()
+    private val splitHandoff = CarPlusHudHandoff()
     val hudWindowRequested get() = active && hudDemand.active(SystemClock.elapsedRealtime())
     private val clock = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "carwith-map-observer-clock").apply { isDaemon = true }
@@ -53,6 +57,9 @@ internal object CarWithInstrumentMap {
     }
     @Volatile private var active = false
     @Volatile private var published: Binding? = null
+    private class SplitHud(val pair: CarPlusHudPair, val service: IBinder, val access: Any,
+        val proof: CarWithHudMapDemand.Proof)
+    @Volatile private var splitHud: SplitHud? = null
     @Volatile private var nextProbe = 0L
     private var nextMapDiagnostic = 0L
     private var missingSince: Long? = null
@@ -74,6 +81,18 @@ internal object CarWithInstrumentMap {
         }
         active = true
         return published?.takeIf(::isCurrentForHud)
+    }
+
+    // The weaker, HUD-only observation never authorizes a capture. A new
+    // Binder, grant, window token or expired proof requires a fresh Link turn.
+    fun splitHudGeneration(): Long? {
+        val split = splitHud ?: return null
+        val now = SystemClock.elapsedRealtime()
+        return split.proof.generation.takeIf {
+            active && published == null && HyperCarRepo.carPlusLinkTripAllowed && observationWanted(now) &&
+                SpikeShell.mapServiceBinder === split.service && HyperCarRepo.mapObservationAccess === split.access &&
+                hudDemand.verified(split.proof.sampledAt, now) && splitHud === split
+        }
     }
 
     fun isCurrentForHud(binding: Binding): Boolean {
@@ -115,6 +134,8 @@ internal object CarWithInstrumentMap {
             probes.retire()
             revisions.incrementAndGet()
             published = null
+            splitHud = null
+            splitHandoff.clear()
             foregroundAccess = null
             // A source reset can occur without the projected page actually changing.
             foreground.observe(null, null)
@@ -147,6 +168,7 @@ internal object CarWithInstrumentMap {
         if (published?.ticket === binding.ticket && state.clearAfterCapture(binding.ticket, captureRevision, revisions.get())) {
             if (binding.ticket.source.requiresWindowProof) probes.retire()
             revisions.incrementAndGet()
+            splitHandoff.retire(binding.ticket, published?.hudProof)
             published = null
             foreground.observe(null, null)
             nextProbe = 0L
@@ -163,11 +185,13 @@ internal object CarWithInstrumentMap {
     }
     fun releaseWrite(stamp: Long) = state.releaseWrite(stamp)
 
-    fun snapshot(binding: Binding, plan: InstrumentMapCapture): Bitmap? {
+    fun snapshot(binding: Binding, plan: InstrumentMapCapture, memory: CarPlusFrameMemory? = null,
+                 onWindowLost: (() -> Unit)? = null): Bitmap? {
         val ticket = binding.ticket
         if (!isCurrent(binding) || HyperCarRepo.verifyInstrumentMapAccess() !== ticket.access) return null
         val captureRevision = revisions.get()
-        val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source, plan) {
+        val frame = SpikeShell.captureCarWithMap(ticket.service, ticket.source, plan, memory) {
+            onWindowLost?.invoke()
             retireIfCurrent(binding, captureRevision)
         } ?: return null
         if (isCurrent(binding) && HyperCarRepo.verifyInstrumentMapAccess() === ticket.access && isCurrent(binding)) return frame
@@ -224,6 +248,8 @@ internal object CarWithInstrumentMap {
                         nextMapDiagnostic = now + 30_000
                     }
                     published = null
+                    splitHud = null
+                    splitHandoff.clear()
                     foreground.observe(null, null)
                     state.clear()
                 }
@@ -238,6 +264,7 @@ internal object CarWithInstrumentMap {
                     else -> "CarLife+"
                 }
                 val observation = CarWithMapObservation.parse(fields, owner)
+                val pair = observation.splitHud
                 val source = observation.source?.takeUnless { it.xiaomiAmap && (it.amapWindowToken == null || it.surfaceKey == null) }
                 val previous = published?.ticket
                 val map = source?.takeIf { it.boundXiaomiWindow || it.boundCarPlusAmap || it.systemMapWindow }
@@ -252,14 +279,45 @@ internal object CarWithInstrumentMap {
                         !HyperCarRepo.carWithInstrumentMapAllowed && !hudDemand.verified(observedAt, finishedAt))
                         return@synchronized
                     val current = published
+                    val priorSplit = splitHud?.takeIf { it.service === binder && it.access === access }
+                    val recovered = splitHandoff.take(binder, access, source, pair)
+                    val sameSplit = priorSplit?.takeIf { it.pair.matchesVideo(source) }?.proof ?: recovered
                     val proof = if (source?.boundLinkAmap == true) {
-                        hudDemand.confirm(current?.hudProof.takeIf { sameWindow }, request, observedAt, finishedAt)
+                        val sameHud = sameWindow || previous != null && previous.service === binder &&
+                            previous.access === access && source.sameSplitWindows(previous.source)
+                        hudDemand.confirm(current?.hudProof.takeIf { sameHud && current?.ticket === previous } ?: sameSplit,
+                            request, observedAt, finishedAt)
                             ?: return@synchronized
                     } else null
                     // Complete the request so its timeout does not retire a successful observation.
                     revisions.incrementAndGet()
                     foreground.observe(observation.focused, observation.parentId)
                     foregroundAccess = access
+                    if (pair != null) {
+                        val prior = priorSplit?.takeIf { it.pair == pair }
+                        val videoProof = current?.takeIf {
+                            it.ticket.service === binder && it.ticket.access === access && pair.matchesVideo(it.ticket.source)
+                        }?.hudProof ?: recovered
+                        val confirmed = hudDemand.confirm(prior?.proof ?: videoProof, request, observedAt, finishedAt)
+                        published = null
+                        state.clear()
+                        if (HyperCarRepo.carWithInstrumentMapAllowed) {
+                            if (missingSince == null) missingSince = now
+                            nextProbe = finishedAt + carPlusProbeDelay(finishedAt - (missingSince ?: now))
+                        }
+                        if (confirmed == null) {
+                            splitHud = null
+                        } else if (confirmed !== prior?.proof) {
+                            splitHud = null
+                            if (confirmed !== videoProof)
+                                CarWithNavigation.onVerifiedMap(MapProvider.AMAP.packageName, finishedAt, confirmed.generation)
+                            splitHud = SplitHud(pair, binder, access, confirmed)
+                            HyperCarRepo.log("CARWITH-MAP: Car+ mode=hud_only proof=split_host " +
+                                "mapDisplay=${pair.card.id} hostDisplay=${pair.host.id} video=false")
+                        }
+                        return@synchronized
+                    }
+                    splitHud = null
                     if (source == null) {
                         if (missingSince == null) missingSince = now
                         if (owner == CarWithSourceProvider.Oppo.packageName && HyperCarRepo.carWithInstrumentMapAllowed) {
@@ -284,11 +342,13 @@ internal object CarWithInstrumentMap {
                         missingSince = null
                         val ticket = if (sameWindow) requireNotNull(previous) else state.update(source, binder, access)
                         if (current == null || current.ticket !== ticket || current.hudProof !== proof) {
-                            if (map != null) CarWithNavigation.onVerifiedMap(map, SystemClock.elapsedRealtime(), proof?.generation)
+                            if (map != null && (proof == null || proof !== sameSplit && proof !== current?.hudProof))
+                                CarWithNavigation.onVerifiedMap(map, SystemClock.elapsedRealtime(), proof?.generation)
                             published = Binding(ticket, proof)
                             val density = if (source.boundCarPlusMap) " dpi=${source.carPlusDpi ?: "unknown"}" else ""
                             val mode = if (HyperCarRepo.carWithInstrumentMapAllowed) "video" else "hud_only"
                             val proofLabel = when {
+                                source.carPlusSplitHost != null -> "split_host hostDisplay=${source.carPlusSplitHost.id}"
                                 source.dedicatedMiniMap -> "dedicated"
                                 source.contentWindow -> "visible_surface"
                                 else -> "ucar"
@@ -300,7 +360,7 @@ internal object CarWithInstrumentMap {
                     }
                 }
                 // Same lock order as navigation reset. No shell calls while publishing.
-                if (source?.boundLinkAmap == true || map != null && !sameWindow ||
+                if (pair != null || splitHud != null || source?.boundLinkAmap == true || map != null && !sameWindow ||
                     source == null && previous?.source?.boundLinkAmap == true)
                     HudSourceWrites.publish { commit() }
                 else commit()
