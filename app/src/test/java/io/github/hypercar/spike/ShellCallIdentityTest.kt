@@ -30,6 +30,35 @@ class ShellCallIdentityTest {
         yield("    $foreground")
     }
 
+    @Test fun incompleteTelecomOutputReportsOnlyTheMissingSectionAndNeverAdmitsACall() {
+        val active = call(4, "ACTIVE")
+        val calls = listOf("CallsManager:", "  mCalls:", "    $active")
+        val audio = calls + "  mCallAudioManager:"
+        val foreground = audio + "    Foreground call:"
+        val cases = mapOf(
+            "manager" to emptyList<String>(),
+            "calls" to calls.take(1),
+            "call_row" to (calls.take(2) + "    private-row" + "  mCallAudioManager:"),
+            "calls_end" to calls,
+            "audio_manager" to (calls + "  mOther:"),
+            "foreground" to audio,
+            "foreground_row" to (foreground + "    private-row"),
+            "dump_error" to (foreground + "    $active" + "Failed to read while dumping service telecom: private-row"),
+        )
+        for ((stage, lines) in cases) {
+            val result = ShellCallIdentity.withProcessExit(ShellCallIdentity.parseSnapshot(lines.asSequence()), 0)
+            val trace = mutableListOf<String>()
+            val identity = ShellCallIdentity({ 0L }, { result }, trace = trace::add)
+            val monitor = identity.beginTracking()
+            identity.trackSubscriptions(monitor, setOf(1))
+            identity.onPreciseCallState(monitor, 1, singleActive)
+            identity.trackingReady(monitor)
+            assertNull(stage, identity.currentBridgeIdentity())
+            assertTrue(stage, trace.any { "failure=incomplete_output" in it && "incomplete_at=$stage" in it })
+            assertFalse(trace.any { "private-row" in it || "handle=tel:" in it || "TC@" in it || telephony in it })
+        }
+    }
+
     @Test fun requiresOneTelecomLegEvenWhenForegroundLegIsActive() {
         assertEquals("TC@4", ShellCallIdentity.parse(telecomDump(call(4, "ACTIVE"), "null")))
         for (other in listOf("RINGING", "ON_HOLD", "ACTIVE", "CONNECTING")) {
@@ -500,7 +529,8 @@ class ShellCallIdentityTest {
         assertTrue(diagnostics.any { it.contains("ready=true subscriptions=[1]") })
         assertTrue(diagnostics.any { it.contains("sub=1 ringing=-1 foreground=-1 background=-1") })
         assertTrue(diagnostics.any { it.contains("gate=unknown_roles") && it.contains("query=fallback") })
-        assertTrue(diagnostics.any { it.contains("telecom query=fallback result=active_pstn=TC@7") })
+        assertTrue(diagnostics.any { it.contains("telecom query=fallback result=active_pstn=true") })
+        assertFalse(diagnostics.any { "TC@" in it })
         assertTrue(diagnostics.any { it.contains("identity=telecom_fallback_unconfirmed") })
         assertTrue(diagnostics.any { it.contains("identity=telecom_confirmed") })
         assertTrue(events.readAfter(diagnostics.size.toLong()).lines.isEmpty())
@@ -624,6 +654,20 @@ class ShellCallIdentityTest {
             setOf(2)
         })
         assertFalse(identity.matchesCached(active.lease))
+    }
+
+    @Test fun oldServiceBatchesRedactCallIdsBeforeLiveLoggingAndKeepTheSequence() {
+        val delivery = CallAudioDiagnosticDelivery()
+        val published = mutableListOf<String>()
+        val batch = CallAudioDiagnosticBatch(1, listOf(
+            "telecom query=precise result=active_pstn=TC@123 failure=missing_exit_status",
+            "telecom query=precise result=active_pstn=true",
+        ))
+        repeat(2) { delivery.publish(batch, published::add) }
+        assertEquals(2L, delivery.publishedThrough)
+        assertEquals(2, published.size)
+        assertTrue(published.all { "active_pstn=true" in it && "TC@" !in it })
+        assertTrue("failure=missing_exit_status" in published.first())
     }
 
     @Test fun exportCanPublishPendingMonitorDiagnosticsWithoutDuplicates() {
@@ -1117,7 +1161,7 @@ class ShellCallIdentityTest {
         assertEquals(original, identity.currentBridgeIdentity())
         assertTrue(retired.isEmpty())
         assertTrue(trace.any {
-            "active_pstn=TC@4" in it && "exit_code=none" in it && "timed_out=unknown" in it &&
+            "active_pstn=true" in it && "TC@" !in it && "exit_code=none" in it && "timed_out=unknown" in it &&
                 "refresh_retry=false" in it && "duration_ms=94" in it && "timeout_ms=300" in it
         })
     }

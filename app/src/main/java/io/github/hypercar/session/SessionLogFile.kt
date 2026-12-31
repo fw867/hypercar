@@ -1,5 +1,6 @@
 package io.github.hypercar.session
 
+import io.github.hypercar.spike.redactLegacyCallDiagnostic
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
@@ -24,6 +25,7 @@ private val hexTail = Regex(
 
 internal fun redactIap2Log(line: String): String {
     if ('\n' in line || '\r' in line) return line.lineSequence().joinToString("\n", transform = ::redactIap2Log)
+    val safe = redactLegacyCallDiagnostic(line)
     // The first physical row can start inside a dump after an interrupted rotation.
     // Preserve the journal tag and timestamp, and leave ordinary decimal counters alone.
     val tail = hexTail.find(line)
@@ -33,14 +35,14 @@ internal fun redactIap2Log(line: String): String {
             return tail.groupValues[1] + "[已脱敏]"
         }
     }
-    if ("原始体" !in line && "）=" !in line && "体=" !in line && "\uFFFD=" !in line) return line
-    val marker = legacyDump.find(line) ?: return line
+    if ("原始体" !in safe && "）=" !in safe && "体=" !in safe && "\uFFFD=" !in safe) return safe
+    val marker = legacyDump.find(safe) ?: return safe
     val label = when {
         marker.value.equals(PRIVATE_DUMP, ignoreCase = true) -> "已 ACK 未处理（内容已省略）"
         marker.value == "原始体" -> "原始体=[已脱敏]"
         else -> "[已脱敏]"
     }
-    return line.take(marker.range.first) + label
+    return safe.take(marker.range.first) + label
 }
 
 /** Only the log consumer and export use this lock. A fatal exception has an independent file. */

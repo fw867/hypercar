@@ -21,6 +21,19 @@ import org.junit.rules.TemporaryFolder
 class LogRecoveryTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun oldTelecomIdsStayPrivateInHistoryAndExportEvenWithJoinedRecords() {
+        val dir = folder.newFolder()
+        val row = "telecom query=precise result=active_pstn=TC@123 failure=missing_exit_status"
+        File(dir, "hypercar-session.log").writeText("$row\n$row BT: 原始体=abcd1234\n")
+        SessionLogFile(dir).use { log ->
+            val rows = log.history()
+            assertEquals(2, rows.size)
+            assertEquals(rows, log.export())
+            assertTrue(rows.all { "active_pstn=true" in it && "failure=missing_exit_status" in it })
+            assertFalse(rows.any { "TC@" in it || "abcd1234" in it })
+        }
+    }
+
     @Test fun ordinaryBurstsBatchButFailureAndExportBypassTheWindow() = runTest {
         val batches = mutableListOf<List<String>>()
         val queue = AsyncLogQueue(batchDelayMs = 80, onFailure = { throw it }) { batch ->

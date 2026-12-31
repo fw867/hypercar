@@ -19,6 +19,12 @@ internal fun callRouteFailure(stage: String, rate: Int, error: Exception): Strin
 
 internal data class CallAudioDiagnosticBatch(val firstSequence: Long, val lines: List<String>)
 
+private val legacyActiveCall = Regex("""active_pstn=TC@[0-9]+""")
+
+// Older shell services included the per-call Telecom ID even on failed queries.
+internal fun redactLegacyCallDiagnostic(line: String): String =
+    if ("active_pstn=TC@" in line) legacyActiveCall.replace(line, "active_pstn=true") else line
+
 internal class CallAudioDiagnostics {
     private val entries = ArrayDeque<String>()
     private var nextSequence = 1L
@@ -52,7 +58,7 @@ internal class CallAudioDiagnosticDelivery {
         batch.lines.forEachIndexed { offset, line ->
             val sequence = batch.firstSequence + offset
             if (sequence > publishedThrough) {
-                log(line)
+                log(redactLegacyCallDiagnostic(line))
                 publishedThrough = sequence
             }
         }

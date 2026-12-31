@@ -39,8 +39,10 @@ internal sealed interface TelecomCallSnapshot {
     data class Unavailable(override val exitCode: Int? = null, val reason: Reason = Reason.PROCESS_ERROR,
                            val callEvidence: Observed? = null,
                            override val endedCallIds: Set<String> = callEvidence?.endedCallIds.orEmpty(),
-                           val heldCallIds: Set<String> = emptySet()) : TelecomCallSnapshot {
+                           val heldCallIds: Set<String> = emptySet(),
+                           val incompleteAt: Section? = null) : TelecomCallSnapshot {
         enum class Reason { TIMEOUT, SIGKILL, NONZERO_EXIT, PROCESS_ERROR, INCOMPLETE_OUTPUT, MISSING_EXIT_STATUS, STALE_RESULT }
+        enum class Section { MANAGER, CALLS, CALL_ROW, CALLS_END, AUDIO_MANAGER, FOREGROUND, FOREGROUND_ROW, DUMP_ERROR }
     }
 }
 
@@ -221,7 +223,7 @@ internal class ShellCallIdentity(
                                           reason: TelecomCallSnapshot.Unavailable.Reason?) {
         val summary = if (discarded) "discarded" else when (result) {
             is TelecomCallSnapshot.Observed ->
-                "active_pstn=${result.activeCallId ?: "none"} no_calls=${result.noCalls} terminal_count=${result.endedCallIds.size}"
+                "active_pstn=${result.activeCallId != null} no_calls=${result.noCalls} terminal_count=${result.endedCallIds.size}"
             is TelecomCallSnapshot.Unavailable -> "unavailable"
         }
         val exitCode = result.exitCode
@@ -231,9 +233,11 @@ internal class ShellCallIdentity(
             exitCode == null || exitCode == 137 -> "unknown"
             else -> "false"
         }
+        val section = if (!discarded && reason == TelecomCallSnapshot.Unavailable.Reason.INCOMPLETE_OUTPUT)
+            (result as? TelecomCallSnapshot.Unavailable)?.incompleteAt else null
         val line = "telecom query=${query.name.lowercase()} result=$summary " +
             "exit_code=${exitCode ?: "none"} timed_out=$timedOut failure=${reason?.name?.lowercase() ?: "none"} " +
-            "refresh_retry=$retrying"
+            "refresh_retry=$retrying" + (section?.let { " incomplete_at=${it.name.lowercase()}" } ?: "")
         if (discarded || line != lastReadResult || finishedAt - lastReadLoggedAt >= TELECOM_TRACE_INTERVAL_MS) {
             if (!discarded) {
                 lastReadResult = line
@@ -712,9 +716,13 @@ internal class ShellCallIdentity(
                 }
             }
             header = parser.evidence()
-            return if (dumpFailure == null && header.complete) {
-                checkNotNull(header.foreground).copy(endedCallIds = ended + header.ended)
-            } else evidenceOnly(dumpFailure ?: TelecomCallSnapshot.Unavailable.Reason.INCOMPLETE_OUTPUT)
+            if (dumpFailure == null && header.complete)
+                return checkNotNull(header.foreground).copy(endedCallIds = ended + header.ended)
+            val failure = evidenceOnly(dumpFailure ?: TelecomCallSnapshot.Unavailable.Reason.INCOMPLETE_OUTPUT)
+            if (failure.reason != TelecomCallSnapshot.Unavailable.Reason.INCOMPLETE_OUTPUT) return failure
+            // Only classify the final result. Never retain dump lines, labels, numbers or history.
+            return failure.copy(incompleteAt = if (dumpFailure != null) TelecomCallSnapshot.Unavailable.Section.DUMP_ERROR
+                else parser.incompleteSection())
         }
 
         private data class CallHeader(
@@ -742,6 +750,7 @@ internal class ShellCallIdentity(
             private var sawAudio = false
             private var readingAudio = false
             private var expectingForeground = false
+            private var sawForegroundHeading = false
             private var foreground: TelecomCallSnapshot.Observed? = null
             private val ended = linkedSetOf<String>()
             private val held = linkedSetOf<String>()
@@ -791,8 +800,21 @@ internal class ShellCallIdentity(
                         return true
                     }
                 }
-                if (foreground == null && text == "Foreground call:") expectingForeground = true
+                if (foreground == null && text == "Foreground call:") {
+                    sawForegroundHeading = true
+                    expectingForeground = true
+                }
                 return updated
+            }
+
+            fun incompleteSection() = when {
+                managerIndent == null -> TelecomCallSnapshot.Unavailable.Section.MANAGER
+                callsIndent == null -> TelecomCallSnapshot.Unavailable.Section.CALLS
+                !allRowsComplete -> TelecomCallSnapshot.Unavailable.Section.CALL_ROW
+                !mainClosed -> TelecomCallSnapshot.Unavailable.Section.CALLS_END
+                !sawAudio -> TelecomCallSnapshot.Unavailable.Section.AUDIO_MANAGER
+                !sawForegroundHeading -> TelecomCallSnapshot.Unavailable.Section.FOREGROUND
+                else -> TelecomCallSnapshot.Unavailable.Section.FOREGROUND_ROW
             }
 
             private fun readCallRow(record: String, indent: Int): Boolean {

@@ -3661,19 +3661,21 @@ object HyperCarRepo {
 
     private fun monitorCarDefault(context: Context, cm: ConnectivityManager, expected: Network,
                                   callback: ConnectivityManager.NetworkCallback, losses: WifiLossSnapshots<Network>,
-                                  networkTrace: SessionNetworkTrace) {
+                                  networkTrace: SessionNetworkTrace, check: CarDefaultRouteCheck) {
         fun current() = sessionNetworkMonitor === callback && wifiLosses === losses && sessionLive.get() &&
             boundNetwork == expected && !losses.observedNetworkLoss(expected) && !userDisconnectRequested
         scope.launch {
-            val check = CarDefaultRouteCheck()
             var previous: CarDefaultRoute? = null
+            var readFailed = false
             delay(2_000)
             while (current()) {
+                val revision = check.revision
                 val route = try {
-                    CarDefaultRoute.read(cm, expected) { networkTrace.sampleRadio(it) }
+                    CarDefaultRoute.read(cm, expected) { networkTrace.sampleRadio(it) }.also { readFailed = false }
                 } catch (e: RuntimeException) {
-                    log("NET-DEFAULT: attempt=${losses.attempt} unavailable=${e.javaClass.simpleName}")
-                    return@launch
+                    if (!readFailed && current()) log("NET-DEFAULT: attempt=${losses.attempt} unavailable=${e.javaClass.simpleName}")
+                    readFailed = true
+                    null
                 }
                 if (!current()) break
                 val verified = unverifiedInvitationNetwork != expected && route?.processNetwork == expected.networkHandle
@@ -3681,19 +3683,27 @@ object HyperCarRepo {
                     log("NET-DEFAULT: attempt=${losses.attempt} $route localOnly=${!route.internet} suspect=${route.suspect}")
                 }
                 previous = route
-                if (check.persistent(SystemClock.elapsedRealtime(), route?.takeIf { verified }) &&
+                // Recheck the entire route on IO before notifying. Validation
+                // alone can stay true across a DNS or gateway change.
+                if (check.persistent(SystemClock.elapsedRealtime(), route?.takeIf { verified }, revision) && route != null &&
                     warnedDefaultAttempt != losses.attempt) {
-                    withContext(Dispatchers.Main.immediate) {
-                        if (current() && warnedDefaultAttempt != losses.attempt && unverifiedInvitationNetwork != expected &&
-                            runCatching { cm.activeNetwork == expected && cm.boundNetworkForProcess == expected &&
-                                cm.getNetworkCapabilities(expected)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == false
-                            }.getOrDefault(false)) {
+                    val readStarted = SystemClock.elapsedRealtime()
+                    val confirmed = runCatching { CarDefaultRoute.read(cm, expected) {} }.getOrNull()
+                    val notified = confirmed == route && withContext(Dispatchers.Main.immediate) {
+                        if (current() && warnedDefaultAttempt != losses.attempt &&
+                            runCatching { cm.activeNetwork == expected && cm.boundNetworkForProcess == expected }
+                                .getOrDefault(false) && current() && unverifiedInvitationNetwork != expected &&
+                            check.canNotify(revision, readStarted, SystemClock.elapsedRealtime())) {
                             warnedDefaultAttempt = losses.attempt
-                            log("NET-DEFAULT: attempt=${losses.attempt} warning=car_hotspot_is_default")
+                            log("NET-DEFAULT: attempt=${losses.attempt} warning=car_hotspot_is_default validated=${route.validated} " +
+                                "dnsCount=${route.dnsCount} gateway=${route.gateway} cellularValidated=${route.cellularValidated}")
                             android.widget.Toast.makeText(context.applicationContext,
-                                io.github.hypercar.R.string.car_wifi_default_warning, android.widget.Toast.LENGTH_LONG).show()
-                        }
+                                if (route.validated) io.github.hypercar.R.string.car_wifi_incomplete_warning
+                                else io.github.hypercar.R.string.car_wifi_default_warning, android.widget.Toast.LENGTH_LONG).show()
+                            true
+                        } else false
                     }
+                    if (!notified) check.invalidate()
                 }
                 delay(if (route?.suspect == true && warnedDefaultAttempt != losses.attempt) 5_000 else 15_000)
             }
@@ -3737,13 +3747,16 @@ object HyperCarRepo {
                 recoveryApProof.set(RecoveryApProof(advertiser, expected, verifiedCredentialHotspot.peer, bssid))
             }
         }
-        val callback = object : ConnectivityManager.NetworkCallback(
-            if (bmwRecovery) ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO else 0,
-        ) {
+        val defaultCheck = CarDefaultRouteCheck(reusedSsid)
+        val callback = object : ConnectivityManager.NetworkCallback(defaultCheck.callbackFlags(bmwRecovery)) {
             private var lastCapabilities: String? = null
             private var lastLink: String? = null
+            private var lastVpn = false
             override fun onAvailable(network: Network) {
-                if (network == expected && sessionNetworkMonitor === this) reusedTrace?.available(network)
+                if (network != expected || sessionNetworkMonitor !== this) return
+                // Android can redeliver the same handle with unchanged capabilities.
+                defaultCheck.invalidate()
+                reusedTrace?.available(network)
             }
             override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
                 if (network != expected || sessionNetworkMonitor !== this || wifiLosses !== losses) return
@@ -3752,6 +3765,11 @@ object HyperCarRepo {
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (network != expected || sessionNetworkMonitor !== this) return
+                val state = "wifi=${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)} validated=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} internet=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)}"
+                val vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                val visible = runCatching { CarWifiPolicy.visibleSsid((caps.transportInfo as? android.net.wifi.WifiInfo)?.ssid) }.getOrNull()
+                defaultCheck.capabilitiesChanged(state != lastCapabilities || vpn != lastVpn, visible)
+                lastVpn = vpn
                 networkTrace.sampleRadio(caps)
                 if (lastCapabilities == null) noteNetworkEvent(losses, network, NetworkEvent.ATTACHED, trace = networkTrace)
                 val wifiInfo = if (bmwRecovery) caps.transportInfo as? android.net.wifi.WifiInfo else null
@@ -3777,7 +3795,6 @@ object HyperCarRepo {
                         }
                     }
                 }
-                val state = "wifi=${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)} validated=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} internet=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)}"
                 if (verifyLoss && boundNetwork == network && wifiLosses === losses) noteRadio(network, wifiInfo, state)
                 if (state != lastCapabilities) { lastCapabilities = state; log("NET-WATCH: network=#$network $state") }
             }
@@ -3795,6 +3812,7 @@ object HyperCarRepo {
             }
             override fun onLinkPropertiesChanged(network: Network, properties: android.net.LinkProperties) {
                 if (network != expected || sessionNetworkMonitor !== this) return
+                defaultCheck.invalidate()
                 ctrlAdvertiser?.let { advertiser ->
                     synchronized(advertiser) {
                         if (sessionNetworkMonitor === this && boundNetwork == network && ctrlAdvertiser === advertiser)
@@ -3815,6 +3833,8 @@ object HyperCarRepo {
                 if (network != expected || sessionNetworkMonitor !== this || !sameOwner()) return
                 val requestLoss = watchedDelivery?.let { watchedRequest?.monitorLost(losses.attempt, network, it) }
                 if (watchedDelivery != null && requestLoss == null) return
+                // Cancel queued warnings now, even when the session defers confirming a loss.
+                defaultCheck.invalidate()
                 noteNetworkEvent(losses, network, NetworkEvent.MONITOR_LOST, at = observedAt / 1_000_000, trace = networkTrace)
                 val owner = this
                 if (verifyLoss && wifiLosses === losses) {
@@ -3871,7 +3891,7 @@ object HyperCarRepo {
         runCatching { cm.registerNetworkCallback(NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback) }
             .onSuccess {
-                monitorCarDefault(context, cm, expected, callback, losses, networkTrace)
+                monitorCarDefault(context, cm, expected, callback, losses, networkTrace, defaultCheck)
                 reusedTrace?.log("monitor_registered handle=${expected.networkHandle}")
                 reusedTrace?.station()
             }

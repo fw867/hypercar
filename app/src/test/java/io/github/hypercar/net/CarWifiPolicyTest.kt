@@ -1,5 +1,6 @@
 package io.github.hypercar.net
 
+import android.net.ConnectivityManager
 import java.net.InetAddress
 import org.junit.Assert.*
 import org.junit.Test
@@ -28,7 +29,7 @@ class CarWifiPolicyTest {
         assertNull(CarWifiPolicy.verifiedAp("CAR", null, null, null, null))
     }
 
-    @Test fun warnsOnlyForPersistentUnvalidatedDefaultAndNeverForProcessBindingAlone() {
+    @Test fun warnsOnlyForPersistentDefaultAndNeverForProcessBindingAlone() {
         val route = CarDefaultRoute(411, 411, 411, wifi = true, vpn = false, internet = true,
             validated = false, dnsCount = 0, gateway = false, cellularValidated = true)
         val check = CarDefaultRouteCheck()
@@ -36,12 +37,94 @@ class CarWifiPolicyTest {
         assertFalse(check.persistent(4_999, route))
         assertTrue(check.persistent(5_000, route))
         for (safe in listOf(null, route.copy(defaultNetwork = 400), route.copy(internet = false),
-                route.copy(validated = true), route.copy(vpn = true), route.copy(wifi = false),
+                route.copy(validated = true, gateway = true), route.copy(vpn = true), route.copy(wifi = false),
                 route.copy(gateway = true, dnsCount = 1))) {
             assertFalse(check.persistent(6_000, safe))
             assertFalse(check.persistent(7_000, route))
         }
         assertFalse(CarDefaultRouteCheck().persistent(30_000, route))
+    }
+
+    @Test fun validatedCarDefaultNeedsBothMissingRoutesAndWorkingCellularForFiveSeconds() {
+        val route = CarDefaultRoute(153, 153, 153, wifi = true, vpn = false, internet = true,
+            validated = true, dnsCount = 0, gateway = false, cellularValidated = true)
+        val check = CarDefaultRouteCheck()
+        assertFalse(check.persistent(0, route.copy(validated = false)))
+        assertFalse(check.persistent(5_000, route))
+        assertFalse(check.persistent(9_999, route))
+        assertTrue(check.persistent(10_000, route))
+        assertFalse(check.persistent(10_001, null))
+        assertFalse(check.persistent(10_002, route))
+        for (safe in listOf(route.copy(defaultNetwork = 154), route.copy(vpn = true), route.copy(internet = false),
+            route.copy(cellularValidated = false), route.copy(gateway = true), route.copy(dnsCount = 1))) {
+            assertFalse(safe.suspect)
+        }
+        assertFalse(check.persistent(15_000, route.copy(carNetwork = 154, defaultNetwork = 154, processNetwork = 154)))
+        assertFalse(check.persistent(20_000, route.copy(dnsCount = 1)))
+        assertFalse(check.persistent(25_000, route))
+    }
+
+    @Test fun knownCarHotspotsRequestSsidVisibilityAcrossProfilesAndBmwKeepsItsApProof() {
+        val include = ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO
+        assertEquals(include, CarDefaultRouteCheck("Car").callbackFlags(bmwRecovery = false))
+        for (unknown in listOf(null, "", "<unknown ssid>")) {
+            val check = CarDefaultRouteCheck(unknown)
+            assertEquals(0, check.callbackFlags(bmwRecovery = false))
+            assertEquals(include, check.callbackFlags(bmwRecovery = true))
+        }
+    }
+
+    @Test fun recoveryDuringSamplingOrBeforeMainDispatchInvalidatesThePendingWarning() {
+        val route = CarDefaultRoute(12, 12, 12, wifi = true, vpn = false, internet = true,
+            validated = true, dnsCount = 0, gateway = false, cellularValidated = true)
+        val check = CarDefaultRouteCheck("Car")
+        val first = check.revision
+        assertFalse(check.persistent(0, route, first))
+        check.capabilitiesChanged(false, "Car") // RSSI-only change
+        assertTrue(check.persistent(5_000, route, first))
+        assertTrue(check.canNotify(first, 5_000, 5_010))
+        assertFalse(check.canNotify(first, 5_000, 6_001))
+        check.invalidate() // DNS or gateway recovered before the toast was delivered.
+        assertFalse(check.canNotify(first, 5_000, 5_020))
+        assertFalse(check.persistent(5_025, route, first))
+        assertFalse(check.persistent(10_025, route))
+        check.capabilitiesChanged(true, "Car")
+        assertFalse(check.persistent(15_025, route))
+        assertFalse(check.persistent(20_025, route.copy(processNetwork = 13)))
+        assertFalse(check.persistent(25_025, route))
+        assertTrue(check.persistent(30_025, route))
+    }
+
+    @Test fun pendingLossAndSameHandleRedeliveryRequireANewObservationWindow() {
+        val route = CarDefaultRoute(12, 12, 12, wifi = true, vpn = false, internet = true,
+            validated = true, dnsCount = 0, gateway = false, cellularValidated = true)
+        val check = CarDefaultRouteCheck("Car")
+        val first = check.revision
+        assertFalse(check.persistent(0, route))
+        assertTrue(check.persistent(5_000, route))
+        check.invalidate() // onLost, before delayed link verification
+        assertFalse(check.canNotify(first, 5_000, 5_001))
+        assertFalse(check.persistent(5_100, route))
+        check.invalidate() // onAvailable for the same Network
+        assertFalse(check.persistent(10_100, route))
+        assertFalse(check.persistent(15_099, route))
+        assertTrue(check.persistent(15_100, route))
+    }
+
+    @Test fun sameHandleSwitchToAnotherHotspotCannotInheritTheCarWarning() {
+        val route = CarDefaultRoute(12, 12, 12, wifi = true, vpn = false, internet = true,
+            validated = false, dnsCount = 0, gateway = false, cellularValidated = true)
+        val check = CarDefaultRouteCheck("Car")
+        val first = check.revision
+        assertFalse(check.persistent(0, route))
+        check.capabilitiesChanged(false, CarWifiPolicy.visibleSsid("\"Home\""))
+        assertFalse(check.persistent(5_000, route, first))
+        assertFalse(check.persistent(10_000, route))
+        check.capabilitiesChanged(false, CarWifiPolicy.visibleSsid("<unknown ssid>"))
+        assertFalse(check.persistent(15_000, route))
+        check.capabilitiesChanged(false, CarWifiPolicy.visibleSsid("\"Car\""))
+        assertFalse(check.persistent(20_000, route))
+        assertTrue(check.persistent(25_000, route))
     }
 
     @Test fun handoffDistinguishesActualNetworkNamesFromTheAndroidUnknownSsid() {
