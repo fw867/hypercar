@@ -54,6 +54,13 @@ internal class EngineCallbackGate {
     // A posted music-thread action can check its generation while deliver() is awaiting that thread.
     fun isCurrent(expected: Long): Boolean = expected != 0L && owner == expected
 
+    // An iAP2 registration can be retired while a hard key waits in either
+    // gateway queue. The transport check may also span an engine replacement.
+    fun trackRegistration(current: () -> Boolean): java.util.function.BooleanSupplier {
+        val expected = owner
+        return java.util.function.BooleanSupplier { isCurrent(expected) && current() && isCurrent(expected) }
+    }
+
     fun receiverAudioTake(engine: Long, taken: Boolean): AudioTake? = synchronized(audioLock) {
         if (!isCurrent(engine) || (taken && take != null)) return null
         (if (taken) AudioTake() else null).also { take = it }

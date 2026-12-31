@@ -23,6 +23,10 @@ object WifiIap2Bridge {
 
     @Volatile private var active: Worker? = null
     internal fun hudStatus(owner: Long) = active?.takeIf { it.projectionOwner == owner }?.hudStatus
+    internal fun trackKeys(owner: Long, id: Long): Iap2TrackKeys? {
+        val worker = active?.takeIf { it.projectionOwner == owner && it.id == id } ?: return null
+        return worker.trackKeys?.takeIf { active === worker && !worker.closed }
+    }
     private val voiceLock = Any()
     private var heldVoice: VoiceHold? = null
     @Volatile private var callContext: Context? = null
@@ -43,10 +47,11 @@ object WifiIap2Bridge {
         confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "",
         sendTransportIdentifier: Boolean = false,
         bluetoothReceiver: String? = null, bluetoothReceiverCurrent: () -> Boolean = { true },
-        projectionOwner: Long? = null, bluetoothProofTime: () -> Long? = { null }) {
+        projectionOwner: Long? = null, bluetoothProofTime: () -> Long? = { null }, bmwTracks: Boolean = false) {
         active?.close()
         active = Worker(id, deviceId, deviceName, profileId, confirmedToyotaRoute, deviceUuidProfileId,
-            sendTransportIdentifier, bluetoothReceiver, bluetoothReceiverCurrent, projectionOwner, bluetoothProofTime).also { it.thread.start() }
+            sendTransportIdentifier, bluetoothReceiver, bluetoothReceiverCurrent, projectionOwner, bluetoothProofTime,
+            bmwTracks).also { it.thread.start() }
     }
 
     @Synchronized fun receive(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
@@ -155,7 +160,8 @@ object WifiIap2Bridge {
 
     private class Worker(val id: Long, deviceId: String, deviceName: String, profileId: String,
         confirmedToyotaRoute: Boolean, deviceUuidProfileId: String, sendTransportIdentifier: Boolean, private val bluetoothReceiver: String?,
-        private val bluetoothReceiverCurrent: () -> Boolean, val projectionOwner: Long?, bluetoothProofTime: () -> Long?) {
+        private val bluetoothReceiverCurrent: () -> Boolean, val projectionOwner: Long?, bluetoothProofTime: () -> Long?,
+        bmwTracks: Boolean) {
         private val ccnc = profileId == HeadUnitProfiles.HYUNDAI_CCNC_ID
 
         fun publishCcncWheel(speed: Iap2WheelSpeed?) {
@@ -177,6 +183,7 @@ object WifiIap2Bridge {
         private val bmwNavigationReplay = callControlEnabled || profileId == "bmw_id6" || profileId == "bmw_id9"
         val verifiedMfiKey get() = protocol.verifiedMfiKey
         val hudStatus get() = protocol.hudStatus
+        val trackKeys get() = protocol.trackKeys
         val tracingExpiredChallenge get() = protocol.tracingExpiredChallenge
         fun observeClosedIngress(bytes: ByteArray, arrival: Long, event: Boolean, generation: Long) =
             protocol.observeClosedIngress(bytes, arrival, event, generation)
@@ -196,10 +203,13 @@ object WifiIap2Bridge {
             onMediaKey = { usage, receivedNanos, current ->
                 if (usage == ConsumerReport.VOICE_DOWN || usage == ConsumerReport.VOICE_UP) {
                     forwardVoiceKey(this, usage, current)
-                } else HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true, receivedNanos = receivedNanos) { isCurrent(id) && current() }
+                } else HyperCarRepo.onIap2MediaKey(usage, wifiIap2 = true, receivedNanos = receivedNanos) {
+                    active === this && !closed && current()
+                }
             },
             profileId = profileId, onPeerSynAccepted = { RustCoreBridge.nativeWifiIap2PeerSyn(id) },
             deviceUuidProfileId = deviceUuidProfileId,
+            bmwTracks = bmwTracks,
             bluetoothProofTime = bluetoothProofTime,
             sendTransportIdentifier = sendTransportIdentifier,
             confirmedToyotaRoute = confirmedToyotaRoute,
@@ -224,6 +234,7 @@ object WifiIap2Bridge {
             cancelPendingWrite = { generation, ticket -> RustCoreBridge.nativeCancelWifiIap2Write(id, generation, ticket) },
             socketWriteFeedback = true,
             destinationTransportCurrent = { generation -> RustCoreBridge.nativeWifiIap2DestinationCurrent(id, generation) },
+            trackTransportCurrent = { generation -> RustCoreBridge.nativeWifiIap2TrackCurrent(id, generation) },
             navigationConfirmed = if (bmwNavigationReplay) ({ generation, route ->
                 RustCoreBridge.nativeWifiIap2NavigationConfirmed(id, generation, route)
             }) else null,

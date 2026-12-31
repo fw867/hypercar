@@ -4,6 +4,122 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Iap2MediaSessionTest {
+    @Test fun trackEvidenceRequiresAuthenticationAndValidRegistrationAndDoesNotChangeEdges() {
+        val keys = mutableListOf<Int>()
+        val session = Iap2MediaSession({}, keys::add)
+        session.observeTrackKeys()
+        session.identify(listOf(Iap2Messages.HidComponent(1, 1)))
+        session.handle(report(1), 90)
+        session.handle(start())
+        session.handle(report(1), 99)
+        assertEquals(Iap2TrackKeys(declared = 1), session.trackKeys)
+        session.authenticated()
+        assertEquals(Iap2TrackKeys(1, 1, "both", nextAt = 99), session.trackKeys)
+        session.handle(report(1), 101)
+        assertEquals("none", session.trackKeys!!.observedSince(100))
+        session.handle(report(0))
+        session.handle(report(2), 102)
+        assertEquals("previous", session.trackKeys!!.observedSince(100))
+        assertEquals(listOf(0xb5, 0xb6), keys)
+        session.handle(frame(0x6803))
+        assertEquals(Iap2TrackKeys(declared = 1), session.trackKeys)
+        session.restartLink()
+        assertEquals(Iap2TrackKeys(declared = 1), session.trackKeys)
+        session.handle(start())
+        session.handle(start(descriptor = bytes(0)))
+        assertEquals(Iap2TrackKeys(declared = 1), session.trackKeys)
+        session.reset()
+        assertEquals(Iap2TrackKeys(), session.trackKeys)
+    }
+
+    @Test fun replacingOneDeviceKeepsOnlyEdgesFromStillRegisteredDevices() {
+        val keys = mutableListOf<Int>()
+        val session = Iap2MediaSession({}, keys::add)
+        session.observeTrackKeys()
+        session.identify(listOf(Iap2Messages.HidComponent(1, 1), Iap2Messages.HidComponent(2, 1)))
+        session.authenticated()
+        session.handle(start(1))
+        session.handle(start(2))
+        session.handle(report(1, 1), 101)
+        session.handle(report(2, 2), 102)
+        session.handle(start(1))
+        assertEquals("both", session.trackKeys!!.observedSince(100))
+        session.handle(start(1, bitmap))
+        assertEquals(Iap2TrackKeys(2, 2, "both", previousAt = 102), session.trackKeys)
+        session.handle(frame(0x6803, 2))
+        session.handle(start(2))
+        assertEquals(Iap2TrackKeys(2, 2, "both"), session.trackKeys)
+        assertEquals(listOf(0xb5, 0xb6), keys)
+    }
+
+    @Test fun deferredBluetoothReportKeepsItsFirstIngressAcrossWifiReconnect() {
+        var boundary = 0L
+        val keys = mutableListOf<Int>()
+        val session = Iap2MediaSession({}, keys::add)
+        session.observeTrackKeys { boundary }
+        session.identify(listOf(Iap2Messages.HidComponent(1, 1)))
+        session.handle(start())
+        session.handle(report(1).apply { trackIngressOrder = 12L }, 101)
+        boundary = 12L
+        session.authenticated()
+        assertEquals(Iap2TrackKeys(1, 1, "both"), session.trackKeys)
+        session.handle(report(1).apply { trackIngressOrder = 13L }, 102)
+        assertEquals(Iap2TrackKeys(1, 1, "both", nextAt = 102), session.trackKeys)
+        assertEquals(listOf(0xb5), keys)
+    }
+
+    @Test fun bluetoothBoundaryPrecedesChannelPublicationAndRevokesOnlyQueuedTrackKeys() {
+        val socket = RfcommTransport(java.io.Closeable {})
+        val events = mutableListOf<Pair<Int, () -> Boolean>>()
+        val session = Iap2MediaSession({}, { usage, _, current -> events += usage to current })
+        session.observeTrackKeys { socket.trackIngressBoundary }
+        session.identify(listOf(Iap2Messages.HidComponent(1, 1)))
+        session.authenticated()
+        session.handle(start(1, bitmap))
+        socket.noteRead(11)
+        session.handle(report(5).apply { trackIngressOrder = 1 })
+        assertEquals(listOf(0xb0, 0xb5), events.map { it.first })
+        assertTrue(events.all { it.second() })
+        socket.markTrackBoundary()
+        assertTrue(events.first().second())
+        assertFalse(events.last().second())
+        socket.noteRead(5)
+        session.handle(report(0).apply { trackIngressOrder = 11 })
+        session.handle(report(9).apply { trackIngressOrder = 11 })
+        session.handle(report(8).apply { trackIngressOrder = 12 })
+        assertEquals(listOf(0xb0, 0xb5, 0xb0, 0xb6), events.map { it.first })
+        assertTrue(events.last().second())
+    }
+
+    @Test fun playAndPauseOnlyDeviceDoesNotEstablishTrackKeys() {
+        val keys = mutableListOf<Int>()
+        val session = Iap2MediaSession({}, keys::add)
+        session.observeTrackKeys()
+        session.identify(listOf(Iap2Messages.HidComponent(1, 1)))
+        session.authenticated()
+        session.handle(start(descriptor = bytes(5, 12, 9, 0xcd, 0x75, 1, 0x95, 1, 0x81, 2)))
+        session.handle(report(1))
+        assertEquals(listOf(0xcd), keys)
+        assertEquals(Iap2TrackKeys(1, 1), session.trackKeys)
+        assertNull(identified(mutableListOf()).trackKeys)
+    }
+
+    @Test fun bluetoothObserverCannotOutliveItsPeerAttemptOrSocket() {
+        val transport = RfcommTransport(java.io.Closeable {})
+        val snapshot = Iap2TrackKeys(1, 1, "both")
+        transport.trackObserver = { peer -> snapshot.takeIf { peer == "target" } }
+        transport.sessionSteps(null, RfcommStamp(7, 0), { true }) { _, _ -> }
+        assertSame(snapshot, transport.trackKeys("target", 7))
+        assertNull(transport.trackKeys("other", 7))
+        assertNull(transport.trackKeys("target", 8))
+        transport.trackObserver = { transport.restartEndpointSource(); snapshot }
+        assertNull(transport.trackKeys("target", 7))
+        transport.trackObserver = { snapshot }
+        assertSame(snapshot, transport.trackKeys("target", 7))
+        transport.markLocalStop()
+        assertNull(transport.trackKeys("target", 7))
+    }
+
     @Test fun scanHoldSurvivesAnotherComponentReleaseAndEndsOnReset() {
         val events = mutableListOf<Pair<Int, () -> Boolean>>()
         val session = Iap2MediaSession({}, { usage, _, current -> events += usage to current })

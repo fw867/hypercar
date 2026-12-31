@@ -1226,6 +1226,25 @@ class ShellCallIdentityTest {
         }, authorize = { error("old call authorized") }))
     }
 
+    @Test fun samsungHfpTakeoverDuringTelecomReadVetoesRecordingAndReady() {
+        var routeAllowed = true
+        var takeover = false
+        val identity = ShellCallIdentity({ 0L }, {
+            if (takeover) routeAllowed = false
+            confirmed("TC@4")
+        })
+        val monitor = identity.beginTracking()
+        identity.trackSubscriptions(monitor, setOf(1))
+        identity.onPreciseCallState(monitor, 1, singleActive)
+        identity.trackingReady(monitor)
+        val lease = checkNotNull(identity.current())
+        takeover = true
+        var checks = 0
+        fun checkRoute(): Boolean { checks++; return routeAllowed }
+        assertFalse(identity.confirmsAfterRouteCheck(lease, ::checkRoute, ::checkRoute) { error("HFP owns this call") })
+        assertEquals(2, checks)
+    }
+
     @Test fun aDumpThatAgesWhileWaitingForExitMustBeReadAgainBeforeReady() {
         for ((switched, keepsAging) in listOf(false to false, true to false, false to true)) {
             var now = 0L

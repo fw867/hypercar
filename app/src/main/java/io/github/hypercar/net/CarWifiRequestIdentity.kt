@@ -2,7 +2,14 @@ package io.github.hypercar.net
 
 /** Credentials identify the live local-only request; never persist or log its password. */
 internal class CarWifiRequestIdentity(val ssid: String, val passphrase: String, val securityType: Int? = null,
-    val bssid: String? = null) {
+    val bssid: String? = null, val transitionSae: Boolean = false) {
+    // Keep the live 0x4301 identity unchanged. A delivered SAE fallback retires
+    // both its original mixed declaration and the actual WPA3 request, not WPA2.
+    fun forRecovery(saeSubmitted: Boolean): CarWifiRequestIdentity =
+        if (saeSubmitted && CarWifiJoinPolicy.transitionPassphrase(securityType, passphrase))
+            CarWifiRequestIdentity(ssid, passphrase, 4, bssid, transitionSae = true)
+        else this
+
     fun requiresDifferentHotspot(requestedSsid: String?): Boolean =
         !requestedSsid.isNullOrBlank() && requestedSsid != ssid
     fun matches(requestedSsid: String?, requestedPassphrase: String?): Boolean =
@@ -15,7 +22,8 @@ internal class CarWifiRequestIdentity(val ssid: String, val passphrase: String, 
     fun matchesRecoveryRequest(requestedSsid: String?, requestedPassphrase: String?, requestedSecurity: Int?,
         requestedBssid: String?): Boolean =
         (bssid == null || requestedBssid == null || bssid.equals(requestedBssid, ignoreCase = true)) &&
-            matchesRequest(requestedSsid, requestedPassphrase, requestedSecurity)
+            matchesRequest(requestedSsid, requestedPassphrase, requestedSecurity,
+                associated = transitionSae && requestedSecurity == 3)
 
     private fun securityMatches(requestedSecurity: Int?): Boolean {
         if (requestedSecurity == null || requestedSecurity == securityType) return true

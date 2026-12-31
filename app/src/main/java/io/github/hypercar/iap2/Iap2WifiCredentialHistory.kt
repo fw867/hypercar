@@ -15,7 +15,7 @@ class Iap2WifiCredentialHistory {
     }
 
     class Receiver internal constructor() {
-        private data class RetiredRequest(val securityType: Int?, val bssid: String?)
+        private data class RetiredRequest(val securityType: Int?, val bssid: String?, val transitionSae: Boolean)
 
         private class Hotspot(var credential: Iap2Messages.WifiConfiguration? = null) {
             val supersededCredentials = HashMap<String, Iap2Messages.WifiConfiguration?>()
@@ -139,22 +139,25 @@ class Iap2WifiCredentialHistory {
             rememberCurrent(hotspot, selected.copy(securityType = securityType ?: selected.securityType,
                 channel = channel ?: selected.channel, bssid = bssid))
             if (lost != null && !lost.matchesRecoveryRequest(ssid, password, securityType ?: selected.securityType, bssid)) {
-                retireRecoveryCredential(lost.ssid, lost.passphrase, lost.securityType, lost.bssid)
+                retireRecoveryCredential(lost)
             }
             activeSsid = ssid
         }
 
+        internal fun retireRecoveryCredential(ssid: String, password: String, securityType: Int? = null, bssid: String? = null) =
+            retireRecoveryCredential(CarWifiRequestIdentity(ssid, password, securityType, bssid))
+
         @Synchronized
-        internal fun retireRecoveryCredential(ssid: String, password: String, securityType: Int? = null, bssid: String? = null) {
-            hotspots.getOrPut(ssid, ::Hotspot).retiredRecoveryRequests.getOrPut(RawWpaKey.canonical(password), ::HashSet)
-                .add(RetiredRequest(securityType, bssid))
+        internal fun retireRecoveryCredential(lost: CarWifiRequestIdentity) {
+            hotspots.getOrPut(lost.ssid, ::Hotspot).retiredRecoveryRequests.getOrPut(RawWpaKey.canonical(lost.passphrase), ::HashSet)
+                .add(RetiredRequest(lost.securityType, lost.bssid, lost.transitionSae))
         }
 
         @Synchronized
         internal fun isRetiredRecoveryCredential(ssid: String, password: String, securityType: Int? = null,
             bssid: String? = null): Boolean =
             hotspots[ssid]?.retiredRecoveryRequests?.get(RawWpaKey.canonical(password))?.any { previous ->
-                CarWifiRequestIdentity(ssid, password, previous.securityType, previous.bssid)
+                CarWifiRequestIdentity(ssid, password, previous.securityType, previous.bssid, previous.transitionSae)
                     .matchesRecoveryRequest(ssid, password, securityType, bssid)
             } == true
 

@@ -23,11 +23,66 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.Executor
 
+/** The SSID-wide PSK/SAE flags below may describe different APs. Only one
+ * current scan record can prove that a particular AP offers both. */
+internal enum class WifiApSecurityEvidence {
+    UNKNOWN, AMBIGUOUS, PSK_ONLY, SAE_ONLY, MIXED;
+
+    class Scan(bssid: String?, val timestampUs: Long, capabilities: String?) {
+        val ap = CarWifiApMemory.normalize(bssid)
+        val security = classify(capabilities)
+    }
+
+    companion object {
+        private val maxAgeUs = (WifiApHint.MAX_SCAN_AGE_SECONDS * 1_000_000).toLong()
+
+        private fun classify(capabilities: String?): WifiApSecurityEvidence {
+            val protocols = capabilities.orEmpty().uppercase().split('[', ']').filter {
+                it.startsWith("RSN-") || it.startsWith("WPA2-") || it.startsWith("WPA3-")
+            }
+            val tokens = protocols.flatMap { it.split('-', '+', '/') }
+            val sae = tokens.any { it == "SAE" || it.startsWith("SAE_") }
+            return when {
+                "PSK" in tokens && sae -> MIXED
+                sae -> SAE_ONLY
+                "PSK" in tokens -> PSK_ONLY
+                else -> UNKNOWN
+            }
+        }
+
+        // Android may deliver an older scan snapshot with a failure callback.
+        // Keep only the newest fresh sample(s) per AP, retaining ties if the
+        // security flags disagree. No callback refreshes their timestamps.
+        fun merge(previous: List<Scan>, incoming: List<Scan>, nowUs: Long): List<Scan> =
+            (previous + incoming).filter { it.timestampUs > 0 && nowUs - it.timestampUs in 0L..maxAgeUs }
+                .groupBy { it.ap }.values.flatMap { records ->
+                    val latest = records.maxOf { it.timestampUs }
+                    records.filter { it.timestampUs == latest }.distinctBy { it.security }
+                }
+
+        // Called with exact SSID matches only. Recheck freshness at use time:
+        // the same request may have spent seconds waiting for Android's reply.
+        fun resolve(scans: List<Scan>, targetBssid: String?, nowUs: Long): WifiApSecurityEvidence {
+            val target = targetBssid?.let { CarWifiApMemory.normalize(it) ?: return UNKNOWN }
+            val fresh = scans.filter {
+                it.timestampUs > 0 && nowUs - it.timestampUs in 0L..maxAgeUs && (target == null || it.ap == target)
+            }
+            val latest = fresh.maxByOrNull { it.timestampUs } ?: return UNKNOWN
+            if (fresh.any { it.ap != latest.ap }) return AMBIGUOUS
+            if (latest.ap == null) return UNKNOWN
+            if (fresh.any { it.timestampUs == latest.timestampUs && it.security != latest.security }) return AMBIGUOUS
+            return latest.security
+        }
+    }
+}
+
 /** Observations for one local-only request. Never scan, select an AP or modify the request. */
 internal class WifiJoinDiagnostics(
     context: Context,
     private val target: String,
     private val channelTrial: WifiChannelHistory.Trial? = null,
+    private val targetBssid: String? = null,
+    private val mayRetrySae: Boolean = false,
     private val output: (String) -> Unit,
 ) {
     enum class StationProgress {
@@ -53,6 +108,9 @@ internal class WifiJoinDiagnostics(
     private var previousStation: String? = null
     private var removeListener: (() -> Unit)? = null
     private val failureEvidence = SpecifierJoinFailure.Evidence()
+    @Volatile private var securityScans = emptyList<WifiApSecurityEvidence.Scan>()
+    val apSecurity: WifiApSecurityEvidence
+        get() = WifiApSecurityEvidence.resolve(securityScans, targetBssid, SystemClock.elapsedRealtimeNanos() / 1000L)
     @Volatile private var sawTargetStation = false
     @Volatile private var submittedAt: Long? = null
     @Volatile private var available: Pair<Long, Long>? = null
@@ -153,10 +211,12 @@ internal class WifiJoinDiagnostics(
             val current = isCurrent()
             if (current || submittedAt != null) channelTrial?.observe(failureReason(code))
             if (current) {
-                recordFailure(failureReason(code))
-                failureEvidence.record(code)
-                log("framework_failure=${failureReason(code)} code=$code")
-                scanCache("framework_failure")
+                val stage = failureReason(code)
+                publishFailure(mayRetrySae, stage, isCurrent, refresh = { scanCache("framework_failure") }) {
+                    recordFailure(stage)
+                    failureEvidence.record(code)
+                    log("framework_failure=$stage code=$code")
+                }
             }
         }
         wifi.addLocalOnlyConnectionFailureListener(Executor { it.run() }, listener)
@@ -233,16 +293,23 @@ internal class WifiJoinDiagnostics(
     @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
     private fun scanCache(phase: String) {
+        var observations = emptyList<WifiApSecurityEvidence.Scan>()
         val snapshot = runCatching {
             val scans = wifi?.scanResults ?: return@runCatching "read=unavailable target_seen=unknown"
             val matches = scans.filter { it.SSID == target }
             val newest = matches.maxOfOrNull { it.timestamp }
+            observations = matches.map { WifiApSecurityEvidence.Scan(it.BSSID, it.timestamp, it.capabilities) }
             // Only protocol characteristics, never SSIDs, BSSIDs or raw vendor capability strings.
             "read=${if (scans.isEmpty()) "empty" else "ok"} entries=${scans.size} target_seen=${targetVisibility(scans.size, newest != null)} newest_age_ms=${newest?.let { (SystemClock.elapsedRealtime() - it / 1000).coerceAtLeast(0) }} " +
                 "target_frequencies=${matches.map { it.frequency }.distinct().sorted()} " +
                 "target_psk=${matches.any { it.capabilities.orEmpty().contains("PSK") }} target_sae=${matches.any { it.capabilities.orEmpty().contains("SAE") }}"
         }.getOrElse { "read=${if (it is SecurityException) "denied" else "error"} error=${it.javaClass.simpleName} target_seen=unknown" }
-        log("scan_cache phase=$phase $snapshot")
+        // Failure callbacks can run after location was disabled or the cache was
+        // cleared. Keep the earlier evidence until its original timestamp expires.
+        synchronized(this) {
+            securityScans = WifiApSecurityEvidence.merge(securityScans, observations, SystemClock.elapsedRealtimeNanos() / 1000L)
+        }
+        log("scan_cache phase=$phase $snapshot ap_security=$apSecurity exact_ap=${targetBssid != null}")
     }
 
     fun close() {
@@ -255,6 +322,20 @@ internal class WifiJoinDiagnostics(
     }
 
     companion object {
+        // Only an association failure can enable SAE. Merge its scan before
+        // either retry gate wakes. Refusals and other profiles must not wait
+        // for a scanResults Binder call to block a pending request.
+        fun publishFailure(mayRetrySae: Boolean, stage: String, isCurrent: () -> Boolean,
+            refresh: () -> Unit, publish: () -> Unit) {
+            if (mayRetrySae && stage == "association") {
+                refresh()
+                if (isCurrent()) publish()
+            } else {
+                publish()
+                refresh()
+            }
+        }
+
         fun targetVisibility(entries: Int, seen: Boolean) = if (entries == 0) "unknown" else seen.toString()
 
         // Neither onUnavailable nor delivery proves whether Android showed a dialog.

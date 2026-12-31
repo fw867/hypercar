@@ -88,6 +88,8 @@ pub struct Pipeline {
     pub video_channel_ready: bool,
     pub wifi_id: u64,
     pub wifi_iap2: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bmw_track_hid: Option<crate::consumer_hid::TrackHid>,
     pub screen_owned: Option<bool>,
     pub video_stream: String,
     pub video_source_units: u64,
@@ -228,7 +230,7 @@ impl Pipeline {
     pub fn new() -> Self {
         Self { aibox:None,screen_source:None, keyframe_trace:Default::default(),video_requested_fps:0,display_max_fps:None,video_actual_fps:None,display_size:None, video_format:None, video_output_mode:None, video_projection_failed:false, screen_config_size:None, viewport_projection:None, viewport_revision:0, external_video_epoch:0, viewport_presented:None, screen_config_generation:0, touch_modes:Default::default(), generation: NEXT.fetch_add(1,Ordering::Relaxed), snapshot_sequence:0, control_ready:false, control_trace_id:None, record_accepted:false, resources_accepted:false,
             m2pro_verified:false,screen_setup_accepted:false,video_channel_ready:false,wifi_id:0,
-            wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
+            wifi_iap2:"WAIT_SESSION".into(),bmw_track_hid:None,screen_owned:None,video_stream:"WAIT_SETUP".into(),
             video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,main_video_projection_trace:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,
             main_audio_feedback:None,rejected_audio_recovery:None,pending_aac_replacement:None,audio_kbps:0,audio_packets_written:0,
             audio_signal_packets:0,ui_requests:0,screen_rebuilds:0,timing:Default::default(),video_tcp:None,main_video_writes:Default::default(),

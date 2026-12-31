@@ -186,11 +186,13 @@ impl Input {
         token == self.token && matches!(action, 2 | 3) &&
             self.sender.send((base + action as u32).into()).is_ok()
     }
-    pub fn send_skip(&self, token: u64, usage: u32, wifi: bool, at: std::time::Instant) -> bool {
+    pub fn send_skip(&self, token: u64, usage: u32, wifi: bool, at: std::time::Instant,
+                     guard: Option<jni::objects::GlobalRef>) -> bool {
         use crate::media_key::skip::{hard_key, Source};
         if token != self.token || hard_key(usage).is_none() { return false; }
         let mut key = crate::media_key::QueuedKey::from(usage).at(at);
         key.source = if wifi { Source::Wifi } else { Source::Bluetooth };
+        key.track_guard = guard;
         self.sender.send(key).is_ok()
     }
     /// Generation-scoped CarWith-only phone control fallback (e.g. BMW ID8.5 iAP2 AcceptCall/EndCall).
@@ -213,11 +215,12 @@ mod input_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let input = Input::new(tx);
         let at = std::time::Instant::now();
-        assert!(!input.send_skip(input.token + 1, 0xb5, false, at));
-        assert!(!input.send_skip(input.token, 0xcd, true, at));
+        assert!(!input.send_skip(input.token + 1, 0xb5, false, at, None));
+        assert!(!input.send_skip(input.token, 0xcd, true, at, None));
         for (usage, wifi, source) in [(0xb5, true, Source::Wifi), (0xb6, false, Source::Bluetooth)] {
-            assert!(input.send_skip(input.token, usage, wifi, at));
+            assert!(input.send_skip(input.token, usage, wifi, at, None));
             let key = rx.try_recv().unwrap();
+            assert!(key.track_guard.is_none());
             assert_eq!((key.usage, key.source, key.received_at), (usage, source, at));
         }
         assert!(rx.try_recv().is_err());

@@ -75,8 +75,9 @@ interface Iap2LinkChannel {
     /** 取下一个控制载荷；空数组表示同一传输上的链路重建边界，null 表示超时或结束。 */
     fun recvControl(timeoutMillis: Long): ByteArray?
 
-    /** Diagnostic only. Zero means the channel has no physical ordering metadata. */
+    /** Zero means the channel has no physical ordering metadata. */
     val controlIngressOrder: Long get() = 0L
+    val trackIngressBoundary: Long get() = 0L
     val oobIdentificationBoundary: Long get() = 0L
 
     val isAlive: Boolean
@@ -225,7 +226,15 @@ class Iap2SenderSession internal constructor(
         val valid = { usage == ConsumerReport.VOICE_UP ||
             (channel.isAlive && channel.linkGeneration == generation && current()) }
         onGuardedMediaKey?.invoke(usage, receivedNanos, valid) ?: if (valid()) onMediaKey(usage) else Unit
-    })
+    }).also {
+        if (profile.id == HeadUnitProfiles.BMW_ID85.id) it.observeTrackKeys { channel.trackIngressBoundary }
+    }
+    internal fun trackKeys(source: Iap2EndpointGeneration = endpointGeneration): Iap2TrackKeys? {
+        val generation = linkGeneration
+        return media.trackKeys?.takeIf {
+            endpointGeneration === source && channel.linkGeneration == generation && channel.isAlive
+        }
+    }
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, requestSeek = { position, track, current ->
         val generation = linkGeneration
         onSeek(position, track) { channel.isAlive && channel.linkGeneration == generation && current() }
@@ -1420,6 +1429,7 @@ class Iap2SenderSession internal constructor(
             val endpoint = endpointOf(resolved.start, resolved.credential).copy(
                 addressOnlyAirplayReport = parsed.wirelessAp == null,
                 partialWirelessApReport = parsed.partialWirelessAp != null,
+                declaresTransition = parsed.wirelessAp?.let { it.securityTypeDeclared && it.securityType == 3 } == true,
             )
             Iap2EndpointUpdate(endpoint, { released ->
                 wifiHistory.commitStart(resolved.copy(start = resolved.start.copy(
@@ -2182,6 +2192,9 @@ class Iap2SenderSession internal constructor(
                     log("RX phase=$phaseName id=0x${frame.messageId.toString(16)} bytes=${frame.body.size}（不记录凭据/签名内容）")
                 } else if (tracedReceivedFrames == 193) {
                     log("RX: 逐帧摘要达到 192 条，后续保留阶段/错误日志")
+                }
+                if (frame.messageId == 0x6802 && media.trackKeys != null && ingress > 0L) {
+                    frame.trackIngressOrder = orderOf(offset)
                 }
                 receivedFrames += frame
             }

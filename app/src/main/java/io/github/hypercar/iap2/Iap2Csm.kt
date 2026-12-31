@@ -22,6 +22,9 @@ object Iap2Csm {
         val messageId: Int,
         val body: ByteArray,
     ) {
+        // Local RFCOMM ordering metadata, never encoded or included in frame identity.
+        internal var trackIngressOrder: Long = 0L
+
         override fun equals(other: Any?): Boolean = other is Frame && other.messageId == messageId && other.body.contentEquals(body)
 
         override fun hashCode(): Int = messageId * 31 + body.contentHashCode()

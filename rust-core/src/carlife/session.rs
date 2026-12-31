@@ -17,8 +17,8 @@ pub(super) struct HardKeyTarget(Mutex<std::sync::Weak<Mutex<Session>>>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VoiceRoute { Cmd(u64), EncryptedCtrl(u64) }
 
-// This callback reads only the captured Android player/session revisions. Never
-// query Android services or hold session locks while calling it.
+// Check the captured player or iAP2 registration outside all session locks.
+// A registration check may re-enter native Wi-Fi state, but never queries a service.
 pub(crate) type IdleCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Default)]
@@ -62,8 +62,8 @@ async fn write_track<W: tokio::io::AsyncWrite + Unpin>(
     let Some(engine) = owner.upgrade() else { return Ok(false); };
     let at = expires - TRACK_TTL;
     let written = std::future::poll_fn(|cx| {
-        if check.is_some_and(|idle| !idle()) {
-            crate::emit_hid_log("MEDIA-KEY: samsung native dropped before first byte; player changed or key expired");
+        if check.is_some_and(|current| !current()) {
+            crate::emit_hid_log("MEDIA-KEY: track dropped before first byte; player, transport or registration changed");
             return Poll::Ready(Ok(None));
         }
         let s = state.lock();
@@ -125,7 +125,7 @@ impl DialerTicket {
                 Err(_) => None,
                 Ok(ready) => {
                     ready?;
-                    self.attempt(state, || crate::input_still_idle(guard), || stream.try_write(&wire[written..]))
+                    self.attempt(state, || crate::input_current(guard), || stream.try_write(&wire[written..]))
                 }
             };
             match result {
@@ -150,9 +150,19 @@ impl HardKeyTarget {
         (engine.accepts_key(received) && std::time::Instant::now() < ticket.expires()).then_some(ticket)
     }
 
+    #[cfg(test)]
     pub(super) fn track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, at: std::time::Instant, source: crate::media_key::skip::Source,
                             ticket: Option<u64>, enqueue: impl FnOnce(std::time::Instant) -> bool) -> &'static str {
+        self.guarded_track_key(engine, code, at, source, ticket, None, |expires, _| enqueue(expires))
+    }
+
+    pub(super) fn guarded_track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64,
+        at: std::time::Instant, source: crate::media_key::skip::Source, ticket: Option<u64>, check: Option<IdleCheck>,
+        enqueue: impl FnOnce(std::time::Instant, Option<IdleCheck>) -> bool) -> &'static str {
         if !matches!(code, 15 | 16) { return "invalid"; }
+        // A queued press from a retired registration must not reserve the new
+        // round's first real edge, including when Samsung uses MediaSession.
+        if check.as_ref().is_some_and(|current| !current()) { return "stale"; }
         // Pin this round until the single selected writer owns the key. A failed
         // enqueue is never retried via Android's global media session.
         let target = self.0.lock();
@@ -172,16 +182,18 @@ impl HardKeyTarget {
         if s.tracks.edges.duplicate(code, at, source) { return "mirror"; }
         // Reserve the same edge for either transport. JNI runs after releasing both locks.
         if let Some(id) = ticket {
+            // The prepared Android action owns the guard. Its native fallback
+            // supplies a combined player and registration check to finish_track.
             s.tracks.reserved.retain(|item| item.2 > std::time::Instant::now());
             if s.tracks.reserved.len() >= 16 { return "full"; }
             s.tracks.reserved.push_back((id, code, expires));
             return "Samsung";
         }
         if plain {
-            return if s.tracks.enqueue_plain(code, expires, None) { "CMD" } else { "full" };
+            return if s.tracks.enqueue_plain(code, expires, check) { "CMD" } else { "full" };
         }
         drop(s);
-        if enqueue(expires) { "CTRL" } else { "closed" }
+        if enqueue(expires, check) { "CTRL" } else { "closed" }
     }
 
     pub(super) fn finish_track(&self, id: u64, native: Option<IdleCheck>,
@@ -325,6 +337,68 @@ fn dialer_rechecks_call_binding_and_engine_on_each_write_attempt() {
 }
 
 #[tokio::test]
+async fn retired_iap2_registration_cannot_reserve_a_mirror_or_start_a_queued_track_write() {
+    use crate::media_key::skip::Source::{Bluetooth, Hid, Wifi};
+    use std::time::Instant;
+    for plain in [false, true] {
+        let state = if plain {
+            let mut s = Session::new(CarLifeDialect::SystemPlain32);
+            s.started = true;
+            s.matched = true;
+            s.info = Some(Default::default());
+            Arc::new(Mutex::new(s))
+        } else { microphone_test_session() };
+        let target = Arc::new(HardKeyTarget::default());
+        let engine = Arc::new(crate::shutdown::EngineShutdown::new());
+        target.bind(&state);
+        let live = Arc::new(AtomicBool::new(false));
+        let check: IdleCheck = {
+            let (live, state, target) = (live.clone(), Arc::downgrade(&state), Arc::downgrade(&target));
+            Arc::new(move || {
+                assert!(target.upgrade().unwrap().0.try_lock().is_some());
+                assert!(state.upgrade().unwrap().try_lock().is_some());
+                live.load(Ordering::Acquire)
+            })
+        };
+        let at = Instant::now();
+        // A stale edge waiting in the engine cannot consume a subsequent HID press
+        // or reserve a Samsung action in the same live gateway.
+        assert_eq!(target.guarded_track_key(&engine, 15, at, Wifi, Some(77), Some(check.clone()),
+            |_, _| panic!()), "stale");
+        assert!(!target.finish_track(77, None, |_, _, _| panic!()));
+        assert_eq!(target.track_key(&engine, 15, at, Hid, Some(78), |_| panic!()), "Samsung");
+        assert!(target.finish_track(78, None, |_, _, _| panic!()));
+
+        live.store(true, Ordering::Release);
+        let mut ctrl = None;
+        let route = target.guarded_track_key(&engine, 16, at, if plain { Bluetooth } else { Wifi },
+            None, Some(check.clone()), |expires, current| { ctrl = Some((16, expires, current)); true });
+        assert_eq!(route, if plain { "CMD" } else { "CTRL" });
+        let (code, expires, current) = if plain {
+            assert!(ctrl.is_none());
+            state.lock().tracks.pending.pop_front().unwrap()
+        } else { ctrl.unwrap() };
+        let current = current.unwrap();
+        assert!(Arc::ptr_eq(&current, &check));
+        let owner = Arc::downgrade(&engine);
+        let (mut tx, mut rx) = tokio::io::duplex(1);
+        tx.write_all(&[1]).await.unwrap();
+        let wire = [code as u8];
+        let send = write_track(&mut tx, &state, &owner, expires, plain, &wire, Some(&current),
+            |_, _| panic!("retired iAP2 press armed the mixer"));
+        tokio::pin!(send);
+        tokio::select! {
+            biased;
+            _ = &mut send => panic!("blocked writer completed"),
+            _ = tokio::task::yield_now() => {}
+        }
+        live.store(false, Ordering::Release);
+        assert_eq!(rx.read_u8().await.unwrap(), 1);
+        assert!(!send.await.unwrap());
+    }
+}
+
+#[tokio::test]
 async fn samsung_native_track_rechecks_idle_after_backpressure_and_rebind() {
     use crate::media_key::skip::Source::Hid;
     let target = HardKeyTarget::default();
@@ -368,7 +442,7 @@ async fn track_skip_is_published_once_only_after_a_complete_current_write() {
     use crate::media_key::skip::Source::{Hid, Wifi};
     use std::time::Instant;
     for plain in [false, true] {
-        for outcome in ["sent", "rebind", "shutdown", "broken"] {
+        for outcome in ["sent", "iap-reset", "rebind", "shutdown", "broken"] {
             let state = if plain {
                 let mut s = Session::new(CarLifeDialect::SystemPlain32);
                 s.started = true;
@@ -386,7 +460,13 @@ async fn track_skip_is_published_once_only_after_a_complete_current_write() {
             let (mut tx, mut rx) = tokio::io::duplex(1);
             let notified = std::cell::Cell::new(None);
             let before = Instant::now();
-            let send = write_track(&mut tx, &state, &owner, at + TRACK_TTL, plain, &[8, 16], None, |live, sent| {
+            let registered = Arc::new(AtomicBool::new(true));
+            let check: IdleCheck = {
+                let registered = registered.clone();
+                Arc::new(move || registered.load(Ordering::Acquire))
+            };
+            let send = write_track(&mut tx, &state, &owner, at + TRACK_TTL, plain, &[8, 16],
+                (outcome == "iap-reset").then_some(&check), |live, sent| {
                 assert!(Arc::ptr_eq(live, &engine));
                 assert!(state.try_lock().is_some());
                 assert!(notified.replace(Some(sent)).is_none());
@@ -402,6 +482,9 @@ async fn track_skip_is_published_once_only_after_a_complete_current_write() {
             assert!(notified.get().is_none());
             let replacement;
             match outcome {
+                // After the first accepted byte the command is committed. Finish
+                // the existing frame on this socket, never start a second one.
+                "iap-reset" => registered.store(false, Ordering::Release),
                 "rebind" => {
                     target.clear();
                     replacement = microphone_test_session();
@@ -419,7 +502,7 @@ async fn track_skip_is_published_once_only_after_a_complete_current_write() {
             }
             assert!(send.await.unwrap());
             assert_eq!(rx.read_u8().await.unwrap(), 16);
-            assert_eq!(notified.get().is_some(), outcome == "sent");
+            assert_eq!(notified.get().is_some(), matches!(outcome, "sent" | "iap-reset"));
             if let Some(sent) = notified.get() { assert!((before..=first_written).contains(&sent)); }
         }
     }
@@ -4302,15 +4385,16 @@ mod system_plain_tests {
         use crate::media_key::skip::Source;
         let engine = Arc::new(crate::shutdown::EngineShutdown::new());
         let at = std::time::Instant::now();
-        assert_eq!(hub.track_key(&engine, 16, at, Source::Hid, Some(21)), "Samsung");
+        assert_eq!(hub.track_key(&engine, 16, at, Source::Wifi, Some(20), Some(Arc::new(|| false))), "stale");
+        assert_eq!(hub.track_key(&engine, 16, at, Source::Hid, Some(21), None), "Samsung");
         assert!(hub.finish_samsung_track(21, Some(Arc::new(|| true))));
         assert!(!hub.finish_samsung_track(21, None));
-        assert_eq!(hub.track_key(&engine, 16, at, Source::Bluetooth, None), "mirror");
-        assert_eq!(hub.track_key(&engine, 16, at, Source::Wifi, None), "mirror");
-        assert_eq!(hub.track_key(&engine, 16, at, Source::Hid, None), "CMD");
-        assert_eq!(hub.track_key(&engine, 15, at, Source::Hid, Some(22)), "Samsung");
+        assert_eq!(hub.track_key(&engine, 16, at, Source::Bluetooth, None, None), "mirror");
+        assert_eq!(hub.track_key(&engine, 16, at, Source::Wifi, None, None), "mirror");
+        assert_eq!(hub.track_key(&engine, 16, at, Source::Hid, None, None), "CMD");
+        assert_eq!(hub.track_key(&engine, 15, at, Source::Hid, Some(22), None), "Samsung");
         assert!(hub.finish_samsung_track(22, Some(Arc::new(|| false))));
-        assert_eq!(hub.track_key(&engine, 15, at, Source::Hid, None), "CMD");
+        assert_eq!(hub.track_key(&engine, 15, at, Source::Hid, None, None), "CMD");
         for key in [16,16,15] {
             assert_eq!(next_frame(&mut cmd).await,(0x68008,vec![8,key]));
         }

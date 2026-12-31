@@ -76,7 +76,10 @@ object SpikeShell {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val wifiProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val callAudioProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val callAudioProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val callRetirementScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
+    private val callOffers = CallAudioOfferSlot { cleanup -> callRetirementScope.launch { cleanup() } }
     @OptIn(ExperimentalCoroutinesApi::class)
     private val hfpIdentityProbeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private data class CallDiagnosticBinding(val binder: IBinder, val delivery: CallAudioDiagnosticDelivery)
@@ -265,30 +268,57 @@ object SpikeShell {
         finally { read.cancel() }
     }
 
+    // Rebinding can reuse the same Binder. Pin its registration before reading
+    // the lease, and keep the original remote for teardown even after disconnect().
+    internal fun callAudioBinding(): CallAudioBinding? = synchronized(bindingState) {
+        val snapshot = currentBinding() ?: return null
+        val registration = serviceDeath ?: return null
+        val grant = ShizukuTools.currentGrant?.takeIf { it.binder === snapshot.broker } ?: return null
+        CallAudioBinding(snapshot.service, registration.first) {
+            // The route callback must never enter bindingState.
+            binding === snapshot.ticket && service === snapshot.service && serviceBroker === snapshot.broker &&
+                registration.first.isBinderAlive && snapshot.broker.isBinderAlive &&
+                ShizukuTools.currentGrant === grant && serviceDeath === registration
+        }
+    }
+
     fun callAudioStatus(): String? = service?.callAudioStatus()
+    fun callAudioStatus(token: Long, offer: Long): String? {
+        val binding = callOffers.owner(token, offer) ?: return null
+        if (!binding.current()) return null
+        return binding.service.callAudioStatus()?.takeIf { binding.current() }
+    }
+
     suspend fun awaitCallAudioOfferStatus(token: Long, offer: Long): String? {
-        val bound = service ?: return null
-        // Await the result separately so an uninterruptible Binder call cannot extend the deadline.
+        val bound = callOffers.owner(token, offer) ?: return null
+        if (!bound.current()) return null
+        // Bound outstanding Binder reads while leaving room for a replacement service.
         val read = callAudioProbeScope.async {
-            while (service === bound) {
-                val status = runCatching { bound.callAudioOfferStatus(token, offer) }.getOrElse { return@async null }
+            while (bound.current()) {
+                val status = runCatching { bound.readStatus(token, offer) }.getOrElse { return@async null }
                 if (status != null) return@async status
                 delay(100L)
             }
             null
         }
-        return try { withTimeoutOrNull(500L) { read.await() } }
+        return try { withTimeoutOrNull(500L) { read.await() }?.takeIf { bound.current() } }
         finally { read.cancel() }
     }
-    fun callAudioOpenNeedsIdentity(): Boolean = runCatching {
-        callAudioStatus()?.endsWith(" endpoint=${ShellCallAudio.OPEN_IDENTITY_UNCONFIRMED}") == true
-    }.getOrDefault(false)
+    fun callAudioOpenNeedsIdentity(token: Long, offer: Long): Boolean {
+        val bound = callOffers.owner(token, offer) ?: return true
+        if (!bound.current()) return true
+        val status = runCatching { callAudioStatus(token, offer) }.getOrNull()
+        return !bound.current() || status?.endsWith(" endpoint=${ShellCallAudio.OPEN_IDENTITY_UNCONFIRMED}") == true
+    }
 
-    fun openCallAudio(owner: IBinder, token: Long, offer: Long, callId: String, rate: Int,
-                      route: ICallAudioRoute): android.os.ParcelFileDescriptor? =
-        requestOutputJournal()?.openCallAudio(owner, token, offer, callId, rate, route)
-    fun closeCallAudio(token: Long, offer: Long) { service?.closeCallAudio(token, offer) }
-    fun revokeCallAudio(token: Long, offer: Long) { service?.revokeCallAudio(token, offer) }
+    internal fun openCallAudio(expected: CallAudioBinding, owner: IBinder, token: Long, offer: Long, callId: String, rate: Int,
+                               route: ICallAudioRoute): android.os.ParcelFileDescriptor? {
+        if (!callOffers.attach(token, offer, expected)) return null
+        return requestOutputJournal()?.takeIf { it === expected.service && expected.current() }
+            ?.openCallAudio(owner, token, offer, callId, rate, route)
+    }
+    fun closeCallAudio(token: Long, offer: Long) = callOffers.close(token, offer)
+    fun revokeCallAudio(token: Long, offer: Long) = callOffers.revoke(token, offer)
     fun audioCaptureStatus(): String = service?.audioCaptureStatus() ?: "shell disconnected"
     fun startBluetoothDiscoverable(owner: IBinder, token: String, seconds: Int): String =
         call("startBluetoothDiscoverable") { it.startBluetoothDiscoverable(owner, token, seconds) }
@@ -857,6 +887,57 @@ object SpikeShell {
     }
 
     private const val HOST_UNAVAILABLE = "宿主 Binder 注册失败"
+}
+
+internal class CallAudioBinding(val service: ISpikeShell, val remote: Any = service, val current: () -> Boolean) {
+    fun readStatus(token: Long, offer: Long): String? {
+        if (!current()) return null
+        return service.callAudioOfferStatus(token, offer)?.takeIf { current() }
+    }
+}
+
+/** The cellular monitor serializes opens. Never redirect cleanup to the latest UserService. */
+internal class CallAudioOfferSlot(private val retireAsync: (() -> Unit) -> Unit) {
+    private class Entry(val token: Long, val offer: Long, val binding: CallAudioBinding)
+    @Volatile private var active: Entry? = null
+    private val closing = mutableListOf<Entry>()
+
+    fun attach(token: Long, offer: Long, binding: CallAudioBinding): Boolean {
+        if (!binding.current()) return false
+        return synchronized(closing) {
+            // A new proxy may still address the same shell's single occupied
+            // slot. Defer opening without spending a rate or blocking other shells.
+            if (active != null || closing.any { it.binding.remote === binding.remote }) return false
+            active = Entry(token, offer, binding)
+            true
+        }
+    }
+
+    private fun find(token: Long, offer: Long) = active?.takeIf { it.token == token && it.offer == offer }
+    fun owner(token: Long, offer: Long) = find(token, offer)?.binding
+
+    fun revoke(token: Long, offer: Long) {
+        val binding = owner(token, offer) ?: return
+        cleanup(binding) { it.revokeCallAudio(token, offer) }
+    }
+
+    fun close(token: Long, offer: Long) {
+        val entry = synchronized(closing) {
+            val old = find(token, offer) ?: return
+            active = null
+            closing += old
+            old
+        }
+        cleanup(entry.binding) {
+            try { it.closeCallAudio(token, offer) }
+            finally { synchronized(closing) { closing.remove(entry) } }
+        }
+    }
+
+    private fun cleanup(binding: CallAudioBinding, action: (ISpikeShell) -> Unit) {
+        if (binding.current()) action(binding.service)
+        else retireAsync { runCatching { action(binding.service) } }
+    }
 }
 
 // Shizuku keys its records by package and tag (class name by default), across all Android users.

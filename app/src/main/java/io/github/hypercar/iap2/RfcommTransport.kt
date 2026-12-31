@@ -31,7 +31,26 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     internal val registration = registrations.incrementAndGet()
+    // The reader may start before its channel is published. Fence the socket
+    // itself, including a read that has not acquired the link engine lock yet.
+    @Volatile var readerIngressOrder = 0L
+        private set
+    @Volatile var trackIngressBoundary = 0L
+        private set
+    fun noteRead(count: Int) { readerIngressOrder += count }
+    fun markTrackBoundary() { trackIngressBoundary = readerIngressOrder }
+
     @Volatile private var admittedAttempt = 0L
+    @Volatile var trackObserver: ((String) -> Iap2TrackKeys?)? = null
+    fun trackKeys(peer: String?, attempt: Long): Iap2TrackKeys? {
+        val owner = admittedAttempt.takeIf { it != 0L } ?: standbyDiscoveryAttempt.get()
+        if (attempt <= 0L || attempt != owner || peer.isNullOrBlank()) return null
+        val observer = trackObserver ?: return null
+        val source = endpointSource
+        return observer(peer)?.takeIf {
+            trackObserver === observer && source.isCurrent && endpointSource === source && io.get().end == null
+        }
+    }
     internal fun confirmsId9U12(peer: String?, attempt: Long): Boolean {
         val source = endpointSource
         val owner = admittedAttempt.takeIf { it != 0L } ?: standbyDiscoveryAttempt.get()

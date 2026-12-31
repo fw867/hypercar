@@ -1,6 +1,7 @@
 package io.github.hypercar.spike
 
 import android.media.AudioDeviceInfo
+import io.github.hypercar.spike.SamsungUplink.Path
 import io.github.hypercar.spike.TelephonyMusic.Route
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
@@ -15,7 +16,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TelephonyMusicTest {
-    @Test fun onlyOnePlusPkr110OnSdk36CanSelectTheMixer() {
+    @Test fun onlyOnePlusPkr110OnSdk36StartsWithTheMixer() {
         assertTrue(TelephonyMusic.supported("OnePlus", "PKR110", 36))
         assertTrue(TelephonyMusic.supported("ONEPLUS", "PKR110", 36))
         for (sdk in listOf(31, 35, 37)) assertFalse(TelephonyMusic.supported("OnePlus", "PKR110", sdk))
@@ -30,6 +31,7 @@ class TelephonyMusicTest {
     @Test fun musicNeedsOneActualTelephonyOutputAndAgreementOnItsId() {
         val phone = AudioDeviceInfo.TYPE_TELEPHONY
         val speaker = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        assertEquals(Route.REJECTED, TelephonyMusic.route(null, null, 7))
         assertEquals(Route.CONFIRMED, TelephonyMusic.route(7, 7, phone, 1, 7, phone))
         assertEquals(Route.PENDING, TelephonyMusic.route(7, null, null, 0, null, null))
         assertEquals(Route.PENDING, TelephonyMusic.route(7, 7, phone, 0, null, null))
@@ -97,13 +99,79 @@ class TelephonyMusicTest {
         }
     }
 
-    private fun endpoint(): ShellCallEndpoint {
-        val identity = ShellCallIdentity({ 0L }, { TelecomCallSnapshot.Observed("TC@4") })
+    private fun endpoint(clock: () -> Long = { 0L }): ShellCallEndpoint {
+        val identity = ShellCallIdentity(clock, { TelecomCallSnapshot.Observed("TC@4") })
         val generation = identity.beginTracking()
         identity.trackSubscriptions(generation, setOf(1))
         identity.onPreciseCallState(generation, 1, PreciseCallRoles(0, 1, 0))
         identity.trackingReady(generation)
         return ShellCallEndpoint(identity, checkNotNull(identity.current()))
+    }
+
+    @Test fun expiredLeaseDuringReplacementWinsOverMonoAndMusicFailureBeforeWatchdogRetires() {
+        for (path in listOf(Path.RETRY_MONO, Path.MUSIC)) {
+            var now = 0L
+            val endpoint = endpoint { now }
+            val plan = SamsungUplink(0)
+            if (path == Path.MUSIC) assertTrue(plan.beginReplacement(Path.RETRY_MONO, 300))
+            val slot = AtomicReference<String?>(null)
+            val released = mutableListOf<String>()
+            now = 499L
+            val fallback = if (path == Path.MUSIC) "samsung_fallback_timeout" else "samsung_route_unconfirmed"
+            assertEquals(fallback, endpoint.denialReason(fallback))
+            assertFalse(plan.openReplacement(path, endpoint, slot, { now }, { released += it }) {
+                now = 500L
+                "late-track"
+            })
+            assertTrue(endpoint.isLive())
+            assertNull(slot.get())
+            assertEquals(listOf("late-track"), released)
+            val reason = plan.endReason(checkNotNull(endpoint.denialReason(fallback)))
+            assertEquals("identity_lost_telecom_identity_expired", reason)
+            assertEquals(CallAudioOfferEnd.WITHDRAWN, CallAudioOfferEnd.fromStatus("identity=expired endpoint=$reason"))
+        }
+    }
+
+    @Test fun expiryBeforeOpenPreservesTheSameCallRetryButAnActualOpenSpendsIt() {
+        var now = 0L
+        val attempts = CallMusicAttempts()
+        val slot = AtomicReference<String?>()
+        val old = endpoint { now }
+        fun plan() = SamsungUplink(0) { attempts.claimRecovery("same-call") }
+        val expired = plan()
+        now = 499
+        assertNull(expired.select({ true }, { attempts.candidate("same-call") != null }) { path ->
+            if (path == Path.MONO) return@select UplinkStart.EMPTY
+            now = 500 // releaseTrack/getDevices consumed the last millisecond.
+            assertFalse(expired.openReplacement(path, old, slot, { now }, {}) { error("expired open") })
+            UplinkStart.STOPPED
+        })
+        assertFalse(expired.monoRetried)
+        assertEquals("same-call", attempts.candidate("same-call"))
+        val replacement = endpoint { now }
+        val fresh = plan()
+        var opens = 0
+        assertFalse(fresh.openReplacement(Path.RETRY_MONO, replacement, slot, { now }, {}) { opens++; null })
+        assertTrue(fresh.monoRetried)
+        assertNull(attempts.candidate("same-call"))
+        assertFalse(plan().openReplacement(Path.RETRY_MONO, replacement, slot, { now }, {}) { opens++; "duplicate" })
+        assertEquals(1, opens)
+    }
+
+    @Test fun routeReadThatExpiresWithTheLeaseCannotAuthorizeAReceiptOrSpendARetry() {
+        var now = 0L
+        val live = endpoint { now }
+        assertTrue(live.writeFirstFrame(200) { true })
+        assertTrue(live.acknowledgeStart())
+        now = 499
+        assertNull(live.withTrack(AtomicReference<String?>("mono")) {
+            now = 500
+            TelephonyMusic.Route.CONFIRMED
+        })
+        assertTrue(live.isLive()) // Watchdog has not retired the endpoint yet.
+        assertFalse(live.receiveReceipt(requireStart = true) { error("expired receipt") })
+        val reason = live.denialReason(null)
+        assertEquals(CallAudioOfferEnd.WITHDRAWN, CallAudioOfferEnd.fromStatus("identity=expired endpoint=$reason"))
     }
 
     @Test fun trackAdmissionSkipsTheReplacementGapAndRetiredOffer() {
@@ -185,6 +253,126 @@ class TelephonyMusicTest {
             assertNull(slot.get())
             assertEquals(if (reason == "hfpBefore" || reason == "unavailable") listOf("music") else listOf("music", "mono"), released)
         }
+    }
+
+    @Test fun lateReplacementCannotOverwriteTheNextOffersMonoTrack() {
+        for (cause in listOf("hfp", "retired", "occupied")) {
+            val attempts = CallMusicAttempts()
+            val endpoint = endpoint()
+            val slot = AtomicReference<String?>(null)
+            val released = mutableListOf<String>()
+            var permitted = true
+            assertTrue(attempts.claimRecovery("first"))
+            val installed = attempts.installBeforeReady(endpoint, slot, { released += it }, { permitted }) {
+                when (cause) {
+                    "hfp" -> permitted = false
+                    "retired" -> endpoint.retire()
+                    "occupied" -> slot.set("replacement")
+                }
+                "late-music"
+            }
+            assertFalse(installed)
+            assertEquals(listOf("late-music"), released)
+            assertEquals(if (cause == "occupied") "replacement" else null, slot.get())
+            assertFalse(attempts.claimRecovery("first"))
+            assertTrue(attempts.claimRecovery("next"))
+        }
+    }
+
+    @Test fun samsungMusicCreationFailureLeavesAnEmptySlotForAuthorizedMonoOnly() {
+        val plan = SamsungUplink(0)
+        val endpoint = endpoint()
+        val slot = AtomicReference<String?>(null)
+        assertTrue(plan.beginReplacement(Path.RETRY_MONO, 300))
+        assertFalse(plan.openReplacement(Path.MUSIC, endpoint, slot, { 600L }, { error("nothing installed") }) { null })
+        assertNull(slot.get())
+        assertTrue(plan.openReplacement(Path.FALLBACK_MONO, endpoint, slot, { 900L }, { error("unexpected release") }) { "mono" })
+        assertEquals("mono", slot.get())
+        slot.set(null)
+        assertFalse(plan.openReplacement(Path.FALLBACK_MONO, endpoint, slot, { 901L }, {}) { error("duplicate mono") })
+    }
+
+    @Test fun samsungFallbackCompletingExactlyAtDeadlineIsReleasedWithoutCompensation() {
+        val plan = SamsungUplink(0)
+        assertTrue(plan.beginReplacement(Path.RETRY_MONO, 300))
+        assertTrue(plan.beginReplacement(Path.MUSIC, 600))
+        val slot = AtomicReference<String?>(null)
+        val released = mutableListOf<String>()
+        var now = 1_499L
+        assertFalse(plan.openReplacement(Path.FALLBACK_MONO, endpoint(), slot, { now }, { released += it }) {
+            now = plan.deadline
+            "late-fallback"
+        })
+        assertNull(slot.get())
+        assertEquals(listOf("late-fallback"), released)
+        assertFalse(plan.needsMonoFallback)
+        assertEquals("samsung_mono_retry_timeout", plan.endReason("samsung_start_budget"))
+    }
+
+    @Test fun samsungRetirementWaitsForAnInFlightFallbackAndReleasesItBeforeRedial() {
+        val plan = SamsungUplink(0)
+        assertTrue(plan.beginReplacement(Path.RETRY_MONO, 300))
+        assertTrue(plan.beginReplacement(Path.MUSIC, 600))
+        val old = endpoint()
+        val slot = AtomicReference<String?>(null)
+        val building = CountDownLatch(1)
+        val revoked = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val released = mutableListOf<String>()
+        val build = FutureTask<Boolean> {
+            plan.openReplacement(Path.FALLBACK_MONO, old, slot, { 1_499L }, { released += it }) {
+                building.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+                "old-fallback"
+            }
+        }
+        val retire = FutureTask<Boolean> { old.retire { revoked.countDown() } }
+        Thread(build).apply { isDaemon = true; start() }
+        try {
+            assertTrue(building.await(5, TimeUnit.SECONDS))
+            Thread(retire).apply { isDaemon = true; start() }
+            assertTrue(revoked.await(5, TimeUnit.SECONDS))
+            assertFalse(retire.isDone)
+            resume.countDown()
+            assertTrue(retire.get(5, TimeUnit.SECONDS))
+            assertFalse(build.get(5, TimeUnit.SECONDS))
+            assertEquals(listOf("old-fallback"), released)
+            assertNull(slot.get())
+            assertFalse(plan.needsMonoFallback)
+            val next = endpoint()
+            slot.set("new-call")
+            assertNull(old.withTrack(slot) { error("old callback saw the new track") })
+            assertEquals("new-call", next.withTrack(slot) { it })
+        } finally { resume.countDown() }
+    }
+
+    @Test fun samsungReceiptRequiresAnAcknowledgementOnItsOwnLiveEndpoint() {
+        val old = endpoint()
+        val next = endpoint()
+        val receipts = mutableListOf<String>()
+        assertTrue(old.writeFirstFrame(100) { true })
+        assertTrue(old.acknowledgeStart())
+        assertTrue(old.receiveReceipt(true) { receipts += "old" })
+        old.retire()
+        assertTrue(next.writeFirstFrame(100) { true })
+        assertFalse(next.receiveReceipt(true) { error("not started") })
+        assertTrue(next.acknowledgeStart())
+        assertFalse(old.receiveReceipt(true) { error("late receipt") })
+        assertTrue(next.receiveReceipt(true) { receipts += "next" })
+        assertEquals(listOf("old", "next"), receipts)
+    }
+
+    @Test fun hangupDuringReplacementAdmissionNeverOpensAnotherTrack() {
+        val old = endpoint()
+        val next = endpoint()
+        val slot = AtomicReference<String?>(null)
+        val attempts = CallMusicAttempts()
+        assertFalse(attempts.installBeforeReady(old, slot, {}, {
+            old.retire()
+            true // a late positive Telecom response
+        }) { error("stale open") })
+        assertTrue(attempts.installBeforeReady(next, slot, {}, { true }) { "next-call" })
+        assertEquals("next-call", slot.get())
     }
 
     @Test fun slowOrRetiredEligibilityChecksCannotRenewThemselvesOrAnotherCall() {

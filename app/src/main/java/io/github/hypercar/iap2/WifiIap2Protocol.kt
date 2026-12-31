@@ -57,6 +57,8 @@ internal class WifiIap2Protocol(
     private val verifyAccessory: (ByteArray) -> MfiAccessoryProof = Mfi3AccessoryVerifier::proof,
     communicationsSampler: Iap2CommunicationsSampler? = null,
     private val bluetoothProofTime: () -> Long? = { null },
+    private val trackTransportCurrent: (Long) -> Boolean = destinationTransportCurrent,
+    bmwTracks: Boolean = false,
 ) {
     private class ControlPrefixDeadlines {
         private data class Prefix(val offset: Long, val controlMessage: Boolean)
@@ -96,6 +98,8 @@ internal class WifiIap2Protocol(
     @Volatile var hudStatus: HudGuidanceStatus? = null
         private set
     private val bmwId85 = profileId == "bmw_id85"
+    // Disabling the handoff report must not weaken queued key validation.
+    private val guardBmwTrackKeys = bmwId85 && deviceUuidProfileId == "bmw_id85"
     private val requireBmwChallengeProof = bmwId85 && deviceUuidProfileId.ifEmpty { profileId } == "bmw_id85"
     private val synAckConfirmationLabel = when (deviceUuidProfileId.ifEmpty { profileId }) {
         HeadUnitProfiles.HONDA_HFT1_ID -> "HFT1"
@@ -106,7 +110,10 @@ internal class WifiIap2Protocol(
         acceptWifiSynAckConfirmation = synAckConfirmationLabel != null,
         id9Wifi = deviceUuidProfileId.ifEmpty { profileId } == HeadUnitProfiles.BMW_ID9.id)
     private var parser = Iap2Csm.Parser()
-    private val media = Iap2MediaSession(log, keyWithRegistration = ::forwardMediaKey)
+    private val media = Iap2MediaSession(log, keyWithRegistration = ::forwardMediaKey).also {
+        if (bmwTracks && guardBmwTrackKeys) it.observeTrackKeys()
+    }
+    val trackKeys get() = media.trackKeys?.takeIf { it.generation == outputGeneration }
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log, initializeArtworkWithEmptyFile = true,
         requestSeek = { position, track, current ->
             val generation = outputGeneration
@@ -284,7 +291,9 @@ internal class WifiIap2Protocol(
         }
         engine.onLinkRetiring = {
             callCommandGeneration = null
-            media.reset()
+            // Invalidate the retired registration before the native barrier is
+            // withdrawn. The successor is visible only after onLinkRestart.
+            media.reset(trackGeneration = outputGeneration + 1L)
             // Native DETECT admission already fences first writes. Carry over optional
             // fields if the status started before DETECT retired its completion ticket.
             hudWrite?.let { pending ->
@@ -440,9 +449,9 @@ internal class WifiIap2Protocol(
     }
 
     fun end() {
+        media.reset(trackGeneration = outputGeneration + 1L)
         if (!failed) hudStatus = null
         deviceUuidLink.close()
-        media.reset()
         challengeResponsePendingWrite = null
         pendingProof = null
         authenticationFailure = null
@@ -463,9 +472,16 @@ internal class WifiIap2Protocol(
 
     private fun forwardMediaKey(usage: Int, receivedNanos: Long, registrationCurrent: () -> Boolean) {
         val generation = outputGeneration
+        val guardedTrack = guardBmwTrackKeys && (usage == 0xb5 || usage == 0xb6)
         onMediaKey(usage, receivedNanos) {
-            usage == ConsumerReport.VOICE_UP ||
-                (outputGeneration == generation && registrationCurrent() && destinationTransportCurrent(generation))
+            when {
+                usage == ConsumerReport.VOICE_UP -> true
+                outputGeneration != generation || !registrationCurrent() -> false
+                // A StopHID or descriptor replacement can arrive during the
+                // native check without changing the Wi-Fi transport generation.
+                guardedTrack -> trackTransportCurrent(generation) && outputGeneration == generation && registrationCurrent()
+                else -> destinationTransportCurrent(generation)
+            }
         }
     }
 
@@ -1146,6 +1162,9 @@ internal class WifiIap2Protocol(
     }
 
     private fun fail(reason: String, timedOut: Boolean = false) {
+        // Withdraw registration before failure logging or other teardown callbacks.
+        // Only an actual link restart advances the native writer generation.
+        media.reset(trackGeneration = outputGeneration + 1L)
         if (!failed && hft1) {
             hft1Trace?.finish(if (timedOut) "timeout" else "failed", now, challengeDiagnostic,
                 engine.hasPartialInput || parser.pendingFrameOffset != null || engine.awaitingOrderedControl)
@@ -1171,7 +1190,6 @@ internal class WifiIap2Protocol(
         destinationTarget = null
         destination.reset()
         location.reset()
-        media.reset()
         engine.feedEof()
     }
 }

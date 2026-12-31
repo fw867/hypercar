@@ -51,7 +51,11 @@ data class PipelineDiagnostics(
     val videoProjectionFailed: Boolean = false,
     val checkBmwBluetoothAddress: Boolean = false,
     val hudGuidance: HudGuidanceStatus? = null,
+    val bmwTrackHid: BmwTrackHid? = null,
 ) {
+    data class BmwTrackHid(val wifiId: Long, val descriptor: String, val next: Long, val previous: Long,
+                           val silentPeer: Boolean, val readyGeneration: Long? = null)
+
     internal fun canReplace(previous: PipelineDiagnostics): Boolean =
         generation > previous.generation || (generation == previous.generation &&
             snapshotSequence >= previous.snapshotSequence)
@@ -150,6 +154,16 @@ data class PipelineDiagnostics(
                 screenSetupAccepted = j.optBoolean("screen_setup_accepted"),
                 videoChannelReady = j.optBoolean("video_channel_ready"),
                 controlReady = j.optBoolean("control_ready"), wifiIap2 = j.optString("wifi_iap2", "WAIT_SESSION"),
+                bmwTrackHid = j.optJSONObject("bmw_track_hid")?.let { hid ->
+                    val id = j.optLong("wifi_id")
+                    val next = hid.number("next")
+                    val previous = hid.number("previous")
+                    if (id <= 0L || next == null || previous == null) null else BmwTrackHid(
+                        id, when (val value = hid.optString("descriptor")) {
+                            "both", "next", "previous", "none" -> value
+                            else -> "unknown"
+                        }, next, previous, hid.optBoolean("silent_peer"), hid.number("ready_generation"))
+                },
                 screenOwned = if (j.isNull("screen_owned")) null else j.getBoolean("screen_owned"),
                 videoStream = j.optString("video_stream", "WAIT_SETUP"),
                 displaySize = display?.let { resolution(it.optInt(0), it.optInt(1)) },

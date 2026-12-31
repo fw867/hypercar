@@ -4,7 +4,7 @@ package io.github.hypercar.iap2
 internal class Iap2LinkDiagnostics(val log: (String) -> Unit) {
     private enum class Event {
         SYN_REJECT, SYN_FLAGS, REORDER, REORDER_DUPLICATE, REORDER_DRAIN, EAK_TX, EAK_RX, EAK_IGNORED,
-        EAK_RETRY_QUEUED, EAK_RETRY_WRITTEN, EAK_RETRY_NOT_WRITTEN
+        EAK_RETRY_QUEUED, EAK_RETRY_WRITTEN, EAK_RETRY_NOT_WRITTEN, HUD_ACK_TIMEOUT
     }
 
     private val counts = IntArray(Event.entries.size)
@@ -62,6 +62,11 @@ internal class Iap2LinkDiagnostics(val log: (String) -> Unit) {
     }
 
     fun ignored(ack: Int, reason: String) = report(Event.EAK_IGNORED) { "ack=$ack reason=$reason" }
+
+    fun hudAckTimeout(message: Int, seq: Int, serial: Long, ack: Int?, outstanding: Int) =
+        report(Event.HUD_ACK_TIMEOUT) {
+            "id=0x${message.toString(16)} seq=$seq hud_serial=$serial peer_ack=${ack ?: "none"} outstanding=$outstanding"
+        }
 
     fun queued(seq: Int, ticket: Long) {
         // Bound diagnostic memory even if a writer stops reporting completions.

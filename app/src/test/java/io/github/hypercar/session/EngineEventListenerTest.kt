@@ -15,6 +15,41 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EngineEventListenerTest {
+    @Test fun queuedTrackAndSamsungFallbackCannotFollowAReplacementRegistrationOrEngine() {
+        val gate = EngineCallbackGate()
+        val owner = gate.begin()
+        var registration = 1
+        var pending: java.util.function.BooleanSupplier? = null
+        var launches = 0
+        val target = object : RustCoreBridge.EventListener {
+            override fun onState(state: String, detail: String) {}
+            override fun onLog(line: String) {}
+            override fun onNightMode(night: Boolean) {}
+            override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
+            override fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long,
+                                             registration: java.util.function.BooleanSupplier?) =
+                Runnable { pending = registration; launches++ }
+        }
+        val listener = EngineEventListener(gate, owner, target)
+        val first = gate.trackRegistration { registration == 1 }
+        val queued = requireNotNull(listener.prepareSamsungTrack(0xb5, 1, 1, first))
+        registration++
+        queued.run()
+        assertEquals(0, launches)
+        val second = gate.trackRegistration { registration == 2 }
+        requireNotNull(listener.prepareSamsungTrack(0xb6, 2, 2, second)).run()
+        assertEquals(1, launches)
+        assertTrue(requireNotNull(pending).asBoolean)
+        registration++
+        assertFalse(requireNotNull(pending).asBoolean)
+        val racing = gate.trackRegistration { gate.begin(); true }
+        assertFalse(racing.asBoolean)
+        val replacement = gate.trackRegistration { true }
+        assertTrue(replacement.asBoolean)
+        gate.retire()
+        assertFalse(replacement.asBoolean)
+    }
+
     @Test fun lateSourceRetryStillFinishesButCannotBorrowTheNewEnginesHintOwner() {
         val gate = EngineCallbackGate()
         val queued = mutableListOf<() -> Unit>()
@@ -311,6 +346,7 @@ class EngineEventListenerTest {
         val gate = EngineCallbackGate()
         var linkId = 0L
         var linkProfile = ""
+        var observingTracks = false
         var state = Iap2NowPlaying(title="real")
         var session: Iap2NowPlayingSession? = null
         val target = object : RustCoreBridge.EventListener {
@@ -318,9 +354,10 @@ class EngineEventListenerTest {
             override fun onLog(line: String) {}
             override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
             override fun onNightMode(night: Boolean) {}
-            override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) {
+            override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String, bmwTracks: Boolean) {
                 linkId = id
                 linkProfile = profileId
+                observingTracks = bmwTracks
                 session = Iap2NowPlayingSession({ state }).also { it.authenticated() }
             }
             // Model the bridge's ID gates. The protocol tests separately exercise actual link framing.
@@ -342,7 +379,7 @@ class EngineEventListenerTest {
         old.onIap2Start(11,"same-peer","phone", "audi_mib3"); old.onIap2Ingress(11, 1, start)
         assertTrue(fields(0).containsKey(0))
         val current = EngineEventListener(gate,gate.begin(),target)
-        current.onIap2Start(12,"same-peer","phone", "bmw_id85")
+        current.onIap2Start(12,"same-peer","phone", "bmw_id85", bmwTracks = true)
         old.onIap2Ingress(11, 1, start); old.onIap2Ingress(12, 1, start)
         current.onIap2Ingress(11, 1, start)
         old.onIap2Stop(11)
@@ -351,6 +388,7 @@ class EngineEventListenerTest {
         assertTrue(fields(2).containsKey(0))
         old.onIap2Start(11,"same-peer","phone", "audi_mib3")
         assertEquals("bmw_id85", linkProfile)
+        assertTrue(observingTracks)
         old.onIap2Ingress(12, 1, Iap2Csm.encode(0x5002)); old.onIap2Stop(11)
         state = state.copy(title="latest")
         val changed = fields(102)
@@ -369,7 +407,7 @@ class EngineEventListenerTest {
             override fun onLog(line: String) {}
             override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
             override fun onNightMode(night: Boolean) {}
-            override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) {
+            override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String, bmwTracks: Boolean) {
                 linkId=id
                 session=io.github.hypercar.iap2.Iap2NowPlayingSession(initializeArtworkWithEmptyFile=true).also {
                     it.authenticated();it.handle(io.github.hypercar.iap2.Iap2Csm.Frame(0x5000,byteArrayOf()))
@@ -438,7 +476,7 @@ class EngineEventListenerTest {
             override fun onLog(line: String) {}
             override fun onStats(fps: Int, frames: Long, kbps: Long, audioPlaying: Boolean, ducking: Boolean) {}
             override fun onNightMode(night: Boolean) {}
-            override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) { wifiId = id; starts++ }
+            override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String, bmwTracks: Boolean) { wifiId = id; starts++ }
             override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
                 receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean, replyGeneration: Long): Boolean {
                 if (wifiId != id) return false

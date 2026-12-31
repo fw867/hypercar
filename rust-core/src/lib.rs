@@ -340,8 +340,12 @@ fn prepare_carwith_dialer() -> Option<GlobalRef> {
     guard
 }
 
-fn input_still_idle(guard: &GlobalRef) -> bool {
+fn input_current(guard: &GlobalRef) -> bool {
     with_env(|env| env.call_method(guard.as_obj(), "getAsBoolean", "()Z", &[])?.z()).unwrap_or(false)
+}
+
+fn track_input_guard(guard: GlobalRef) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    Arc::new(move || input_current(&guard))
 }
 
 #[no_mangle]
@@ -357,7 +361,7 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeFinishS
 ) -> jboolean {
     let native = if idle.is_null() { None } else {
         let Ok(guard) = env.new_global_ref(idle) else { return JNI_FALSE; };
-        Some(std::sync::Arc::new(move || input_still_idle(&guard)) as std::sync::Arc<dyn Fn() -> bool + Send + Sync>)
+        Some(track_input_guard(guard))
     };
     let mut accepted = false;
     carwith_source::with_hub(attempt as u64, |hub| {
@@ -366,14 +370,16 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeFinishS
     if accepted { JNI_TRUE } else { JNI_FALSE }
 }
 
-fn prepare_samsung_track(usage: u32, received: std::time::Instant) -> Option<(u64, GlobalRef)> {
+fn prepare_samsung_track(usage: u32, received: std::time::Instant, guard: Option<&GlobalRef>) -> Option<(u64, GlobalRef)> {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut prepared = None;
     let at = timing::monotonic_nanos().saturating_sub(received.elapsed().as_nanos() as u64);
     call_listener("prepareSamsungTrack", |env, obj| env.with_local_frame(2, |env| {
-        let action = env.call_method(obj, "prepareSamsungTrack", "(IJJ)Ljava/lang/Runnable;",
-            &[(usage as jint).into(), (at as jlong).into(), (id as jlong).into()])?.l()?;
+        let null = JObject::null();
+        let current = guard.map_or(&null, |g| g.as_obj());
+        let action = env.call_method(obj, "prepareSamsungTrack", "(IJJLjava/util/function/BooleanSupplier;)Ljava/lang/Runnable;",
+            &[(usage as jint).into(), (at as jlong).into(), (id as jlong).into(), current.into()])?.l()?;
         if !action.is_null() { prepared = Some(env.new_global_ref(action)?); }
         Ok(())
     }));
@@ -483,13 +489,14 @@ pub(crate) fn emit_carwith_navigation(token:u64, update:Option<&carlife::navigat
     });
 }
 
-pub(crate) fn emit_iap2_start(id: u64, device: &str, device_name: &str, profile_id: &str) {
+pub(crate) fn emit_iap2_start(id: u64, device: &str, device_name: &str, profile_id: &str, bmw_tracks: bool) {
     call_listener("onIap2Start", |env, obj| {
         let name = env.new_string(device)?;
         let display_name = env.new_string(device_name)?;
         let profile = env.new_string(profile_id)?;
-        env.call_method(obj, "onIap2Start", "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-            &[(id as jlong).into(), (&name).into(), (&display_name).into(), (&profile).into()]).map(|_| ())
+        env.call_method(obj, "onIap2Start", "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+            &[(id as jlong).into(), (&name).into(), (&display_name).into(), (&profile).into(),
+              (bmw_tracks as jboolean).into()]).map(|_| ())
     });
 }
 
@@ -697,6 +704,22 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap
         wifi_iap2::transport_rejection(id as u64, generation as u64, seen_cutoff)
     } else { -2 }
 }
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2SilentPeer(
+    _env: JNIEnv, _class: JClass, id: jlong,
+) -> jboolean {
+    if id > 0 && wifi_iap2::silent_peer(id as u64) { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2TrackCurrent(
+    _env: JNIEnv, _class: JClass, id: jlong, generation: jlong,
+) -> jboolean {
+    if id > 0 && generation >= 0 && wifi_iap2::track_current(id as u64, generation as u64) {
+        JNI_TRUE
+    } else { JNI_FALSE }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeWifiIap2BarrierReached(
     _env: JNIEnv, _class: JClass, id: jlong, generation: jlong,
@@ -1676,13 +1699,18 @@ pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendVoi
 }
 #[no_mangle]
 pub extern "system" fn Java_io_github_hypercar_core_RustCoreBridge_nativeSendTrackKey(
-    _env: JNIEnv, _class: JClass, token: jlong, usage: jint, wifi_iap2: jboolean, received_nanos: jlong,
+    env: JNIEnv, _class: JClass, token: jlong, usage: jint, wifi_iap2: jboolean, received_nanos: jlong,
+    current: JObject,
 ) -> jboolean {
     let now = std::time::Instant::now();
     let Some(at) = media_key::skip::receipt(received_nanos as u64, timing::monotonic_nanos(), now)
         else { return JNI_FALSE; };
+    let guard = if current.is_null() { None } else {
+        let Ok(guard) = env.new_global_ref(current) else { return JNI_FALSE; };
+        Some(guard)
+    };
     if ENGINE.lock().as_ref().is_some_and(|h| !h.shutdown.requested() &&
-        h.voice_input.send_skip(token as u64, usage as u32, wifi_iap2 != JNI_FALSE, at)) {
+        h.voice_input.send_skip(token as u64, usage as u32, wifi_iap2 != JNI_FALSE, at, guard)) {
         JNI_TRUE
     } else { JNI_FALSE }
 }

@@ -68,7 +68,8 @@ object RustCoreBridge {
         /** Consumer media usage, or a CarConsoleKey event when the projected source is the local UI. */
         fun onMediaKey(usage: Int) {}
         fun prepareBmwPhoneKey(usage: Int, receivedMs: Long): Runnable? = null
-        fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? = null
+        fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long,
+                                registration: java.util.function.BooleanSupplier?): Runnable? = null
         fun prepareMediaKey(usage: Int): () -> Unit = { onMediaKey(usage) }
         /** Called at native receipt, before the input queue; running the result delivers it later. */
         fun prepareMediaKeyInput(usage: Int): Runnable = prepareMediaKey(usage).let { action -> Runnable { action() } }
@@ -90,8 +91,8 @@ object RustCoreBridge {
         fun onDisplayLayout(width: Int, height: Int, viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int,
                             safeX: Int, safeY: Int, safeWidth: Int, safeHeight: Int, drawOutside: Boolean,
                             statusBarEdge: Int, rightHandDrive: Boolean, allowsFocus: Boolean) {}
-        fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) {
-            io.github.hypercar.iap2.WifiIap2Bridge.start(id, deviceId, deviceName, profileId)
+        fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String, bmwTracks: Boolean = false) {
+            io.github.hypercar.iap2.WifiIap2Bridge.start(id, deviceId, deviceName, profileId, bmwTracks = bmwTracks)
         }
         fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long = 0,
             receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true,
@@ -225,7 +226,8 @@ object RustCoreBridge {
     external fun nativeVoiceKeyToken(): Long
     // Null consumes the ticket for MediaSession. Native writes must retain the idle guard.
     external fun nativeFinishSamsungTrack(attempt: Long, ticket: Long, idle: java.util.function.BooleanSupplier?): Boolean
-    external fun nativeSendTrackKey(token: Long, usage: Int, wifiIap2: Boolean, receivedNanos: Long): Boolean
+    external fun nativeSendTrackKey(token: Long, usage: Int, wifiIap2: Boolean, receivedNanos: Long,
+                                    registration: java.util.function.BooleanSupplier?): Boolean
     external fun nativeCancelMicrophone(token: Long): Boolean
     external fun nativeStartSelfVoice(owner: Long, token: Long): Boolean
     external fun nativeStartVoiceAudio(owner: Long, rate: Int, channels: Int): Boolean
@@ -242,6 +244,8 @@ object RustCoreBridge {
     external fun nativeMarkWifiIap2Ready(id: Long, generation: Long, ready: Boolean): Boolean
     external fun nativeWifiIap2TransportRejection(id: Long, generation: Long, seenTunnelCutoff: Long): Long
     external fun nativeWifiIap2BarrierReached(id: Long, generation: Long): Boolean
+    external fun nativeWifiIap2SilentPeer(id: Long): Boolean
+    external fun nativeWifiIap2TrackCurrent(id: Long, generation: Long): Boolean
     external fun nativeSetWifiIap2Phase(id: Long, phase: String)
     external fun nativeCanKeepWifiSession(): Boolean
     external fun nativeSendIap2(id: Long, generation: Long, bytes: ByteArray, hudMessageId: Int,

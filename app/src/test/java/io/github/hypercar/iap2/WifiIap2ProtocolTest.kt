@@ -18,6 +18,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WifiIap2ProtocolTest {
+    @Test fun bmwTrackDiagnosticsRequireTheActualSharedMguProfile() {
+        fun snapshot(protocol: String, profile: String, enabled: Boolean = true) =
+            WifiIap2Protocol("test", {}, profileId = protocol, deviceUuidProfileId = profile, bmwTracks = enabled).trackKeys
+        assertEquals(Iap2TrackKeys(), snapshot("bmw_id85", "bmw_id85"))
+        assertNull(snapshot("bmw_id85", "bmw_id85", enabled = false))
+        assertNull(snapshot("bmw_id85", "motorcycle"))
+        assertNull(snapshot("bmw_id85", ""))
+        assertNull(snapshot("bmw_id9", "bmw_id9"))
+        assertNull(snapshot("bmw_id6", "bmw_id6"))
+    }
+
     @Test fun wifiSeekCannotReturnWithTheOriginalSongOrAfterReconnection() {
         val epoch = io.github.hypercar.carui.MediaTrackEpoch()
         val car = Car()
@@ -951,6 +962,8 @@ class WifiIap2ProtocolTest {
         val packetLength: Int = 65535, profileId: String = "", val managedWrites: Boolean = false,
         confirmedToyotaRoute: Boolean = false, deviceUuidProfileId: String = "", bluetoothReceiver: String? = null,
         deviceId: String = "test-device", navigationGrant: ((Long, Long) -> Long?)? = null,
+        trackCurrent: (Long) -> Boolean = { true },
+        bmwTracks: Boolean = false,
         verifyAccessory: (ByteArray) -> MfiAccessoryProof = ::fixtureProof) {
         val logs = mutableListOf<String>()
         val mediaKeys = mutableListOf<Int>()
@@ -982,6 +995,8 @@ class WifiIap2ProtocolTest {
             verifyAccessory = verifyAccessory, navigationEnabled = { navigationAllowed }, navigationCue = { navigationCue }, deviceName = deviceName,
             navigationGrant = navigationGrant,
             onMediaKey = { usage, _, current -> mediaKeys += usage; mediaKeyAuthorizations += current },
+            trackTransportCurrent = trackCurrent,
+            bmwTracks = bmwTracks,
             onSeek = { position, track, current -> seekCommands += Triple(position, track, current) },
             nowPlayingProvider = { nowPlaying }, onVehicleStatus = vehicleUpdates::add, profileId = profileId,
             onVehicleLocation = { locationUpdates.add(it) }, onWheelSpeed = { wheelSpeedUpdates.add(it) },
@@ -2280,6 +2295,107 @@ class WifiIap2ProtocolTest {
         assertTrue(car.logs.any { it.contains("IAP2-MEDIA: StartHID component=1") })
     }
 
+    @Test fun bmwTransportResetRequiresFreshTrackRegistrationAndFreshPress() {
+        var pendingReset = false
+        val car = Car(profileId = "bmw_id85", deviceUuidProfileId = "bmw_id85", bmwTracks = true,
+            trackCurrent = { !pendingReset })
+        val component = Iap2Csm.u16(0, 1)
+        val identity = Iap2Csm.group(0x12, component, Iap2Csm.u8(2, 1))
+        val descriptor = intArrayOf(5, 12, 9, 0xb5, 0x75, 1, 0x95, 1, 0x81, 2).map(Int::toByte).toByteArray()
+        car.ready(identity)
+        car.message(0x6800, component + Iap2Csm.param(4, descriptor))
+        car.message(0x6802, component + Iap2Csm.u8(1, 1))
+        val first = requireNotNull(car.protocol.trackKeys)
+        assertEquals("next", first.observedSince(Long.MIN_VALUE))
+        val old = car.mediaKeyAuthorizations.single()
+        assertTrue(old())
+        pendingReset = true
+        assertFalse(old())
+        assertEquals(first.generation, car.protocol.outputGeneration)
+        car.ready(identity)
+        pendingReset = false
+        assertFalse(old())
+        val generation = car.protocol.outputGeneration
+        assertTrue(generation > first.generation)
+        car.message(0x6802, component + Iap2Csm.u8(1, 1))
+        assertEquals(Iap2TrackKeys(declared = 1, generation = generation), car.protocol.trackKeys)
+        car.message(0x6800, component + Iap2Csm.param(4, descriptor))
+        assertEquals(Iap2TrackKeys(1, 1, "next", generation = generation), car.protocol.trackKeys)
+        car.message(0x6802, component + Iap2Csm.u8(1, 1))
+        assertEquals(listOf(0xb5, 0xb5), car.mediaKeys)
+        assertFalse(old())
+        assertTrue(car.mediaKeyAuthorizations.last()())
+        pendingReset = true
+        assertFalse(car.mediaKeyAuthorizations.last()())
+    }
+
+    @Test fun bmwRegistrationRetiredDuringTheNativeCheckCannotAuthorizeAnOldQueuedKey() {
+        var retire: (() -> Unit)? = null
+        val car = Car(profileId = "bmw_id85", deviceUuidProfileId = "bmw_id85", bmwTracks = true,
+            trackCurrent = { retire?.invoke(); true })
+        val component = Iap2Csm.u16(0, 1)
+        val descriptor = intArrayOf(5, 12, 9, 0xb5, 0x75, 1, 0x95, 1, 0x81, 2).map(Int::toByte).toByteArray()
+        val start = component + Iap2Csm.param(4, descriptor)
+        val press = component + Iap2Csm.u8(1, 1)
+        car.ready(Iap2Csm.group(0x12, component, Iap2Csm.u8(2, 1)))
+        car.message(0x6800, start)
+        car.message(0x6802, press)
+        val old = car.mediaKeyAuthorizations.single()
+        val generation = car.protocol.outputGeneration
+        retire = {
+            retire = null
+            car.message(0x6803, component)
+            car.message(0x6800, start)
+        }
+        assertFalse(old())
+        assertEquals(generation, car.protocol.outputGeneration)
+        assertNull(requireNotNull(car.protocol.trackKeys).nextAt)
+        car.message(0x6802, press)
+        assertFalse(old())
+        assertTrue(car.mediaKeyAuthorizations.last()())
+    }
+
+    @Test fun bmwWithoutHandoffReportingStillChecksQueuedKeysAgainstPendingReset() {
+        var pendingReset = false
+        val car = Car(profileId = "bmw_id85", deviceUuidProfileId = "bmw_id85", bmwTracks = false,
+            trackCurrent = { !pendingReset })
+        val component = Iap2Csm.u16(0, 1)
+        car.ready(Iap2Csm.group(0x12, component, Iap2Csm.u8(2, 1)))
+        val descriptor = intArrayOf(5, 12, 9, 0xb6, 0x75, 1, 0x95, 1, 0x81, 2).map(Int::toByte).toByteArray()
+        car.message(0x6800, component + Iap2Csm.param(4, descriptor))
+        car.message(0x6802, component + Iap2Csm.u8(1, 1))
+        assertNull(car.protocol.trackKeys)
+        assertEquals(listOf(0xb6), car.mediaKeys)
+        val current = car.mediaKeyAuthorizations.single()
+        assertTrue(current())
+        pendingReset = true
+        assertFalse(current())
+    }
+
+    @Test fun bmwFailureAndEndWithdrawTheSnapshotBeforeNativeWriterCleanup() {
+        val component = Iap2Csm.u16(0, 1)
+        val identity = Iap2Csm.group(0x12, component, Iap2Csm.u8(2, 1))
+        val descriptor = intArrayOf(5, 12, 9, 0xb5, 0x75, 1, 0x95, 1, 0x81, 2).map(Int::toByte).toByteArray()
+        for (fail in listOf(false, true)) {
+            val car = Car(profileId = "bmw_id85", deviceUuidProfileId = "bmw_id85", bmwTracks = true)
+            car.ready(identity)
+            car.message(0x6800, component + Iap2Csm.param(4, descriptor))
+            car.message(0x6802, component + Iap2Csm.u8(1, 1))
+            val generation = requireNotNull(car.protocol.trackKeys).generation
+            val current = car.mediaKeyAuthorizations.single()
+            assertTrue(current())
+            if (fail) {
+                car.message(0x1d03)
+                assertTrue(car.protocol.failed)
+            } else car.protocol.end()
+            assertEquals(generation, car.protocol.outputGeneration)
+            assertNull(car.protocol.trackKeys)
+            assertFalse(current())
+            car.protocol.end()
+            assertNull(car.protocol.trackKeys)
+        }
+    }
+
     @Test fun endingWifiIap2ReleasesItsHeldVoiceKey() {
         val car = Car()
         val component = Iap2Csm.u16(0, 1)
@@ -2296,7 +2412,7 @@ class WifiIap2ProtocolTest {
     }
 
     @Test fun queuedMediaKeysLoseAuthorityWhenTheirRegistrationOrLinkEnds() {
-        val car = Car()
+        val car = Car(trackCurrent = { error("Generic media keys must not consult the BMW handoff") })
         val component = Iap2Csm.u16(0, 1)
         val identity = Iap2Csm.group(0x12, component, Iap2Csm.u8(2, 1))
         val next = intArrayOf(5,12,9,1,0xa1,1,0x15,0,0x25,1,0x75,1,0x95,1,9,0xb5,0x81,2,0xc0)
@@ -2592,6 +2708,8 @@ class WifiIap2ProtocolTest {
     @Test fun hudRetransmissionKeepsItsSequenceWithoutRequiringAFirstFragmentPermit() {
         val engine = Iap2LinkEngine(reliableTransport = true, socketWriteFeedback = true)
         openHudTestLink(engine, managed = true)
+        val diagnostics = mutableListOf<String>()
+        engine.onLinkDiagnostic = { diagnostics += it }
         var sourceActive = true
         assertTrue(engine.queueBulkControl(byteArrayOf(1, 2, 3), true, 0x5201, { sourceActive }))
         engine.flushBulkControl(4, 8)
@@ -2604,7 +2722,11 @@ class WifiIap2ProtocolTest {
         engine.socketWriteFinished(firstWrite.ticket, null)
         assertEquals(4_004L, engine.nextRetryDeadlineMillis())
         sourceActive = false
+        engine.advanceTime(4_003)
+        assertTrue(diagnostics.isEmpty())
         engine.advanceTime(4_004)
+        assertEquals(listOf("hud_ack_timeout count=1 id=0x5201 seq=${first.seq} hud_serial=1 " +
+            "peer_ack=${(first.seq - 1) and 255} outstanding=1"), diagnostics)
         val retransmitted = split(engine.takeOutput()).single()
         val retryWrite = engine.takeSocketWrites().single()
         assertTrue(retryWrite.cancellable)

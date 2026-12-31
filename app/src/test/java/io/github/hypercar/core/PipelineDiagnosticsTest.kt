@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PipelineDiagnosticsTest {
+    @Test fun bmwTrackSnapshotNeedsItsOwnWifiIdentityAndBothEdgeCounters() {
+        val keys = """{"descriptor":"both","next":1,"previous":0,"silent_peer":true}"""
+        fun parse(id: Long, raw: String) = PipelineDiagnostics.parse(
+            """{"generation":9,"wifi_id":$id,"bmw_track_hid":$raw}"""
+        )!!.bmwTrackHid
+        assertEquals(PipelineDiagnostics.BmwTrackHid(8, "both", 1, 0, true), parse(8, keys))
+        assertEquals(0L, parse(8, """{"next":0,"previous":0,"ready_generation":0}""")!!.readyGeneration)
+        assertNull(parse(8, """{"next":0,"previous":0,"ready_generation":-1}""")!!.readyGeneration)
+        assertNull(parse(0, keys))
+        assertNull(parse(8, """{"next":1}"""))
+        assertNull(parse(8, "null"))
+        assertEquals("unknown", parse(8, keys.replace("both", "unexpected"))!!.descriptor)
+    }
+
     @Test fun videoOutputModeAppearsOnlyWhileTheCurrentMainStreamIsReady() {
         fun snapshot(mode: String?, stream: String = "READY") = PipelineDiagnostics.parse(
             """{"generation":1,"screen_owned":true,"video_stream":"$stream","video_output_mode":${mode?.let { "\"$it\"" } ?: "null"}}"""

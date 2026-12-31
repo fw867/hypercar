@@ -2539,7 +2539,8 @@ object MusicBridge {
     // Capture the selection before queueing. Both routes consume the same
     // single-use reservation in the original CarLife channel round.
     internal fun prepareSamsungTrack(context: Context, attempt: Long, owner: Long, usage: Int,
-                                     receivedNs: Long, ticket: Long, current: () -> Boolean): Runnable? {
+                                     receivedNs: Long, ticket: Long, registration: java.util.function.BooleanSupplier?,
+                                     current: () -> Boolean): Runnable? {
         val action = SamsungTrackKey.action(usage)
         if (action == 0L) return null
         val session = projectionMediaDiagnostics
@@ -2551,15 +2552,16 @@ object MusicBridge {
         fun samePlayer() = session != null && session.source == "system_carlife" && session.attempt == attempt &&
             session.engine == owner && playbackEngine == owner && session === projectionMediaDiagnostics &&
             generation == sessionGeneration && revision == packageSwitchRevision.get()
-        // Called again on the Rust writer after pacing/backpressure. Only volatile
-        // reads and clock checks here, no Binder queries or calls back into Rust.
+        // The writer checks the original registration outside gateway locks.
+        // Never query Android media services on that path.
         fun selected() = samePlayer() && observedPlaying === locked && session != null &&
             (locked == null || locked.generation == generation && locked.switchRevision == revision) &&
             receivedNs >= maxOf(session.startedNanos, playerChangedNs, locked?.playingSinceNs ?: Long.MIN_VALUE) &&
             edge.accepts(playbackEdge, receivedNs, System.nanoTime())
-        fun valid() = current() && selected()
+        fun stillSelected() = registration?.asBoolean != false && selected()
+        fun valid() = current() && stillSelected()
         fun consume(native: Boolean) = valid() && RustCoreBridge.nativeFinishSamsungTrack(attempt, ticket,
-            if (native) java.util.function.BooleanSupplier { locked == null && selected() } else null)
+            if (native) java.util.function.BooleanSupplier { locked == null && stillSelected() } else null)
         return Runnable {
             launchScope.launch(samsungTrackWorker) {
                 val id = samsungTrackSequence.incrementAndGet()

@@ -440,6 +440,11 @@ class Iap2Bluetooth internal constructor(
     /** 当前是否有会话在跑（上层诊断用）。 */
     internal val activeRegistration: Long? get() = rfcomm.session.get()?.registration
     internal val activeEndpointSource get() = rfcomm.session.get()?.endpointSource
+    internal fun markTrackBoundary() { rfcomm.session.get()?.markTrackBoundary() }
+    internal fun trackKeys(peer: String?, attempt: Long): Iap2TrackKeys? {
+        val owner = sessionOwner.get() ?: return null
+        return owner.trackKeys(peer, attempt)?.takeIf { rfcomm.session.get() === owner && sessionOwner.get() === owner }
+    }
     internal fun confirmsId9U12(peer: String?, attempt: Long): Boolean {
         val owner = sessionOwner.get() ?: return false
         return owner.confirmsId9U12(peer, attempt) && rfcomm.session.get() === owner && sessionOwner.get() === owner
@@ -1562,7 +1567,7 @@ class Iap2Bluetooth internal constructor(
                     }
                     log("BT-C: 目标 $explicitTarget $state；确认配对后尝试 RFCOMM")
                 } else {
-                    log("BT-C: 没有「已配对且声明 iAP2 服务」的设备——请先与车机完成系统蓝牙配对")
+                    log("BT-C: 自动查找未确认已配对且提供 iAP2 服务的车机。已配对时请在车机上打开无线 CarPlay 连接页")
                 }
                 val retry = worker.awaitOutboundRetry(RETRY_DELAY_MILLIS * 4)
                 val hint = scan?.close()
@@ -1620,7 +1625,7 @@ class Iap2Bluetooth internal constructor(
                     io.github.hypercar.session.HyperCarRepo.t113Reconnect.outbound(device.address) else null
                 if (restart?.canDial(SystemClock.elapsedRealtime()) == false) continue
                 if (fallback != null && round != null) {
-                    val present = awaitIap2Service(device, stamp, ::current)
+                    val present = awaitIap2Service(device, stamp, ::current, selectedCcnc = explicitTarget != null)
                     if (!fallback.claim(round, SystemClock.elapsedRealtime(), present, ::current)) continue
                     if (!worker.ccncLink.beginDial(round.linkRevision, device.address)) break
                     log("BT-CCNC: inbound_grace_elapsed=true accessory_sdp=present fallback=1/1 preserve_hfp_a2dp=true")
@@ -1838,7 +1843,8 @@ class Iap2Bluetooth internal constructor(
      * 权限：调用方已校验 BLUETOOTH_CONNECT；SecurityException 由 runCatching 吸收。
      */
     @SuppressLint("MissingPermission")
-    private fun awaitIap2Service(device: BluetoothDevice, stamp: RfcommStamp, allowed: () -> Boolean): Boolean {
+    private fun awaitIap2Service(device: BluetoothDevice, stamp: RfcommStamp, allowed: () -> Boolean,
+                                 selectedCcnc: Boolean = false): Boolean {
         val revision = targetRevision.get()
         fun current(): Boolean = targetRevision.get() == revision && allowed()
         val previous = iap2ServiceCache[device.address]?.takeIf { it.canReuse(revision, SystemClock.elapsedRealtime()) }
@@ -1856,6 +1862,10 @@ class Iap2Bluetooth internal constructor(
         val evidence = ServiceResult.fromProbe(revision, probe, cached || hasCachedIap2Service(device), SystemClock.elapsedRealtime())
         if (!current()) return false
         iap2ServiceCache[device.address] = evidence
+        // Only attribute a fresh result to the car when it was explicitly selected.
+        if (selectedCcnc && !evidence.available) {
+            log("BT-CCNC: attempt=${stamp.attempt} selected_bond=true sdp=$probe caff=unconfirmed action=wait_inbound")
+        }
         onBluetoothStep(stamp, when {
             evidence.available -> BluetoothStep.SDP_PRESENT
             probe == "timeout" -> BluetoothStep.SDP_TIMEOUT
@@ -2338,11 +2348,17 @@ class Iap2Bluetooth internal constructor(
                     profile = profile,
                 )
             try {
+                if (profile.id == HeadUnitProfiles.BMW_ID85.id) {
+                    transport.trackObserver = { peer ->
+                        if (peer.equals(receiverAddress, true)) session.trackKeys(transport.endpointSource) else null
+                    }
+                }
                 sessionStep(BluetoothStep.HANDSHAKE_START)
                 session.run(SESSION_TIMEOUT_MILLIS)
                 sessionStep(BluetoothStep.HANDSHAKE_COMPLETE)
                 session.pumpIncomingForever()
             } finally {
+                transport.trackObserver = null
                 session.deviceUuidLink.close()
             }
             onSessionEnded("链路断开")
@@ -2445,9 +2461,7 @@ private class RfcommLinkChannel(
     private val lock = Any()
     private val openedAt = SystemClock.elapsedRealtime()
     private var socketReadBytes = 0L
-    // The reader can finish a read before acquiring the engine lock. Include those
-    // bytes in the diagnostic boundary without changing the I/O counters or handshake.
-    @Volatile private var readerIngressOrder = 0L
+    override val trackIngressBoundary get() = transport.trackIngressBoundary
     @Volatile override var oobIdentificationBoundary = Long.MAX_VALUE
         private set
     override var controlIngressOrder = 0L
@@ -2603,7 +2617,7 @@ private class RfcommLinkChannel(
         val generation = linkGeneration
         oobIdentificationBoundary = Long.MAX_VALUE
         val sent = sendControlLocked(bytes, awaitAck, 0) {
-            if (generation == linkGeneration) oobIdentificationBoundary = maxOf(engine.ingressOrder, readerIngressOrder)
+            if (generation == linkGeneration) oobIdentificationBoundary = maxOf(engine.ingressOrder, transport.readerIngressOrder)
         }
         if (sent) pending else null
     }
@@ -2701,7 +2715,7 @@ private class RfcommLinkChannel(
                     throw IOException("RFCOMM 对端关闭（EOF）")
                 }
                 if (count == 0) continue
-                readerIngressOrder += count
+                transport.noteRead(count)
                 firstByte?.received()
                 val ingressSynAck = transport.synchronizationAtRead()
                 transport.setSocketReadPending(true)

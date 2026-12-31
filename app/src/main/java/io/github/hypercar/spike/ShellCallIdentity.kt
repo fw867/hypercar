@@ -476,8 +476,11 @@ internal class ShellCallIdentity(
     fun confirmsNewOffer(identity: String): Boolean = refresh(allowFallback = true, force = true) == identity &&
         withCurrentLease(identity, Long.MAX_VALUE) { true } == true
 
-    fun confirmsAfterRouteCheck(identity: String, preflight: () -> Boolean, authorize: (Long) -> Boolean): Boolean =
-        preflight() && confirmsStart(identity, forceRefresh = true, authorize = authorize)
+    // Keep the first route check before the fresh Telecom read. A route which can
+    // change during that read also needs to survive the renewed proof.
+    fun confirmsAfterRouteCheck(identity: String, preflight: () -> Boolean, recheck: () -> Boolean = { true },
+                                authorize: (Long) -> Boolean): Boolean =
+        preflight() && confirmsStart(identity, forceRefresh = true, authorize = authorize, preflight = recheck)
 
     // Share the watchdog's query monitor through startup, including its check for a due retry.
     @Synchronized

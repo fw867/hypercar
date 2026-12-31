@@ -479,12 +479,24 @@ pub fn set_phase(id: u64, phase: &str) {
     if !matches!(phase,"WAIT_PEER"|"WAIT_PEER_LONG"|"LINK"|"IDENTIFICATION"|"CERTIFICATE"|"CHALLENGE"|"READY_PENDING"|"READY_BARRIER_QUEUED"|"FAILED"|"STOPPED") { return; }
     let mut s=HANDOFF.lock(); if s.id==id { s.phase=phase.into(); }
 }
-pub fn phase(id: u64) -> String {
-    let s=HANDOFF.lock();
-    if id==0 { "WAIT_SESSION".into() } else if s.id!=id { "STOPPED".into() }
-    else if s.readiness(id).is_some_and(|state| state.ready) { "READY_TRANSPORT".into() }
-    else if s.phase.is_empty() { "WAIT_PEER".into() } else { s.phase.clone() }
+impl Handoff {
+    // A DETECT or the first ingress byte can be pending before the worker
+    // updates its phase. Sample the phase and both fences under the same lock.
+    fn diagnostic_phase(&self, id: u64) -> (String, Option<u64>, bool) {
+        if id == 0 { return ("WAIT_SESSION".into(), None, false); }
+        if self.id != id { return ("STOPPED".into(), None, false); }
+        if let Some(view) = self.readiness(id).filter(|view| view.ready) {
+            return ("READY_TRANSPORT".into(), Some(view.generation), false);
+        }
+        let phase = if self.phase.is_empty() { "WAIT_PEER" } else { self.phase.as_str() };
+        (phase.into(), None, phase == "WAIT_PEER_LONG" && self.silent_peer(id))
+    }
 }
+
+pub(crate) fn diagnostic_phase(id: u64) -> (String, Option<u64>, bool) {
+    HANDOFF.lock().diagnostic_phase(id)
+}
+pub fn phase(id: u64) -> String { diagnostic_phase(id).0 }
 
 fn transport_state(id: Option<u64>) -> Option<(TransportReadiness, Option<std::time::Instant>)> {
     let (view, channel) = {
@@ -875,6 +887,14 @@ pub fn destination_current(id: u64, generation: u64) -> bool {
     channel.is_some_and(|channel| {
         channel.while_session_live(|| current_write(id, generation, false)) == Some(true)
     })
+}
+
+// A peer DETECT can already be queued while the Kotlin worker still owns the
+// previous registration. A normal key does not have to wait for the READY write.
+pub(crate) fn track_current(id: u64, generation: u64) -> bool {
+    if !destination_current(id, generation) { return false; }
+    let state = HANDOFF.lock();
+    write_is_current(&state, id, generation, false) && !state.restart_pending()
 }
 
 pub fn navigation_confirmed(id: u64, generation: u64, route: u64) -> bool {
@@ -1416,8 +1436,14 @@ impl WifiIap2 {
         let _ = tokio::time::timeout_at(deadline, &mut self.task).await;
     }
 
+    #[cfg(test)]
     pub fn start(channel: Arc<RtspChannel>, device: &str, device_name: &str, profile_id: &str, shutdown: Arc<EngineShutdown>,
         tunnel: Option<crate::iap2_tunnel::Target>) -> Self {
+        Self::start_for_receiver(channel, device, device_name, profile_id, shutdown, tunnel, false)
+    }
+
+    pub(crate) fn start_for_receiver(channel: Arc<RtspChannel>, device: &str, device_name: &str, profile_id: &str,
+        shutdown: Arc<EngineShutdown>, tunnel: Option<crate::iap2_tunnel::Target>, bmw_tracks: bool) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         *OUTPUT.lock() = Some((id, tx));
@@ -1669,7 +1695,7 @@ impl WifiIap2 {
                 }
             }
         });
-        crate::emit_iap2_start(id, device, device_name, profile_id);
+        crate::emit_iap2_start(id, device, device_name, profile_id, bmw_tracks);
         let receive = ingress.clone();
         let ingress_task = crate::callback_context::spawn(async move { receive.dispatch(id).await });
         Self { id, task, ingress, ingress_task }
@@ -1821,10 +1847,17 @@ pub(crate) mod tests {
         assert!(!s.silent_peer(17));
         s.phase = "WAIT_PEER_LONG".into();
         assert!(s.silent_peer(17));
+        assert_eq!(s.diagnostic_phase(17), ("WAIT_PEER_LONG".into(), None, true));
         s.register_ingress(true, &[0xff]);
         assert!(!s.silent_peer(17));
+        assert_eq!(s.diagnostic_phase(17), ("WAIT_PEER_LONG".into(), None, false));
         let mut next = Handoff::new_session(18);
+        assert_eq!(next.diagnostic_phase(17), ("STOPPED".into(), None, false));
+        next.ready = true;
+        next.ready_token = 3;
+        assert_eq!(next.diagnostic_phase(18), ("READY_TRANSPORT".into(), Some(3), false));
         next.take_rtsp_end(18);
+        assert_eq!(next.diagnostic_phase(18).1, None);
         assert!(!next.silent_peer(18));
     }
 
@@ -2355,7 +2388,9 @@ pub(crate) mod tests {
         assert!(ready_written(id, 0));
         feedback(id, true);
         assert!(can_keep_session());
+        assert_eq!(diagnostic_phase(id).1, Some(0));
         HANDOFF.lock().register_ingress(true, &DETECT);
+        assert_eq!(diagnostic_phase(id).1, None);
         assert!(!barrier_reached(id, 0));
         assert!(!can_keep_session());
         assert!(!can_keep_generation(id));
@@ -2803,6 +2838,39 @@ pub(crate) mod tests {
         let reset = state.register_packet(true, &DETECT, true, Some(0));
         assert!(state.ingress[&reset].reset);
         assert_eq!(state.link_ingress.retired_suffix, [payload.len() - 9; 2]);
+    }
+
+    #[tokio::test]
+    async fn track_authority_ends_at_reset_ingress_even_before_the_worker_runs() {
+        let _guard = OUTPUT_TEST_LOCK.lock();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let (r, w) = socket.into_split();
+        let (control, _inbound) = RtspChannel::spawn(r, w, None);
+        let id = 791;
+        let mut state = Handoff::new_session(id);
+        state.channel = Arc::downgrade(&control);
+        *HANDOFF.lock() = state;
+        for generation in 0..2 {
+            let syn = HANDOFF.lock().register_ingress(true, &peer_syn(6, 24));
+            finish_ingress(id, syn);
+            assert!(track_current(id, generation));
+            assert!(ready_written(id, generation));
+            assert!(track_current(id, generation));
+            let repeat = HANDOFF.lock().register_ingress(true, &peer_syn(6, 24));
+            assert!(track_current(id, generation));
+            finish_ingress(id, repeat);
+            let ticket = HANDOFF.lock().register_ingress(true, &DETECT);
+            assert!(destination_current(id, generation));
+            assert!(!track_current(id, generation));
+            assert!(mark_ready_generation(id, Some(generation), false));
+            finish_ingress(id, ticket);
+            assert!(!track_current(id, generation));
+        }
+        assert!(track_current(id, 2));
+        clear_handoff(id);
+        assert!(!track_current(id, 2));
     }
 
     #[tokio::test]

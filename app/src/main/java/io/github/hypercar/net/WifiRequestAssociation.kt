@@ -7,6 +7,9 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     private var association: N? = null
     private var finished = false
     private var delivery = 0L
+    // Losing A or delivering B invalidates publication, but the process may
+    // still be bound to A. Only a successor that can own A cancels its undo.
+    private var provisionalRoute: BindTarget<N>? = null
     private val monitoredLosses = mutableMapOf<N, ArrayDeque<ObservedLoss>>()
 
     interface MonitorLoss {
@@ -39,6 +42,7 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
 
     @Synchronized fun register(owner: O): Boolean {
         if (finished || callback != null) return false
+        provisionalRoute = null
         callback = owner
         return true
     }
@@ -56,6 +60,43 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     @Synchronized fun networkFor(owner: O, expectedAttempt: Long? = null): N? =
         association.takeIf { current(owner, expectedAttempt) }
     data class Delivery(val attempt: Long, val sequence: Long)
+    class BindTarget<N : Any>(val network: N, val delivery: Delivery?, val sequence: Long)
+
+    /** Freeze the delivery used for verification. A previously delivered handle
+     * can be lost before binding, even if Android still lists its network.
+     * Only an independently verified station may replace that lost delivery. */
+    fun settleForBinding(expectedAttempt: Long, candidate: N?, verifiedStation: N?,
+                         unregister: (O) -> Unit): BindTarget<N>? {
+        val target: BindTarget<N>?
+        val detached = synchronized(this) {
+            if (finished || attempt != expectedAttempt) return null
+            association?.let { network ->
+                return BindTarget(network, Delivery(attempt, delivery), delivery).also { provisionalRoute = it }
+            }
+            val old = release()
+            val system = if (old != null) verifiedStation else candidate
+            target = system?.let { BindTarget(it, null, delivery) }
+            provisionalRoute = target
+            old
+        }
+        detached?.let(unregister)
+        return target
+    }
+
+    @Synchronized fun ownsRoute(target: BindTarget<N>, expectedAttempt: Long): Boolean =
+        !finished && attempt == expectedAttempt && provisionalRoute === target
+
+    @Synchronized fun currentTarget(target: BindTarget<N>, expectedAttempt: Long): Boolean =
+        ownsRoute(target, expectedAttempt) && target.sequence == delivery &&
+            (if (target.delivery == null) callback == null else association == target.network && unchangedSince(target.delivery))
+
+    @Synchronized fun commitTarget(target: BindTarget<N>, expectedAttempt: Long, publish: (N) -> Unit): Boolean {
+        if (!currentTarget(target, expectedAttempt)) return false
+        publish(target.network)
+        provisionalRoute = null
+        return true
+    }
+
     @Synchronized fun deliveryOf(network: N): Delivery? = if (owns(network)) Delivery(attempt, delivery) else null
     // A monitor may be installed after specifier onLost, while the process
     // binding is still being verified. Pin that delivery even in this gap.
@@ -67,6 +108,7 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     @Synchronized fun owns(network: N): Boolean = callback != null && association == network
     @Synchronized fun available(owner: O, network: N): Boolean {
         if (callback !== owner || unavailableSignal?.get() == true) return false
+        if (provisionalRoute?.network == network) provisionalRoute = null
         delivery++
         association = network
         return true
@@ -77,6 +119,7 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
     }
     @Synchronized fun adopt(network: N, nextAttempt: Long, claimLease: () -> Boolean): Boolean {
         if (!owns(network) || !claimLease()) return false
+        provisionalRoute = null
         attempt = nextAttempt
         return true
     }
@@ -126,6 +169,7 @@ internal class WifiRequestAssociation<O : Any, N : Any>(private var attempt: Lon
         return null
     }
     @Synchronized fun release(): O? {
+        provisionalRoute = null
         val previous = callback
         // An old delivery must not match a newly registered callback during
         // the interval before that callback's first onAvailable.

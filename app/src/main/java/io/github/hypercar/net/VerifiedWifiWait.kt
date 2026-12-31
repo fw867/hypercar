@@ -15,6 +15,24 @@ internal object VerifiedWifiWait {
     fun addressBudget(remainingMs: Long, associated: Boolean): Long =
         remainingMs.coerceIn(0L, if (associated) ASSOCIATED_ADDRESS_WAIT_MS else 3_000L)
 
+    /** Includes preparation, user approval, both authentication attempts and
+     * address verification. Never give a successor its own 60 second timer. */
+    suspend fun <T : Any> withinDeadline(deadline: Long, now: () -> Long, work: suspend () -> T?): T? =
+        withTimeoutOrNull(deadline - now()) {
+            if (now() >= deadline) null else work()
+        }
+
+    /** A timeout can discard a simultaneous callback result. Read the current
+     * station once, without another scan, shell command or address wait. */
+    suspend fun <T : Any> recheckStation(deadline: Long, now: () -> Long, current: () -> Boolean,
+                                       wait: suspend () -> T?, snapshot: suspend () -> T?): T? {
+        if (!current()) return null
+        val ready = withinDeadline(deadline, now, wait)
+        currentCoroutineContext().ensureActive()
+        if (!current()) return null
+        return ready ?: if (now() >= deadline) snapshot()?.takeIf { current() } else null
+    }
+
     /** A callback can arrive while the optional station query is suspended. The
      * request's own handle wins even if its address has not been published yet. */
     suspend fun <N : Any> probeBeforeDeadline(

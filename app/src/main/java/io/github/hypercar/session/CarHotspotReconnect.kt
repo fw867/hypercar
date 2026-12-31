@@ -6,6 +6,8 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import io.github.hypercar.headunit.HeadUnitProfile
+import io.github.hypercar.headunit.HeadUnitProfiles
 import io.github.hypercar.iap2.CarPlayEndpoint
 import io.github.hypercar.net.BluetoothHotspot
 import io.github.hypercar.net.CarWifiApMemory
@@ -38,6 +40,17 @@ internal object CarHotspotReconnect {
     private const val SYSTEM_AUTOJOIN_GRACE_MILLIS = 8_000L
     private const val ACL_CACHE_WINDOW_MILLIS = 30_000L
     private const val SHORT_ACL_MILLIS = 1_000L
+
+    /** Only a current 0x4301 can authorize a transition retry. Recovery and
+     * replacement requests already have their own submission budgets. */
+    fun allowsSaeRetry(profile: HeadUnitProfile, sdk: Int, endpoint: CarPlayEndpoint,
+                       hotspot: BluetoothHotspot?, recovery: Boolean, replacement: Boolean): Boolean =
+        sdk >= 34 && !profile.usesBmwCtrlRecovery && !recovery && !replacement &&
+            (profile.id != HeadUnitProfiles.LINCOLN_ID || hotspot?.bssid != null) &&
+            endpoint.declaresTransition && !endpoint.legacyWifiConfiguration &&
+            !endpoint.addressOnlyAirplayReport && !endpoint.partialWirelessApReport &&
+            endpoint.replayedWifiConfiguration == null && endpoint.canRequestHotspot(hotspot) &&
+            CarWifiJoinPolicy.transitionPassphrase(endpoint.wifiSecurityType, endpoint.passphrase.orEmpty())
 
     /** Final check after scanning and shell setup, also used by channel retries.
      * The caller holds the ctrl publisher's monitor through requestNetwork. */
@@ -548,6 +561,30 @@ internal object CarHotspotReconnect {
         fun submitCachedWifi(ctrlLock: Any, canSubmit: () -> Boolean, submit: () -> Boolean): Boolean =
             synchronized(ctrlLock) { whenCredentialsDrained { canSubmit() && submit() } == true }
 
+        // A completed association tolerates equivalent WPA2 declarations. A
+        // pending transition request, however, cannot use a WPA2-only successor
+        // as permission for SAE. A route-only update must not hide that change.
+        fun transitionChanged(report: CarPlayEndpoint, saeSubmitted: Boolean = false): Boolean = synchronized(lock) {
+            val next = newestPendingCredentials { !it.addressOnlyAirplayReport && !it.partialWirelessApReport }
+                ?: return@synchronized false
+            val confirmsSae = CarWifiJoinPolicy.confirmsSae(report.wifiSecurityType, next.wifiSecurityType, saeSubmitted)
+            !report.matchesHotspotRequest(next, associated = confirmsSae) || next.bluetoothHotspot != report.bluetoothHotspot ||
+                (!confirmsSae && next.wifiSecurityType?.let { it != 3 } == true) ||
+                next.wifiChannel?.let { it > 0 && it != report.wifiChannel } == true ||
+                next.sourceGeneration !== report.sourceGeneration
+        }
+
+        /** Same lock order as cached joins. Do slow station checks before admission.
+         * Neither ctrl acknowledgement nor a new report can slip between the
+         * last identity check and requestNetwork. */
+        fun submitTransition(ctrlLock: Any, report: CarPlayEndpoint, saeSubmitted: Boolean = false,
+                             submit: () -> Boolean): Boolean =
+            synchronized(ctrlLock) {
+                synchronized(lock) {
+                    !closed && canQueue(report) && !transitionChanged(report, saeSubmitted) && submit()
+                }
+            }
+
         fun hasPendingCredentials(): Boolean = synchronized(lock) { credentialsPending() }
 
         fun latestFreshCredentials(): CarPlayEndpoint? = synchronized(lock) {
@@ -613,10 +650,15 @@ internal object CarHotspotReconnect {
                 latest.wifiChannel?.let { it > 0 && it != endpoint.wifiChannel } == true
         }
 
-        fun shouldRetryJoin(endpoint: CarPlayEndpoint, checkJoinChannel: Boolean = false): Boolean =
-            !endpoint.sourceIsCurrent ||
-                credentialsChanged { endpoint.matchesHotspotRequest(it) } ||
+        fun shouldRetryJoin(endpoint: CarPlayEndpoint, checkJoinChannel: Boolean = false,
+                            saeSubmitted: Boolean = false): Boolean {
+            if (!endpoint.sourceIsCurrent) return true
+            // A pure SAE confirmation queued at the deadline must not buy
+            // the same credentials another association or another minute.
+            if (saeSubmitted) return transitionChanged(endpoint, saeSubmitted = true)
+            return credentialsChanged { endpoint.matchesHotspotRequest(it) } ||
                 checkJoinChannel && joinChannelChanged(endpoint)
+        }
 
         fun beginWifiRecovery(lost: CarWifiRequestIdentity?, deadlineMillis: Long) = synchronized(lock) {
             if (!closed && wifiRecovery?.deadlineMillis != deadlineMillis) {

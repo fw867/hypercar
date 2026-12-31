@@ -16,7 +16,18 @@ internal object WifiApRetry {
 
     data class Budget(val associationWaitMs: Long, val deadlineMillis: Long, val hintCheckMillis: Long? = null,
         val repeatedFullScan: Boolean = false, val guardedFullScan: Boolean = false,
-        val watchHintFailure: Boolean = false)
+        val watchHintFailure: Boolean = false, val transition: Boolean = false) {
+        fun scoped(target: Target, preferSuccessfulAp: Boolean, frequency: Int? = target.frequency) =
+            (preferSuccessfulAp || watchHintFailure) && (target.bssid != null || frequency != null)
+
+        fun failureDecision(target: Target, scoped: Boolean, hint: FallbackDecision,
+            full: FallbackDecision?): FallbackDecision? = when {
+            scoped -> hint
+            !repeatedFullScan && target.bssid == null && target.frequency == null && full != null -> full
+            transition -> FallbackDecision()
+            else -> null
+        }
+    }
 
     data class Target(val ap: WifiApHint?, val protocolFrequency: Int? = null, val successfulAp: CarWifiApMemory.AccessPoint? = null,
         val advertisedBssid: String? = null) {
@@ -140,11 +151,13 @@ internal object WifiApRetry {
         private var submitted = false
         private var detachedUnavailable = false
         private var missingAp = false
+        private var associationFailed = false
 
         @Synchronized fun record(stage: String) {
             if (submitted) return
             if (!CarWifiJoinPolicy.canRetryHint(stage, timedOut = true)) blockingStage = stage
             if (stage != "unknown") missingAp = stage == "ap_not_found"
+            associationFailed = stage == "association"
         }
 
         @Synchronized fun detachedUnavailable() { detachedUnavailable = true }
@@ -152,11 +165,55 @@ internal object WifiApRetry {
         @Synchronized fun blockedByStage(): String? = blockingStage
         @Synchronized fun mayAwaitMissingAp(): Boolean = detachedUnavailable && blockingStage == null && !submitted
         @Synchronized fun canRepeatFullScan(): Boolean = mayAwaitMissingAp() && missingAp
+        @Synchronized fun canTrySae(): Boolean = mayAwaitMissingAp() && associationFailed
+
+        // A definitive refusal may follow onUnavailable while the STA check or
+        // foreground prompt is pending. Serialize the final check with record().
+        @Synchronized fun submitSae(request: () -> Boolean): Boolean {
+            if (!canTrySae()) return false
+            submitted = true
+            return request()
+        }
+
+        // Keep listening for late WPA2 failures while the caller checks Android
+        // and waits for the ctrl/inbox locks. Claim the retry only at the write.
+        fun submitSaeAfterAdmission(admit: (() -> Unit) -> Boolean, request: () -> Unit): Boolean {
+            if (!canTrySae()) return false
+            var sent = false
+            admit {
+                submitSae {
+                    request()
+                    sent = true
+                    true
+                }
+            }
+            return sent
+        }
 
         @Synchronized fun submit(requireMissingAp: Boolean = false, request: () -> Boolean): Boolean {
             if (blockingStage != null || submitted || requireMissingAp && !canRepeatFullScan()) return false
             return request().also { submitted = it }
         }
+    }
+
+    /** Only the detached WPA2 request may authorize its own SAE replacement. A
+     * terminal result (including failure) stops the ordinary channel retry loop. */
+    suspend fun <T : Any> afterAssociationFailure(
+        failed: FallbackDecision, target: Target, budget: Budget,
+        now: () -> Long, current: () -> Boolean, busy: suspend () -> Boolean,
+        stop: T, attempt: suspend (Target, Budget) -> T,
+    ): T {
+        currentCoroutineContext().ensureActive()
+        if (!failed.canTrySae() || !current()) return stop
+        val check = (budget.deadlineMillis - now()).coerceIn(0L, 500L)
+        if (check == 0L || withTimeoutOrNull(check) { busy() } != false) return stop
+        currentCoroutineContext().ensureActive()
+        if (!failed.canTrySae() || !current()) return stop
+        val remaining = budget.deadlineMillis - now()
+        if (remaining <= 0) return stop
+        // Retain the AP constraint and channel. Never widen the network match
+        // or start another hint timer while changing authentication.
+        return attempt(target, Budget(remaining, budget.deadlineMillis, transition = true))
     }
 
     /** All network requests in this join share the same automatic ACL admission. */

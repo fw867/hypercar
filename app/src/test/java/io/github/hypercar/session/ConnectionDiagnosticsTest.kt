@@ -3,6 +3,7 @@ package io.github.hypercar.session
 import io.github.hypercar.iap2.RfcommStamp
 import io.github.hypercar.iap2.RfcommTransport
 import io.github.hypercar.iap2.BluetoothStep
+import io.github.hypercar.iap2.Iap2TrackKeys
 import io.github.hypercar.session.ConnectionDiagnostics.Stage
 import org.junit.Assert.*
 import org.junit.Test
@@ -11,6 +12,56 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class ConnectionDiagnosticsTest {
+    @Test fun bmwMediaSnapshotFollowsTheEngineAndSurvivesLogRollover() {
+        val journal = ConnectionDiagnostics { 1_000L }
+        val id = journal.begin("manual", "bmw_id85")
+        journal.engineStarted(id, 10, null, 1_000, 5_000)
+        fun window(wifi: Long, owner: Long = 10, attempt: Long = id) =
+            BmwHandoffDiagnostics.KeyWindow(wifi, 100, attempt, owner, null)
+        val first = window(3)
+        val waiting = BmwHandoffDiagnostics.Report(true, "wifi_id=3 wifi_phase=WAIT_PEER_LONG",
+            "handoff_gap_no_track_channel_seen", "wifi_hid={unobserved}", 0)
+        assertTrue(journal.bindBmwMedia(first))
+        assertTrue(journal.bmwMedia(first, waiting))
+        assertFalse(journal.bmwMedia(first, waiting))
+        assertTrue(journal.mediaSummaries().values.single().contains("bmw_media=[wifi_id=3"))
+        val ready = BmwHandoffDiagnostics.Report(true, "wifi_id=3 wifi_phase=READY_TRANSPORT",
+            "no_track_channel_seen", "wifi_generation=1", 0)
+        assertTrue(journal.bmwMedia(first, ready))
+        assertFalse(journal.report().single().contains("WAIT_PEER_LONG"))
+        assertTrue(first.observe(true, Iap2TrackKeys(nextAt = 101)))
+        assertTrue(journal.mediaSummaries().values.single().contains("status=track_edge_seen_earlier"))
+        assertTrue(journal.report().single().contains("wifi_seen=next"))
+        val second = window(4)
+        assertTrue(journal.bindBmwMedia(second))
+        assertFalse(journal.retireBmwMedia(first))
+        assertFalse(journal.bindBmwMedia(first))
+        assertFalse(journal.bindBmwMedia(window(4)))
+        assertFalse(journal.bmwMedia(first, waiting))
+        first.observe(false, Iap2TrackKeys(previousAt = 102))
+        second.observe(true, Iap2TrackKeys(nextAt = 103))
+        assertTrue(journal.retireBmwMedia(second))
+        assertFalse(journal.bmwMedia(second, ready))
+        assertFalse(journal.report().single().contains("bmw_media="))
+        assertFalse(journal.mediaSummaries().values.single().contains("bmw_media="))
+        journal.engineStarted(id, 11, null, 2_000, 6_000)
+        assertFalse(journal.bmwMedia(second, ready))
+        assertFalse(journal.bindBmwMedia(window(5, 10)))
+        assertFalse(journal.bindBmwMedia(window(5, 11, id - 1)))
+        val latest = window(5, 11)
+        assertTrue(journal.bindBmwMedia(latest))
+        // The first key and the disconnect can both precede the next heartbeat.
+        assertTrue(latest.observe(false, Iap2TrackKeys(previousAt = 103)))
+        journal.finish(id, "ended", "disconnect")
+        val frozen = journal.mediaSummaries().values.single()
+        assertTrue(frozen.contains("bmw_media=[wifi_id=5 wifi_phase=UNSAMPLED"))
+        assertTrue(frozen.contains("wifi_seen=none bt_seen=previous"))
+        latest.observe(true, Iap2TrackKeys(nextAt = 104))
+        assertFalse(journal.bmwMedia(latest, ready))
+        assertEquals(frozen, journal.mediaSummaries().values.single())
+        assertTrue(journal.report().single().contains("wifi_seen=none bt_seen=previous"))
+    }
+
     @Test fun id9WifiVerificationRequiresAnActiveStreamAndPreservesOtherProfileRules() {
         for (id in listOf("bmw_id9", "bmw_id85", "bmw_id6", "generic", null)) {
             val tracked = id == "bmw_id9" || id == "bmw_id85"

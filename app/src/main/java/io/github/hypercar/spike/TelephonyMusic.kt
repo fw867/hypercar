@@ -7,7 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import java.util.concurrent.atomic.AtomicReference
 
-/** OnePlus PKR110's in-call music mixer takes stereo PCM16 independently of the PSTN port rate. */
+/** In-call music takes stereo PCM16 independently of the PSTN port rate. */
 internal object TelephonyMusic {
     const val RATE = 48_000
     const val FRAME_BYTES = 4
@@ -57,9 +57,12 @@ internal object TelephonyMusic {
         return if (primary == null) Route.PENDING else Route.CONFIRMED
     }
 
-    fun route(track: AudioTrack, expected: Int): Route {
-        val primary = track.routedDevice
-        val all = routedDevices?.invoke(track) as? List<*> ?: return Route.REJECTED
+    fun outputs(track: AudioTrack): List<*>? = routedDevices?.invoke(track) as? List<*>
+
+    fun route(track: AudioTrack, expected: Int): Route = route(track.routedDevice, outputs(track), expected)
+
+    fun route(primary: AudioDeviceInfo?, all: List<*>?, expected: Int): Route {
+        if (all == null) return Route.REJECTED
         val only = all.singleOrNull() as? AudioDeviceInfo
         return route(expected, primary?.id, primary?.type, all.size, only?.id, only?.type)
     }
@@ -70,6 +73,14 @@ internal class CallMusicAttempts {
     @Volatile private var monoOnly: String? = null
     fun candidate(key: String?) = key?.takeUnless { it == monoOnly }
     fun failed(key: String) { monoOnly = key }
+
+    // Called while the endpoint still owns its Telecom lease. A replacement offer must
+    // start on mono and cannot repeat the Samsung recovery sequence for this call.
+    @Synchronized fun claimRecovery(key: String): Boolean {
+        if (candidate(key) == null) return false
+        monoOnly = key
+        return true
+    }
 
     // The old track must be gone before opening mono. Binder work can outlive the offer,
     // so let the endpoint serialize final installation with retirement, not track creation.
@@ -82,15 +93,20 @@ internal class CallMusicAttempts {
                 release(old)
                 true
             } != true) return false
-        if (!ready()) return false
-        val mono = create() ?: return false
+        return installBeforeReady(endpoint, slot, release, ready, create)
+    }
+
+    fun <T : Any> installBeforeReady(endpoint: ShellCallEndpoint, slot: AtomicReference<T?>,
+                                     release: (T) -> Unit, ready: () -> Boolean, create: () -> T?): Boolean {
+        if (slot.get() != null || !ready() || endpoint.runWhileAuthorized { slot.get() == null } != true) return false
+        val track = create() ?: return false
         var installed = false
         try {
             if (!ready()) return false
-            installed = endpoint.runAudioWhileAuthorized { slot.compareAndSet(null, mono) } == true
+            installed = endpoint.runAudioWhileAuthorized { slot.compareAndSet(null, track) } == true
             return installed
         } finally {
-            if (!installed) release(mono)
+            if (!installed) release(track)
         }
     }
 }

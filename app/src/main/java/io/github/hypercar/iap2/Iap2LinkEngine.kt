@@ -1529,6 +1529,12 @@ class Iap2LinkEngine(
     private fun retransmitDue(nowMillis: Long) {
         val next = unacknowledged.minByOrNull { it.deadlineMillis ?: Long.MAX_VALUE } ?: return
         if (next.deadlineMillis == null) return
+        // A successful Wi-Fi POST does not confirm receipt at the iAP2 layer.
+        // Count timer expiry only, independently of EAK and actual write completion.
+        if (reliableTransport && next.hudMessageId != 0) {
+            diagnostics?.hudAckTimeout(next.hudMessageId, next.sequence, next.hudSerial,
+                lastSentAcknowledged, outstandingPackets)
+        }
         retransmit(next, nowMillis)
     }
 

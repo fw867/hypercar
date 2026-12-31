@@ -5,13 +5,15 @@ pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
     pub usage: u32,
     pub source: skip::Source,
     pub received_at: std::time::Instant,
+    // iAP2 may restart while the AirPlay engine and CarLife connection survive.
+    pub track_guard: Option<T>,
     pub dialer_guard: Option<T>,
     gateway_phone: bool,
     prepared: Option<Option<T>>,
 }
 
 impl<T> From<u32> for QueuedKey<T> {
-    fn from(usage: u32) -> Self { Self { usage, source: skip::Source::Hid, received_at: std::time::Instant::now(), dialer_guard: None, gateway_phone: false, prepared: None } }
+    fn from(usage: u32) -> Self { Self { usage, source: skip::Source::Hid, received_at: std::time::Instant::now(), track_guard: None, dialer_guard: None, gateway_phone: false, prepared: None } }
 }
 
 impl<T> QueuedKey<T> {

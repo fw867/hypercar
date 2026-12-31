@@ -85,6 +85,53 @@ class Iap2MediaBluetoothTest {
         session.pumpIncomingForever()
     }
 
+    @Test fun bmwTrackEvidenceUsesTheEarliestFragmentAndKeepsTheNextCompletePress() {
+        for (oldPart in 0..2) checkTrackFragments(oldPart)
+    }
+
+    private fun checkTrackFragments(oldPart: Int) {
+        val channel = Channel(identificationExchange = identity())
+        val physicalOrder = ArrayDeque<Long>()
+        val link = object : Iap2LinkChannel by channel {
+            override var controlIngressOrder = 0L
+            override var trackIngressBoundary = 0L
+            override fun recvControl(timeoutMillis: Long): ByteArray? =
+                channel.recvControl(timeoutMillis)?.also {
+                    controlIngressOrder = physicalOrder.removeFirstOrNull() ?: (controlIngressOrder + 1)
+                }
+        }
+        val keys = mutableListOf<Int>()
+        val sender = Iap2SenderSession(link, {}, profile = HeadUnitProfiles.BMW_ID85,
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof,
+            onGuardedMediaKey = { usage, _, _ -> keys += usage })
+        sender.run(10_000)
+        val press = report(1)
+        // RFCOMM sequence repair may deliver an earlier physical fragment last.
+        // Split inside the marker and the message ID, before the usage is known.
+        val cutoff = link.controlIngressOrder + 1
+        link.trackIngressBoundary = cutoff
+        for (part in 0..2) physicalOrder.addLast(if (part == oldPart) cutoff else cutoff + 1 + part)
+        channel.queue += start() + press.copyOf(1)
+        channel.queue += press.copyOfRange(1, 5)
+        val tail = press.copyOfRange(5, press.size)
+        if (oldPart == 2) {
+            physicalOrder.addLast(cutoff + 4)
+            channel.queue += tail
+            channel.queue += report(2)
+        } else {
+            // The next key starts inside the same fresh link packet as the old tail.
+            channel.queue += tail + report(2)
+        }
+        channel.onIdleRead = {
+            assertEquals("previous", sender.trackKeys()!!.observedSince(Long.MIN_VALUE))
+            assertNull(sender.trackKeys(Iap2EndpointGeneration()))
+        }
+        channel.endWhenEmpty = true
+        sender.pumpIncomingForever()
+        assertEquals(listOf(0xb6), keys)
+        assertNull(sender.trackKeys())
+    }
+
     @Test fun bluetoothSeekAfterAuthenticationIsRevokedByStop() {
         val channel = Channel(subscribeEarly = true)
         val state = Iap2NowPlaying(title = "seekable", status = 2, canSeek = true, durationMs = 60000)
@@ -1001,6 +1048,25 @@ class Iap2MediaBluetoothTest {
         assertNull(session.run(10_000).ssid)
         assertTrue(endpoints.isEmpty())
         assertEquals(listOf(0x1d02, 0x5702, 0x1d02), channel.sent.filter { it in setOf(0x1d02, 0x5702, 0x4300) })
+    }
+
+    @Test fun onlyTheReportDeclaringTransitionCanAuthorizeSaeNotAnInheritedSecurityType() {
+        val channel = Channel()
+        val endpoints = mutableListOf<CarPlayEndpoint>()
+        val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
+            receiverAddress = "00:11:22:33:44:55", profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
+        sender.run(10_000)
+        endpoints.clear()
+        val ap = Iap2Csm.string(0, "new-ap") + Iap2Csm.string(1, "new-password") + Iap2Csm.u8(2, 157)
+        channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1, ap + Iap2Csm.u8(4, 3))) +
+            Iap2Csm.encode(0x4301, Iap2Csm.group(1, ap)) +
+            Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.6.2")) +
+                Iap2Csm.u32(Iap2Messages.START_SESSION_AIRPLAY_PORT, 7200))
+        channel.endWhenEmpty = true
+        sender.pumpIncomingForever()
+        assertEquals(listOf(3, 3, 3), endpoints.map { it.wifiSecurityType })
+        assertEquals(listOf(true, false, false), endpoints.map { it.declaresTransition })
     }
 
     @Test fun newHotspotCapabilitiesSurviveAddressOnlyReportsAndDoNotRestoreOldSecurity() {

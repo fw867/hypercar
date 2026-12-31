@@ -68,10 +68,11 @@ internal class EngineEventListener(
         return Runnable { if (gate.isCurrent(owner)) action.run() }
     }
 
-    override fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long): Runnable? {
+    override fun prepareSamsungTrack(usage: Int, receivedNs: Long, ticket: Long,
+                                     registration: java.util.function.BooleanSupplier?): Runnable? {
         if (!gate.isCurrent(owner)) return null
-        val action = target.prepareSamsungTrack(usage, receivedNs, ticket) ?: return null
-        return Runnable { if (gate.isCurrent(owner)) action.run() }
+        val action = target.prepareSamsungTrack(usage, receivedNs, ticket, registration) ?: return null
+        return Runnable { if (gate.isCurrent(owner) && registration?.asBoolean != false) action.run() }
     }
     override fun prepareMediaKeyInput(usage: Int): Runnable {
         val action = target.prepareMediaKey(usage)
@@ -99,8 +100,8 @@ internal class EngineEventListener(
         target.onDisplayLayout(width, height, viewX, viewY, viewWidth, viewHeight,
             safeX, safeY, safeWidth, safeHeight, drawOutside, statusBarEdge, rightHandDrive, allowsFocus)
     }
-    override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String) =
-        deliver { target.onIap2Start(id, deviceId, deviceName, profileId) }
+    override fun onIap2Start(id: Long, deviceId: String, deviceName: String, profileId: String, bmwTracks: Boolean) =
+        deliver { target.onIap2Start(id, deviceId, deviceName, profileId, bmwTracks) }
     override fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long,
         receivedAtMillis: Long, eventChannel: Boolean, standalone: Boolean, replyGeneration: Long): Boolean {
         var accepted = false

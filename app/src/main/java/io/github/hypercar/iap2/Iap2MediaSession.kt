@@ -1,5 +1,29 @@
 package io.github.hypercar.iap2
 
+/** Immutable observations published by the CSM worker. No cross-thread decoder reads. */
+internal data class Iap2TrackKeys(
+    val declared: Int = 0,
+    val registered: Int = 0,
+    val tracks: String = "none",
+    val nextAt: Long? = null,
+    val previousAt: Long? = null,
+    val generation: Long = 0,
+) {
+    fun maskSince(start: Long) = (if (nextAt != null && nextAt >= start) 1 else 0) or
+        (if (previousAt != null && previousAt >= start) 2 else 0)
+    fun observedSince(start: Long) = directions(maskSince(start))
+
+    companion object {
+        fun directions(mask: Int) = directions(mask and 1 != 0, mask and 2 != 0)
+        fun directions(next: Boolean, previous: Boolean) = when {
+            next && previous -> "both"
+            next -> "next"
+            previous -> "previous"
+            else -> "none"
+        }
+    }
+}
+
 /** One authenticated CSM transport owns its components, descriptors and key edges. */
 internal class Iap2MediaSession(
     private val log: (String) -> Unit,
@@ -11,6 +35,8 @@ internal class Iap2MediaSession(
 
     private class Registration(val decoder: ConsumerReport) {
         @Volatile var active = true
+        var nextAt: Long? = null
+        var previousAt: Long? = null
     }
 
     private val components = linkedSetOf<Int>()
@@ -31,6 +57,26 @@ internal class Iap2MediaSession(
     private var keyEdges = 0L
     private var replaying = false
     val registeredCount: Int get() = devices.size
+    @Volatile var trackKeys: Iap2TrackKeys? = null
+        private set
+
+    private var ingressBoundary: () -> Long = { 0L }
+    fun observeTrackKeys(boundary: () -> Long = { 0L }) {
+        ingressBoundary = boundary
+        trackKeys = Iap2TrackKeys()
+    }
+
+    private fun publishRegistration() {
+        val generation = trackKeys?.generation ?: return
+        // Registration-local edges disappear with their decoder. Only the owning
+        // handoff window retains history across StopHID, replacement or re-entry.
+        trackKeys = Iap2TrackKeys(declared = components.size, registered = devices.size, generation = generation,
+            nextAt = devices.values.mapNotNull { it.nextAt }.maxOrNull(),
+            previousAt = devices.values.mapNotNull { it.previousAt }.maxOrNull(),
+            tracks = Iap2TrackKeys.directions(
+                devices.values.any { it.decoder.declaresUsage(0x000c_00b5L) },
+                devices.values.any { it.decoder.declaresUsage(0x000c_00b6L) }))
+    }
 
     private class ScanHold { @Volatile var active = true }
     private val heldScan = mutableMapOf<Int, ScanHold>()
@@ -41,7 +87,8 @@ internal class Iap2MediaSession(
             keyWithRegistration(ConsumerReport.VOICE_UP, System.nanoTime()) { true }
         }
     }
-    private fun dispatch(edges: List<Int>, registration: Registration? = null, receivedNanos: Long = System.nanoTime()) {
+    private fun dispatch(edges: List<Int>, registration: Registration? = null,
+                         receivedNanos: Long = System.nanoTime(), trackOrder: Long = 0L) {
         val current = { registration?.active == true }
         val pauseWithoutToggle = devices.values.none { it.decoder.declaresUsage(0x000c_00cdL) }
         edges.filter { it != ConsumerReport.VOICE_DOWN && it != ConsumerReport.VOICE_UP && it !in setOf(0xb3, 0xb4) }
@@ -49,7 +96,11 @@ internal class Iap2MediaSession(
                 val routed = if (usage == 0xb1 && pauseWithoutToggle) {
                     io.github.hypercar.carui.CarMediaKeys.PAUSE_NO_TOGGLE
                 } else usage
-                keyWithRegistration(routed, receivedNanos, current)
+                // The same RFCOMM link can span two projections. Recheck a queued
+                // track key at consumption, without fencing other controls in the report.
+                if (trackOrder > 0L && (usage == 0xb5 || usage == 0xb6)) {
+                    keyWithRegistration(routed, receivedNanos) { current() && trackOrder > ingressBoundary() }
+                } else keyWithRegistration(routed, receivedNanos, current)
             }
         val scan = devices.values.flatMap { it.decoder.heldScan }.toSet()
         for (usage in heldScan.keys - scan) {
@@ -76,6 +127,7 @@ internal class Iap2MediaSession(
         identified = true
         components.clear()
         components.addAll(next)
+        publishRegistration()
         note("declared media components=$components; AirPlay HID is independent")
     }
     fun authenticated() {
@@ -85,9 +137,10 @@ internal class Iap2MediaSession(
         try { queued.forEach { handle(it.frame, it.receivedNanos) } } finally { replaying = false }
     }
     /** Link-only resync keeps the business auth context; reports require a new StartHID. */
-    fun restartLink() {
+    fun restartLink(trackGeneration: Long = trackKeys?.generation ?: 0L) {
         devices.values.forEach { it.active = false }
         devices.clear()
+        if (trackKeys != null) trackKeys = Iap2TrackKeys(declared = components.size, generation = trackGeneration)
         deferred.clear()
         releaseVoice()
         for ((usage, hold) in heldScan) {
@@ -96,7 +149,13 @@ internal class Iap2MediaSession(
         }
         heldScan.clear()
     }
-    fun reset() { restartLink(); components.clear(); identified = false; ready = false }
+    fun reset(trackGeneration: Long = trackKeys?.generation ?: 0L) {
+        restartLink(trackGeneration)
+        components.clear()
+        identified = false
+        ready = false
+        if (trackKeys != null) trackKeys = Iap2TrackKeys(generation = trackGeneration)
+    }
 
     fun handle(frame: Iap2Csm.Frame, receivedNanos: Long = System.nanoTime()): Boolean {
         if (frame.messageId !in 0x6800..0x6803 || frame.messageId == 0x6801) return false
@@ -126,9 +185,17 @@ internal class Iap2MediaSession(
             0x6800 -> {
                 val descriptor = params.singleOrNull { it.id == 4 }?.value
                 val parsed = descriptor?.let(ConsumerReport::parse)
-                if (parsed == null) { rejected++; devices.remove(component)?.active = false; dispatch(emptyList()); note("StartHID component=$component descriptorBytes=${descriptor?.size ?: 0} reason=invalid-or-unsupported-descriptor"); return true }
+                if (parsed == null) {
+                    rejected++
+                    devices.remove(component)?.active = false
+                    publishRegistration()
+                    dispatch(emptyList())
+                    note("StartHID component=$component descriptorBytes=${descriptor?.size ?: 0} reason=invalid-or-unsupported-descriptor")
+                    return true
+                }
                 if (devices[component]?.decoder?.descriptor?.contentEquals(descriptor) != true) {
                     devices.put(component, Registration(parsed))?.active = false
+                    publishRegistration()
                 }
                 dispatch(emptyList())
                 note("StartHID component=$component descriptor=${descriptor.size}B registered; no fabricated DeviceHIDReport")
@@ -139,12 +206,29 @@ internal class Iap2MediaSession(
                 if (device == null || report == null) { rejected++; note("report component=$component bytes=${report?.size ?: 0} reason=${if (device == null) "not-registered" else "missing-or-duplicate-report-parameter"}"); return true }
                 val reason = device.decoder.reportRejection(report)
                 if (reason != null) { rejected++; note("report component=$component bytes=${report.size} reason=$reason"); return true }
-                val edges = device.decoder.report(report)
+                val order = frame.trackIngressOrder
+                // Don't let an old partial press latch the next genuine press of
+                // the same key. Releases and other usages still follow wire order.
+                val edges = device.decoder.report(report, acceptTrack = order == 0L || order > ingressBoundary())
+                trackKeys?.let { prior ->
+                    val next = 0xb5 in edges
+                    val previous = 0xb6 in edges
+                    if (next) device.nextAt = receivedNanos
+                    if (previous) device.previousAt = receivedNanos
+                    if (next || previous) trackKeys = prior.copy(
+                        nextAt = if (next) receivedNanos else prior.nextAt,
+                        previousAt = if (previous) receivedNanos else prior.previousAt)
+                }
                 parsedReports++; keyEdges += edges.size
                 note("report component=$component bytes=${report.size} result=parsed edges=${edges.size}")
-                runCatching { dispatch(edges, device, receivedNanos) }.onFailure { note("dispatch failed component=$component error=${it.javaClass.simpleName}") }
+                runCatching { dispatch(edges, device, receivedNanos, order) }.onFailure { note("dispatch failed component=$component error=${it.javaClass.simpleName}") }
             }
-            0x6803 -> { devices.remove(component)?.active = false; dispatch(emptyList()); note("StopHID component=$component") }
+            0x6803 -> {
+                devices.remove(component)?.active = false
+                publishRegistration()
+                dispatch(emptyList())
+                note("StopHID component=$component")
+            }
         }
         return true
     }
@@ -180,7 +264,7 @@ internal class ConsumerReport private constructor(val descriptor: ByteArray) {
         if (fields.none { it.id == id }) return "no-consumer-fields"
         return null
     }
-    fun report(bytes: ByteArray): List<Int> {
+    fun report(bytes: ByteArray, acceptTrack: Boolean = true): List<Int> {
         if (reportRejection(bytes) != null) return emptyList()
         val id = if (numbered) bytes[0].toInt() and 255 else 0
         val shift = if (numbered) 1 else 0
@@ -199,7 +283,12 @@ internal class ConsumerReport private constructor(val descriptor: ByteArray) {
             if (usage != null && usage ushr 16 == 0x0cL && (usage.toInt() and 0xffff) in supported) down += usage.toInt() and 0xffff
         }
         val wasVoicePressed = voicePressed
-        val edges = (down - pressed.getOrDefault(id, emptySet())).toMutableList()
+        val held = pressed.getOrDefault(id, emptySet())
+        if (!acceptTrack) {
+            if (0xb5 !in held) down.remove(0xb5)
+            if (0xb6 !in held) down.remove(0xb6)
+        }
+        val edges = (down - held).toMutableList()
         pressed[id] = down
         if (wasVoicePressed && !voicePressed) edges += VOICE_UP
         return edges

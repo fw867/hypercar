@@ -22,20 +22,27 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 internal object CarWithCallAudio {
     private const val REBIND_INTERVAL_MS = 2_000L
     private val monitorLock = Mutex()
+    private val offerIds = AtomicLong()
 
-    private class Offer(val id: Long, val lease: String, val routeGeneration: Long?) {
-        var withdrawn = false
-            private set
+    internal class Offer(val id: Long, val lease: String, val routeGeneration: Long?, val bound: () -> Boolean) {
+        private val retired = AtomicBoolean()
+        val withdrawn get() = retired.get()
+        fun retire() = retired.compareAndSet(false, true)
+
+        fun mayStart(current: AtomicReference<Offer?>, checkRoute: () -> Boolean): Boolean {
+            fun owns() = bound() && current.get() === this && !withdrawn
+            return owns() && checkRoute() && owns()
+        }
 
         fun withdraw(token: Long) {
-            if (withdrawn) return
-            withdrawn = true
-            runCatching { SpikeShell.revokeCallAudio(token, id) }
+            if (retire()) runCatching { SpikeShell.revokeCallAudio(token, id) }
         }
     }
 
@@ -55,9 +62,11 @@ internal object CarWithCallAudio {
                 val hfp = receiver?.takeIf { it.isNotBlank() }?.let { address ->
                     CarHfpAudio(context, address, current) { generation ->
                         val offer = shellOffer.get()
-                        if (offer != null && offer.routeGeneration?.let { it < generation } == true) {
-                            // Telecom reads on the monitor thread can still be in flight.
-                            launch(Dispatchers.IO) { runCatching { SpikeShell.revokeCallAudio(token, offer.id) } }
+                        if (offer != null && offer.routeGeneration?.let { it < generation } == true && offer.retire()) {
+                            // Deny in-flight route checks immediately, before the Binder revoke is dispatched.
+                            launch(Dispatchers.IO) {
+                                if (shellOffer.get() === offer) runCatching { SpikeShell.revokeCallAudio(token, offer.id) }
+                            }
                         }
                     }
                 }
@@ -95,6 +104,16 @@ internal object CarWithCallAudio {
         }
     }
 
+    // The last shell status can still say telecom_confirmed when this poll was skipped.
+    internal fun withdrawalReason(mode: Int, shellReady: Boolean, hasLease: Boolean,
+                                  bound: Boolean = true, connected: Boolean = bound): String = when {
+        mode != AudioManager.MODE_IN_CALL -> "mode_not_in_call"
+        !shellReady -> "shizuku_unavailable"
+        !bound -> if (connected) "user_service_rebound" else "user_service_disconnected"
+        !hasLease -> "identity_unconfirmed"
+        else -> "lease_changed"
+    }
+
     internal fun usesCarHfp(inCall: Boolean, receiver: String?, hasSco: (String) -> Boolean): Boolean =
         inCall && !receiver.isNullOrBlank() && hasSco(receiver)
 
@@ -112,7 +131,6 @@ internal object CarWithCallAudio {
         val owner = Binder()
         var foreground: ForegroundCall? = null
         var callSequence = 0L
-        var offerId = 0L
         var nextBindAt = 0L
         var reportedUnavailable: String? = null
         var tracingHfpEpisode = false
@@ -123,6 +141,16 @@ internal object CarWithCallAudio {
         var hfpIdentityProbe: Deferred<String?>? = null
         var nextHfpIdentityProbeAt = 0L
         fun diagnosticStatus() = runCatching { SpikeShell.callAudioStatus() }.getOrNull() ?: "shell_status_unavailable"
+        fun withdraw(offer: Offer, mode: Int, shellReady: Boolean, hasLease: Boolean, bound: Boolean, connected: Boolean) {
+            if (!offer.withdrawn) {
+                val reason = withdrawalReason(mode, shellReady, hasLease, bound, connected)
+                // A replacement service cannot describe the previous service's offer.
+                val details = if (bound) runCatching { SpikeShell.callAudioStatus(token, offer.id) }
+                    .getOrNull()?.let { " $it" }.orEmpty() else ""
+                log("CALL-AUDIO: withdraw token=$token offer=${offer.id} reason=$reason mode=$mode$details")
+            }
+            offer.withdraw(token)
+        }
         fun flushIdentityDiagnostics() {
             if (!identityPolled) return
             identityPolled = false
@@ -134,7 +162,8 @@ internal object CarWithCallAudio {
 
         try {
             while (armed()) {
-                val inCall = audio.mode == AudioManager.MODE_IN_CALL
+                val checkedMode = audio.mode
+                val inCall = checkedMode == AudioManager.MODE_IN_CALL
                 if (inCall && awaitingHfp) {
                     awaitingHfp = false
                     bluetooth?.awaitInitialState()
@@ -184,7 +213,7 @@ internal object CarWithCallAudio {
                             log("CALL-AUDIO: native offer=${offer.id} result=$result ${status ?: "shell_status_unavailable"}")
                             call.rates.completeOffer(
                                 result,
-                                withdrawn = offer.withdrawn || offer.routeGeneration != bluetooth?.routeGeneration,
+                                withdrawn = offer.withdrawn || !offer.bound() || offer.routeGeneration != bluetooth?.routeGeneration,
                                 endpointEnd = CallAudioOfferEnd.fromStatus(status),
                             )
                             shellOffer.compareAndSet(offer, null)
@@ -213,7 +242,9 @@ internal object CarWithCallAudio {
                 if (!shellReady) nextBindAt = 0L
                 if (!inCall) reportedUnavailable = null
                 if (shellReady && !SpikeShell.isConnected() && SystemClock.elapsedRealtime() >= nextBindAt) {
-                    foreground?.offer?.withdraw(token)
+                    foreground?.offer?.let {
+                        withdraw(it, checkedMode, shellReady, hasLease = false, bound = false, connected = false)
+                    }
                     try {
                         SpikeShell.connect(context)
                     } catch (error: CancellationException) {
@@ -225,7 +256,8 @@ internal object CarWithCallAudio {
                     }
                 }
                 if (!armed()) return
-                val identity = if (shellReady) {
+                val binding = if (shellReady) SpikeShell.callAudioBinding() else null
+                val identity = if (binding != null) {
                     identityPolled = true
                     runCatching { SpikeShell.pollCallAudioIdentity(verify = true, log) }.getOrNull()
                 } else {
@@ -236,12 +268,15 @@ internal object CarWithCallAudio {
                 // if that SCO connection has already ended by the time Telecom replies.
                 if (bluetooth?.routeGeneration != checkedRoute) continue
                 val activeOffer = foreground?.offer
-                if (activeOffer != null && activeOffer.lease != identity?.lease) {
-                    if (!activeOffer.withdrawn) log("CALL-AUDIO: phone call identity changed ${diagnosticStatus()}")
-                    activeOffer.withdraw(token)
-                    awaitRouteChange()
-                    continue
+                if (activeOffer != null) {
+                    val bound = activeOffer.bound()
+                    if (!bound || activeOffer.lease != identity?.lease) {
+                        withdraw(activeOffer, checkedMode, shellReady, identity != null, bound, bound || SpikeShell.isConnected())
+                        awaitRouteChange()
+                        continue
+                    }
                 }
+                if (binding != null && !binding.current()) continue
                 if (identity != null && foreground?.retryKey != identity.retryKey) {
                     val advertisedRates = runCatching {
                         audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -250,7 +285,7 @@ internal object CarWithCallAudio {
                     foreground = ForegroundCall(identity.retryKey, CallAudioRates(rate, advertisedRates), checkedRoute, ++callSequence)
                 }
                 val call = foreground
-                if (identity == null || call == null) {
+                if (binding == null || identity == null || call == null) {
                     if (inCall) {
                         val reason = if (shellReady) diagnosticStatus() else "shizuku_unavailable"
                         if (reportedUnavailable != reason) {
@@ -277,31 +312,34 @@ internal object CarWithCallAudio {
                                 log("CALL-AUDIO: phone audio endpoint unavailable ${diagnosticStatus()}")
                                 break
                             }
-                            val offer = Offer(++offerId, identity.lease, routeGeneration)
+                            val offer = Offer(offerIds.incrementAndGet(), identity.lease, routeGeneration, binding.current)
                             val route = object : ICallAudioRoute.Stub() {
                                 override fun mayStart(): Boolean {
                                     val caller = Binder.clearCallingIdentity()
-                                    return try { routeAllowsStart() }
+                                    return try { offer.mayStart(shellOffer, ::routeAllowsStart) }
                                     finally { Binder.restoreCallingIdentity(caller) }
                                 }
                             }
                             shellOffer.set(offer)
-                            onOfferLink(offer.id, call.diagnosticId, hfpHistory.knownReturn(call.retryKey, observedSco))
                             try {
+                                onOfferLink(offer.id, call.diagnosticId, hfpHistory.knownReturn(call.retryKey, observedSco))
+                                if (!offer.mayStart(shellOffer) { armed() && bluetooth?.routeGeneration == routeGeneration }) break
                                 val socket = try {
-                                    SpikeShell.openCallAudio(owner, token, offer.id, identity.lease, captureRate, route)
+                                    SpikeShell.openCallAudio(binding, owner, token, offer.id, identity.lease, captureRate, route)
                                 } catch (error: Exception) {
+                                    if (!offer.mayStart(shellOffer, ::routeAllowsStart)) break
                                     call.rates.reject()
                                     log("CALL-AUDIO: call audio service failed ${error.javaClass.simpleName}")
                                     break
                                 }
                                 if (socket == null) {
-                                    if (!routeAllowsStart() || SpikeShell.callAudioOpenNeedsIdentity()) break
+                                    if (!offer.mayStart(shellOffer, ::routeAllowsStart) ||
+                                        SpikeShell.callAudioOpenNeedsIdentity(token, offer.id)) break
                                     call.rates.advance()
                                     continue
                                 }
                                 socket.use {
-                                    if (routeAllowsStart() &&
+                                    if (offer.mayStart(shellOffer, ::routeAllowsStart) &&
                                         RustCoreBridge.nativeOfferCallAudio(token, offer.id, captureRate, it.detachFd(), muteCompat)) {
                                         call.offer = offer
                                         log("CALL-AUDIO: phone audio offered token=$token offer=${offer.id} rate=$captureRate")
@@ -369,7 +407,9 @@ internal class CallAudioRates(preferred: Int, advertised: Set<Int> = emptySet())
         when {
             result == OFFER_REJECTED -> reject()
             withdrawn || endpointEnd == CallAudioOfferEnd.WITHDRAWN -> return
-            result == OFFER_WITHDRAWN || endpointEnd == CallAudioOfferEnd.IDENTITY_UNCONFIRMED ->
+            endpointEnd == CallAudioOfferEnd.MONO_SPENT -> canOffer = retry(RETRY_NEXT_RATE)
+            result == OFFER_WITHDRAWN || endpointEnd == CallAudioOfferEnd.IDENTITY_UNCONFIRMED ||
+                endpointEnd == CallAudioOfferEnd.RETRY_MONO ->
                 canOffer = retry(RETRY_STREAM)
             else -> canOffer = retry(result)
         }

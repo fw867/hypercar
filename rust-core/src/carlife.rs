@@ -1245,10 +1245,12 @@ impl CarLifeHub {
         true
     }
 
-    pub(crate) fn track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64, at: std::time::Instant, source: crate::media_key::skip::Source, ticket: Option<u64>) -> &'static str {
+    pub(crate) fn track_key(&self, engine: &Arc<crate::shutdown::EngineShutdown>, code: u64,
+        at: std::time::Instant, source: crate::media_key::skip::Source, ticket: Option<u64>,
+        check: Option<session::IdleCheck>) -> &'static str {
         if self.stop.is_retired() { return "retired"; }
-        self.key_target.track_key(engine, code, at, source, ticket.filter(|_| self.system_source),
-            |expires| self.enqueue_track(engine, code, expires, None))
+        self.key_target.guarded_track_key(engine, code, at, source, ticket.filter(|_| self.system_source), check,
+            |expires, current| self.enqueue_track(engine, code, expires, current))
     }
 
     pub(crate) fn finish_samsung_track(&self, id: u64, native: Option<session::IdleCheck>) -> bool {

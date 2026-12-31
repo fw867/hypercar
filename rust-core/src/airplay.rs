@@ -1008,11 +1008,22 @@ async fn negotiate_connection(
         .map(|(shared, receiver)| crate::iap2_tunnel::Target {
             receiver, host: p.car_ip.clone(), factory: factory.clone(), shared,
         });
-    let wifi_iap = crate::wifi_iap2::WifiIap2::start(channel.clone(), &p.device_id, &p.device_name,
-        &p.head_unit_profile, shutdown.clone(), tunnel);
+    // /info can identify a desktop after the Android profile was selected. Use
+    // one decision for the synchronous start callback and the HID observer.
+    let bmw_tracks = SessionOptions::observe_mgu_tracks(p, desktop);
+    let wifi_iap = crate::wifi_iap2::WifiIap2::start_for_receiver(channel.clone(), &p.device_id, &p.device_name,
+        &p.head_unit_profile, shutdown.clone(), tunnel, bmw_tracks);
     let wifi_iap_id = wifi_iap.id;
     cleanup.wifi_iap2 = Some(wifi_iap);
-    p.pipeline.lock().wifi_id=wifi_iap_id;
+    let mut consumer_hid = crate::consumer_hid::ConsumerHid::for_session_with_outback(wifi_iap_id, &info, &main_screen_id, denso_outback)
+        .with_local_phone_dedup(p.carwith_display.is_none() || p.system_carlife_source)
+        .with_call_control_trace(p.system_carlife_source);
+    let bmw_track_hid = bmw_tracks.then(|| consumer_hid.observe_track_hid());
+    {
+        let mut state = p.pipeline.lock();
+        state.wifi_id = wifi_iap_id;
+        state.bmw_track_hid = bmw_track_hid;
+    }
     let initially_owned=modes.lock().screen_owned();
     p.pipeline.lock().screen_owned=Some(initially_owned);
     let cadillac_handoff = cadillac_handoff_allowed(p, desktop, box_bootstrap, verified_receiver_key.is_some());
@@ -1061,9 +1072,7 @@ async fn negotiate_connection(
         touch_tx,
         key_tx,
         p.carwith_display.is_none() || p.system_carlife_source,
-        crate::consumer_hid::ConsumerHid::for_session_with_outback(wifi_iap_id, &info, &main_screen_id, denso_outback)
-            .with_local_phone_dedup(p.carwith_display.is_none() || p.system_carlife_source)
-            .with_call_control_trace(p.system_carlife_source),
+        consumer_hid,
         limited_ui,
         p.carlife_theme.clone(),
         Some(main_screen_id),
@@ -3167,6 +3176,32 @@ mod shutdown_tests {
             server.await.unwrap();
         }
     }
+    #[test]
+    fn mgu_track_observation_requires_handoff_and_a_non_desktop_receiver() {
+        let mut p = buffered_profile_params_for_test();
+        p.head_unit_profile = "bmw_id85".into();
+        p.desktop_receiver = false;
+        p.skip_bluetooth_handoff = false;
+        let car = Value::dict(vec![("manufacturer", Value::str("BMW"))]);
+        let enabled = |p: &AirplayParams, info: &Value| SessionOptions::observe_mgu_tracks(p, effective_desktop(p, info));
+        assert!(enabled(&p, &car));
+        for field in ["name", "model", "manufacturer"] {
+            for name in ["WINPLAY", "DiPlay"] {
+                assert!(!enabled(&p, &Value::dict(vec![(field, Value::str(name))])));
+            }
+        }
+        p.desktop_receiver = true;
+        assert!(!enabled(&p, &car));
+        p.desktop_receiver = false;
+        p.skip_bluetooth_handoff = true;
+        assert!(!enabled(&p, &car));
+        p.skip_bluetooth_handoff = false;
+        for profile in ["bmw_id6", "bmw_id9", "generic", "zhiduojing_aibox"] {
+            p.head_unit_profile = profile.into();
+            assert!(!enabled(&p, &car));
+        }
+    }
+
     #[test]
     fn cadillac_handoff_is_only_for_verified_wireless_cadillac() {
         let mut p = buffered_profile_params_for_test();
@@ -6861,6 +6896,10 @@ impl SessionOptions {
 
     fn is_mgu(p: &AirplayParams) -> bool {
         p.head_unit_profile == "bmw_id85" && !p.skip_bluetooth_handoff && !p.desktop_receiver
+    }
+
+    fn observe_mgu_tracks(p: &AirplayParams, desktop: bool) -> bool {
+        Self::is_mgu(p) && !desktop
     }
 
     fn for_receiver(p: &AirplayParams) -> Self {

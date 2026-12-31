@@ -129,6 +129,23 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         var lastInbound: Long? = null,
     ) {
         val instrument = IntArray(InstrumentEvent.entries.size)
+        // Keep the bounded direction mask live between heartbeats. RFCOMM doesn't
+        // have to take the journal monitor or format a report on the key path.
+        var bmwWindow: BmwHandoffDiagnostics.KeyWindow? = null
+        var bmwReport: BmwHandoffDiagnostics.Report? = null
+        var bmwFinal: String? = null
+        fun bmwText(): String {
+            val window = bmwWindow ?: return bmwFinal.orEmpty()
+            val history = window.history
+            val summary = bmwReport?.render(history) ?: if (history != 0) window.unsampled(history) else return ""
+            return " bmw_media=[$summary]"
+        }
+        fun finishBmw() {
+            if (bmwWindow == null) return
+            bmwFinal = bmwText()
+            bmwWindow = null
+            bmwReport = null
+        }
         fun instrumentSummary() = if (instrument.all { it == 0 }) "" else InstrumentEvent.entries.joinToString(
             separator = " ", prefix = " instrument=[", postfix = "]") { "$it=" + instrument[it.ordinal] }
         val mediaRecent = ArrayDeque<MediaEvent>()
@@ -185,7 +202,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
                 "video_written=${pipeline?.writtenFrames ?: "unknown"} ${end.detail}]"
         }
 
-        fun summary() = clockAndEvent() + instrumentSummary() + id9Disconnect +
+        fun summary() = clockAndEvent() + instrumentSummary() + bmwText() + id9Disconnect +
             " video_tcp=[${tcp ?: "unknown"}]" + reentrySummary() + linkTimeline() + mediaTimeline()
 
         fun reentrySummary() = " rfcomm_reentry_ms=${reentry ?: "unknown"}"
@@ -318,6 +335,32 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         return true
     }
 
+    @Synchronized internal fun bindBmwMedia(window: BmwHandoffDiagnostics.KeyWindow): Boolean {
+        val t = history.lastOrNull()?.takeIf { it.id == window.attempt && it.ended == null }?.transport ?: return false
+        if (t.engine != window.owner || window.id <= (t.bmwWindow?.id ?: 0L)) return false
+        // An empty replacement row also supersedes the previous on-disk summary.
+        t.bmwWindow = window
+        t.bmwReport = null
+        t.bmwFinal = null
+        return true
+    }
+
+    @Synchronized internal fun retireBmwMedia(window: BmwHandoffDiagnostics.KeyWindow): Boolean {
+        val t = history.lastOrNull()?.takeIf { it.id == window.attempt && it.ended == null }?.transport ?: return false
+        if (t.bmwWindow !== window) return false
+        t.bmwWindow = null
+        t.bmwReport = null
+        t.bmwFinal = "" // Replace the on-disk row, including on an otherwise silent receiver.
+        return true
+    }
+
+    @Synchronized internal fun bmwMedia(window: BmwHandoffDiagnostics.KeyWindow, report: BmwHandoffDiagnostics.Report): Boolean {
+        val t = history.lastOrNull()?.takeIf { it.id == window.attempt && it.ended == null }?.transport ?: return false
+        if (t.bmwWindow !== window || t.bmwReport == report) return false
+        t.bmwReport = report
+        return true
+    }
+
     @Synchronized internal fun instrumentEvent(id: Long, engine: Long, event: InstrumentEvent): Boolean {
         val t = history.lastOrNull()?.takeIf { it.id == id && it.ended == null }?.transport ?: return false
         if (t.engine != engine) return false
@@ -408,12 +451,13 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         for (attempt in history) {
             if (attempt.id <= clearedThrough) continue
             val transport = attempt.transport?.takeIf {
-                it.hasMediaEvents() || it.firstLinkObservations.isNotEmpty() || it.instrument.any { count -> count > 0 }
+                it.hasMediaEvents() || it.bmwWindow != null || it.bmwFinal != null ||
+                    it.firstLinkObservations.isNotEmpty() || it.instrument.any { count -> count > 0 }
             } ?: continue
             val key = "$mediaProcess/${attempt.id}/${transport.engine}"
             put(key, "ATTEMPT#${attempt.id} process=$mediaProcess engine=${transport.engine} profile=${attempt.profile} " +
                 "outcome=${attempt.outcome} ${transport.clockAndEvent()}${transport.reentrySummary()}${transport.id9Disconnect}" +
-                "${transport.instrumentSummary()}${transport.linkTimeline()}${transport.mediaTimeline()} reason=${attempt.reason}")
+                "${transport.instrumentSummary()}${transport.bmwText()}${transport.linkTimeline()}${transport.mediaTimeline()} reason=${attempt.reason}")
         }
     }
 
@@ -457,6 +501,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         history.lastOrNull()?.takeIf { it.ended == null }?.let {
             synchronized(bluetoothLock) { bluetoothAttempt = null }
             it.outcome = "SUPERSEDED"; it.ended = now
+            it.transport?.finishBmw()
             it.endedUptime = startedUptime
         }
         val attempt = Attempt(reserveAttemptId(), clean(source), clean(profile), now, startedUptime)
@@ -500,6 +545,7 @@ class ConnectionDiagnostics(private val clockMillis: () -> Long) {
         val a = history.lastOrNull()?.takeIf { it.id == id && it.ended == null } ?: return
         synchronized(bluetoothLock) { bluetoothAttempt = null }
         a.outcome = clean(outcome); a.reason = clean(reason); a.ended = clockMillis()
+        a.transport?.finishBmw()
         a.endedUptime = endedUptime
     }
 

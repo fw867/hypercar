@@ -33,13 +33,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 internal enum class CallAudioOfferEnd {
-    WITHDRAWN, IDENTITY_UNCONFIRMED, OTHER;
+    WITHDRAWN, IDENTITY_UNCONFIRMED, RETRY_MONO, MONO_SPENT, OTHER;
 
     companion object {
         fun fromStatus(status: String?): CallAudioOfferEnd {
             val endpoint = status?.substringAfter(" endpoint=", "") ?: return OTHER
             return when {
                 endpoint == ShellCallAudio.OPEN_IDENTITY_UNCONFIRMED -> IDENTITY_UNCONFIRMED
+                endpoint == ShellCallAudio.SAMSUNG_ROUTE_LOST_BEFORE_READY ||
+                    endpoint == ShellCallAudio.SAMSUNG_START_BUDGET ||
+                    endpoint == ShellCallAudio.SAMSUNG_FALLBACK_TIMEOUT -> RETRY_MONO
+                endpoint.startsWith("samsung_mono_retry_") -> MONO_SPENT
                 endpoint == ShellCallAudio.CONTROLLER_REVOKED ||
                     endpoint == ShellCallAudio.CALL_NO_LONGER_ELIGIBLE ||
                     endpoint.startsWith(ShellCallAudio.IDENTITY_REVOKED) ||
@@ -58,8 +62,13 @@ internal class ShellCallEndpoint(private val identity: ShellCallIdentity, privat
     private val audioLock = Any()
     private val runningTag = Any()
     private var firstFrameWritten = false
+    private var startAcknowledged = false
 
     fun isLive(): Boolean = live.get()
+
+    // A blocked platform call can outlast the lease before the watchdog retires us.
+    fun denialReason(fallback: String?): String? = if (identity.matchesCached(lease)) fallback
+        else "${ShellCallAudio.IDENTITY_LOST}${identity.diagnosticStatus()}"
 
     fun <T : Any> runWhileAuthorized(startBefore: Long? = null, action: () -> T): T? = synchronized(stateLock) {
         if (live.get() && !lifetime.stopping) identity.withCurrentLease(lease, startBefore, action) else null
@@ -89,7 +98,15 @@ internal class ShellCallEndpoint(private val identity: ShellCallIdentity, privat
     } == true
 
     fun acknowledgeStart(): Boolean = runWhileAuthorized {
-        lifetime.whileRunning { firstFrameWritten && identity.markRunning(lease, runningTag) } == true
+        lifetime.whileRunning {
+            (firstFrameWritten && identity.markRunning(lease, runningTag)).also { startAcknowledged = it }
+        } == true
+    } == true
+
+    fun receiveReceipt(requireStart: Boolean, receive: () -> Unit): Boolean = runWhileAuthorized {
+        if (requireStart && !startAcknowledged) return@runWhileAuthorized false
+        receive()
+        true
     } == true
 
     fun retire(stopTransport: () -> Unit = {}): Boolean {
@@ -698,7 +715,7 @@ internal class CallOutputJournal(
         }
     }.isSuccess
 
-    @Synchronized fun commitArm(owner: Any, stillAuthorized: () -> Boolean = { true }): Boolean {
+    @Synchronized fun commitArm(owner: Any, stillAuthorized: () -> Boolean = { true }, recheck: Boolean = false): Boolean {
         val prepared = beforeDispatch ?: return false
         // Revalidate after acquiring the journal monitor. This callback only
         // polls the socket and reads cached state, never a Telecom Binder call.
@@ -706,6 +723,9 @@ internal class CallOutputJournal(
         // Dispatch starts at this shared byte store. A new shell sees either the original
         // record or the complete unconfirmed write, including when the Binder reply is lost.
         prepared.mapping.put(0, prepared.committed)
+        // If the endpoint retired during publication, leave the previous slot
+        // available to abortArm. No platform mute has been dispatched yet.
+        if (recheck && !stillAuthorized()) return false
         beforeDispatch = null
         return true
     }
@@ -956,14 +976,23 @@ internal class ShellCallAudio(
 ) {
     private class UnconfirmedCallIdentity : IllegalStateException()
 
-    private class MusicRoute(val key: String, val target: AudioDeviceInfo)
+    private class MusicRoute(val key: String, val device: AudioDeviceInfo)
 
     private class Session(
         val token: Long, val offer: Long, val callId: String, val owner: IBinder, val death: IBinder.DeathRecipient,
         val socket: ParcelFileDescriptor, val record: AudioRecord, initialTrack: AudioTrack, val music: MusicRoute?,
+        val samsungTarget: MusicRoute?,
         val endpoint: ShellCallEndpoint, val outputMute: LocalCallMute, val eligibility: CallEligibility?,
     ) {
         val ownedTrack = AtomicReference<AudioTrack?>(initialTrack)
+        @Volatile var samsungStartup: SamsungUplink? = null
+        fun route(track: AudioTrack, target: MusicRoute): TelephonyMusic.Route {
+            val actual = TelephonyMusic.route(track, target.device.id)
+            return if (samsungTarget != null) SamsungUplink.liveRoute(actual, track.playState == AudioTrack.PLAYSTATE_PLAYING)
+                else actual
+        }
+        fun outcome(reason: String) = samsungStartup?.endReason(reason) ?: reason
+        var primedFrames = 0 // Startup and PCM writer share a single worker.
         fun <R : Any> withTrack(startBefore: Long? = null, action: (AudioTrack) -> R) =
             endpoint.withTrack(ownedTrack, startBefore, action)
 
@@ -978,6 +1007,7 @@ internal class ShellCallAudio(
 
     @Volatile private var session: Session? = null
     private val musicDevice = TelephonyMusic.supported(Build.MANUFACTURER, Build.MODEL, Build.VERSION.SDK_INT)
+    private val samsungDevice = SamsungUplink.supported(Build.MANUFACTURER, Build.VERSION.SDK_INT)
     private val musicAttempts = CallMusicAttempts()
     // Reserve room for a new call even if the previous Binder transaction is still returning.
     private val eligibilityReads = Semaphore(2)
@@ -1245,7 +1275,7 @@ internal class ShellCallAudio(
     fun diagnosticStatus(token: Long, offer: Long): String? {
         val active = session
         if (active?.token == token && active.offer == offer) {
-            active.endReason.get()?.let { return "identity=${callIdentity.diagnosticStatus()} endpoint=$it" }
+            active.endReason.get()?.let { return "identity=${callIdentity.diagnosticStatus()} endpoint=${active.outcome(it)}" }
         }
         return synchronized(closedOffers) {
             closedOffers.lastOrNull { it.token == token && it.offer == offer }?.status
@@ -1408,6 +1438,8 @@ internal class ShellCallAudio(
                     null
                 }
             }
+            if (samsungDevice && (!owner.isBinderAlive || !callIdentity.confirmsOpen(callId) ||
+                    !runCatching { route.mayStart() }.getOrDefault(false))) throw UnconfirmedCallIdentity()
             val uplink = candidate ?: prepare(false)
             track = uplink
             val musicRoute = if (candidate != null) MusicRoute(checkNotNull(musicKey), telephony) else null
@@ -1424,6 +1456,10 @@ internal class ShellCallAudio(
             check(owner.isBinderAlive && safeCall())
             val telecomPid = ShellCallIdentity.recoveryTelecomPid()
             if (!callIdentity.confirmsOpen(callId)) throw UnconfirmedCallIdentity()
+            // Samsung always opens the original mono track first, with its advertised rate check.
+            val samsungTarget = if (samsungDevice) {
+                MusicRoute(callIdentity.retryKeyFor(callId) ?: throw UnconfirmedCallIdentity(), telephony)
+            } else null
             val localRecoveryScope = AtomicReference<CallOutputRecoveryScope?>()
             val journalOwner = Any()
             val handsetVolume = handsetVolumeAccess(manager)
@@ -1459,7 +1495,7 @@ internal class ShellCallAudio(
                         !stopping && session?.endpoint === endpoint && endpoint.isLive()
                     ) callIdentity.muteAccess(callId) else CallMuteAccess.REVOKED
                 },
-                commitDispatch = { journal?.commitArm(journalOwner, it) == true },
+                commitDispatch = { journal?.commitArm(journalOwner, it, recheck = samsungTarget != null) == true },
                 cancelUndispatched = { journal?.abortArm(journalOwner) },
                 handsetDevice = { currentHandsetDevice(manager) },
                 describeNonHandset = {
@@ -1489,11 +1525,11 @@ internal class ShellCallAudio(
                     } else false
                 },
             )
-            val eligibility = if (musicDevice) CallEligibility(SystemClock::elapsedRealtime) {
+            val eligibility = if (musicDevice || samsungTarget != null) CallEligibility(SystemClock::elapsedRealtime) {
                 session?.endpoint === endpoint && endpoint.isLive() && !stopping
             } else null
             val active = Session(token, offer, callId, owner, ownerDeath, pair[0], downlink, uplink, musicRoute,
-                endpoint, outputMute, eligibility)
+                samsungTarget, endpoint, outputMute, eligibility)
             if (endpoint.runWhileAuthorized(startBefore = Long.MAX_VALUE) {
                 lifetime.whileRunning { session = active } != null
             } != true) throw UnconfirmedCallIdentity()
@@ -1600,23 +1636,28 @@ internal class ShellCallAudio(
 
     // Only silence is written until both the single route and complete output list agree.
     // A failed eligibility/identity check must end this offer, never trigger another play().
-    private fun startMusic(active: Session, music: MusicRoute, ready: () -> Boolean): Boolean {
+    private fun startMusic(active: Session, music: MusicRoute, ready: () -> Boolean,
+                           deadlineMs: Long = Long.MAX_VALUE): Boolean {
         val silence = ByteArray(active.withTrack { TelephonyMusic.primeBytes(it) } ?: return false)
         if (!callIdentity.confirmsStart(active.callId, authorize = { deadline ->
                 active.withTrack(startBefore = deadline) { track ->
+                    if (deadlineMs != Long.MAX_VALUE) check(SystemClock.elapsedRealtime() < deadlineMs)
                     track.play()
                     check(track.playState == AudioTrack.PLAYSTATE_PLAYING)
                 } != null
             }, preflight = ready)) return false
         if (!ready()) return false
         val primed = active.withTrack { track ->
+            if (deadlineMs != Long.MAX_VALUE) check(SystemClock.elapsedRealtime() < deadlineMs)
             track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
         } ?: return false
         check(primed == silence.size)
+        active.primedFrames = primed / TelephonyMusic.FRAME_BYTES
         val started = SystemClock.elapsedRealtime()
-        fun currentRoute() = active.withTrack { TelephonyMusic.route(it, music.target.id) }
+        val routeDeadline = minOf(started + 300L, deadlineMs)
+        fun currentRoute() = active.withTrack { active.route(it, music) }
         var route = currentRoute() ?: return false
-        while (route == TelephonyMusic.Route.PENDING && SystemClock.elapsedRealtime() - started < 300 &&
+        while (route == TelephonyMusic.Route.PENDING && SystemClock.elapsedRealtime() < routeDeadline &&
             active.endpoint.isLive()) {
             SystemClock.sleep(10)
             route = currentRoute() ?: return false
@@ -1632,11 +1673,81 @@ internal class ShellCallAudio(
         return musicAttempts.replaceBeforeReady(music.key, active.endpoint, active.ownedTrack, ::releaseTrack,
             ready = { ready() && callIdentity.confirmsOpen(active.callId) }) {
             val phone = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_TELEPHONY && it.id == music.target.id
+                it.type == AudioDeviceInfo.TYPE_TELEPHONY && it.id == music.device.id
             } ?: return@replaceBeforeReady null
             if (phone.sampleRates.let { it.isNotEmpty() && rate !in it }) return@replaceBeforeReady null
             openTrack(context, manager, phone, rate, false, active.token, active.offer) {}
         }
+    }
+
+    private fun startSamsung(active: Session, target: MusicRoute, context: Context, manager: AudioManager, rate: Int,
+                             plan: SamsungUplink, bluetoothReady: () -> Boolean): SamsungUplink.Path? {
+        fun current() = session === active && active.owner.isBinderAlive && plan.hasTime(SystemClock.elapsedRealtime()) &&
+            active.endpoint.runWhileAuthorized { true } == true
+        fun ready() = current() && bluetoothReady() && current()
+        fun canReplace() = current() && callIdentity.confirmsOpen(active.callId) && ready()
+        val prefix = "route samsung token=${active.token} offer=${active.offer} requested_rate=$rate"
+        val path = plan.select(::current, canRetry = {
+            musicAttempts.candidate(target.key) != null && ready()
+        }) { step ->
+            trace("$prefix step=$step remaining_ms=${plan.deadline - SystemClock.elapsedRealtime()}")
+            if (step == SamsungUplink.Path.MONO) return@select startMono(active, rate, manager, ::ready, plan)
+            val music = step == SamsungUplink.Path.MUSIC
+            if (music && SystemClock.elapsedRealtime() >= plan.musicDeadline) {
+                trace("$prefix music_skipped=reserve_mono_window")
+                return@select UplinkStart.STOPPED
+            }
+            // Only a music track failure may fall back. Failed teardown, revoked ownership,
+            // lost HFP admission or a changed telephony device must stop this offer.
+            if (active.endpoint.runAudioWhileAuthorized {
+                    active.ownedTrack.getAndSet(null)?.let(::releaseTrack)
+                    true
+                } != true) return@select UplinkStart.STOPPED
+            if (!current()) return@select UplinkStart.STOPPED
+            val phone = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_TELEPHONY && it.id == target.device.id
+            } ?: return@select UplinkStart.STOPPED
+            if (phone.sampleRates.let { it.isNotEmpty() && rate !in it } || !canReplace()) return@select UplinkStart.STOPPED
+            var musicFailed = false
+            val installed = plan.openReplacement(step, active.endpoint, active.ownedTrack,
+                SystemClock::elapsedRealtime, ::releaseTrack) {
+                try {
+                    openTrack(context, manager, phone, rate, music, active.token, active.offer) {}
+                } catch (e: Exception) {
+                    if (!music) throw e
+                    trace("$prefix music_failed=${callRouteFailure("music_open", rate, e)}")
+                    musicFailed = true
+                    null
+                }
+            }
+            if (musicFailed) return@select UplinkStart.MUSIC_FAILED
+            // An unstarted candidate belongs to this endpoint even while these
+            // checks block. Hangup can release it without touching a new offer.
+            if (!installed || !canReplace()) return@select UplinkStart.STOPPED
+            if (!music) return@select startMono(active, rate, manager, ::ready, plan)
+            if (SystemClock.elapsedRealtime() >= plan.musicDeadline) return@select UplinkStart.MUSIC_FAILED
+            try {
+                if (startMusic(active, target, ::ready, plan.musicDeadline)) UplinkStart.CONFIRMED else UplinkStart.STOPPED
+            } catch (e: Exception) {
+                if (!current()) return@select UplinkStart.STOPPED
+                trace("$prefix music_failed=${callRouteFailure("music_start", rate, e)}")
+                UplinkStart.MUSIC_FAILED
+            }
+        }
+        if (path == null) {
+            val expired = SystemClock.elapsedRealtime() >= plan.deadline
+            trace("$prefix stopped expired=$expired mono_retry_used=${plan.monoRetried}")
+            if (active.endpoint.isLive()) {
+                val fallback = when {
+                    expired && plan.needsMonoFallback -> SAMSUNG_FALLBACK_TIMEOUT
+                    expired -> SAMSUNG_START_BUDGET
+                    else -> "samsung_route_unconfirmed"
+                }
+                recordDeniedLease(active, fallback)
+                revoke(active, fallback)
+            }
+        } else trace("$prefix confirmed=$path")
+        return path
     }
 
     private fun transfer(active: Session, context: Context, rate: Int, manager: AudioManager, route: ICallAudioRoute,
@@ -1652,18 +1763,28 @@ internal class ShellCallAudio(
         fun mayRead() = active.eligibility?.let { it.current() && transportOpen() } ?: ownsEndpoint()
         // Rust sends this byte only after the active session accepts the call stream.
         check(input.read() == 1)
+        val plan = active.samsungTarget?.let { target ->
+            SamsungUplink(SystemClock.elapsedRealtime()) { musicAttempts.claimRecovery(target.key) }
+        }
+        active.samsungStartup = plan
         fun bluetoothReady(): Boolean {
             if (!ownsEndpoint()) return false
             return runCatching { route.mayStart() }.getOrDefault(false).also { allowed ->
                 if (!allowed) active.endReason.compareAndSet(null, "phone_route_revoked")
             }
         }
-        if (!callIdentity.confirmsAfterRouteCheck(active.callId, ::bluetoothReady) { deadline ->
+        if (!callIdentity.confirmsAfterRouteCheck(active.callId, ::bluetoothReady, recheck = {
+                plan == null || (bluetoothReady() && plan.hasTime(SystemClock.elapsedRealtime()))
+            }) { deadline ->
                 active.endpoint.runAudioWhileAuthorized(startBefore = deadline) { active.record.startRecording() } != null
             }) {
             return recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
         }
-        val music = active.music?.takeIf { candidate ->
+        val music = if (plan != null) {
+            val target = checkNotNull(active.samsungTarget)
+            val path = startSamsung(active, target, context, manager, rate, plan, ::bluetoothReady) ?: return
+            target.takeIf { path == SamsungUplink.Path.MUSIC }
+        } else active.music?.takeIf { candidate ->
             try {
                 if (!startMusic(active, candidate, ::bluetoothReady)) return recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
                 true
@@ -1675,22 +1796,28 @@ internal class ShellCallAudio(
                 false
             }
         }
-        if (music == null && !startMono(active, rate, manager, if (musicDevice) ::bluetoothReady else ::ownsEndpoint)) return
+        if (plan == null && music == null &&
+            startMono(active, rate, manager, if (musicDevice) ::bluetoothReady else ::ownsEndpoint) != UplinkStart.CONFIRMED) return
         if (active.endpoint.runAudioWhileAuthorized {
-                music == null || active.record.recordingState == AudioRecord.RECORDSTATE_RECORDING
-            } != true) return
+                (music == null && plan == null) || active.record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+            } != true || (plan != null && active.endpoint.runWhileAuthorized { true } != true)) {
+            if (plan != null) recordDeniedLease(active)
+            return
+        }
         Log.i("HyperCar", "CALL-AUDIO: shell uplink routed to telephony rate=$rate music=${music != null}")
-        startDownlink(active, rate, fd, ::bluetoothReady, safeCall)
+        startDownlink(active, rate, fd, ::bluetoothReady, safeCall, plan)
         readUplink(active, rate, manager, fd, input, music, ::mayRead, ::ownsEndpoint)
     }
 
-    private fun startMono(active: Session, rate: Int, manager: AudioManager, ownsEndpoint: () -> Boolean): Boolean {
+    private fun startMono(active: Session, rate: Int, manager: AudioManager, ownsEndpoint: () -> Boolean,
+                          plan: SamsungUplink? = null): UplinkStart {
+        val deadlineMs = plan?.deadline ?: Long.MAX_VALUE
         val prefillBeforePlay = shouldPrefillCallUplinkBeforePlay(Build.MANUFACTURER)
         val (startThresholdFrames, bufferFrames) = if (prefillBeforePlay) {
             active.withTrack { track ->
                 runCatching { track.startThresholdInFrames }.getOrNull() to
                     runCatching { track.bufferSizeInFrames }.getOrNull()
-            } ?: return false
+            } ?: return UplinkStart.STOPPED
         } else null to null
         val silence = ByteArray(callUplinkPrimeFrames(rate, startThresholdFrames, bufferFrames) * 2)
         var primedBeforePlay = 0
@@ -1698,7 +1825,7 @@ internal class ShellCallAudio(
         if (!callIdentity.confirmsStart(active.callId, authorize = { deadline ->
                 if (prefillBeforePlay) {
                     // A streaming track may delay starting until the buffer reaches its start threshold.
-                    primedBeforePlay = active.withTrack(startBefore = deadline) { track ->
+                    primedBeforePlay = active.withTrack(startBefore = minOf(deadline, deadlineMs)) { track ->
                         track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
                     } ?: return@confirmsStart false
                     if (primedBeforePlay < 0) {
@@ -1709,53 +1836,100 @@ internal class ShellCallAudio(
                         error("telephony uplink prime failed: $primedBeforePlay")
                     }
                 }
-                active.withTrack(startBefore = deadline) { track ->
+                active.withTrack(startBefore = minOf(deadline, deadlineMs)) { track ->
                     track.play()
                     check(active.record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                     check(track.playState == AudioTrack.PLAYSTATE_PLAYING)
                 } != null
             }, preflight = ownsEndpoint)) {
-            recordDeniedLease(active, OPEN_IDENTITY_UNCONFIRMED)
-            return false
+            recordDeniedLease(active, plan?.startupDenial ?: OPEN_IDENTITY_UNCONFIRMED)
+            return UplinkStart.STOPPED
         }
-        if (!ownsEndpoint()) return false
+        if (!ownsEndpoint()) return UplinkStart.STOPPED
         val afterPlay = writeUplinkPrimeTail(silence.size, primedBeforePlay) { offset, remaining ->
             active.withTrack { track ->
                 track.write(silence, offset, remaining, AudioTrack.WRITE_NON_BLOCKING)
             }
-        } ?: run { recordDeniedLease(active); return false }
+        } ?: run { recordDeniedLease(active); return UplinkStart.STOPPED }
         val primed = primedBeforePlay + afterPlay.coerceAtLeast(0)
+        active.primedFrames = primed / 2
         val routeStarted = SystemClock.elapsedRealtime()
-        val routeDeadline = routeStarted + 300
+        val samsung = active.samsungTarget
         var routedType: Int? = null
+        var monoResult: UplinkStart? = null
         while (true) {
-            if (active.withTrack { routedType = it.routedDevice?.type } == null) return false
-            if (confirmedCallUplink(routedType) || SystemClock.elapsedRealtime() >= routeDeadline) break
+            if (active.withTrack { track ->
+                    val primary = track.routedDevice
+                    routedType = primary?.type
+                    if (samsung != null) {
+                        val all = runCatching { TelephonyMusic.outputs(track) }.getOrNull()
+                        monoResult = SamsungUplink.monoResult(TelephonyMusic.route(primary, all, samsung.device.id),
+                            routedType, all?.size, track.playState == AudioTrack.PLAYSTATE_PLAYING,
+                            primed == silence.size, SystemClock.elapsedRealtime() - routeStarted)
+                    }
+                    true
+                } != true) return UplinkStart.STOPPED
+            if (samsung != null) {
+                if (monoResult != null) break
+                // Leave a truncated poll to the shared startup deadline, not the
+                // unsupported-route path that would advance the phone rate.
+                val now = SystemClock.elapsedRealtime()
+                if (now >= deadlineMs) {
+                    trace("route start token=${active.token} offer=${active.offer} requested_rate=$rate routed_type=$routedType " +
+                        "primed_bytes=$primed expected_bytes=${silence.size} wait_ms=${now - routeStarted} truncated=true")
+                    return UplinkStart.STOPPED
+                }
+            } else if (confirmedCallUplink(routedType) || SystemClock.elapsedRealtime() >= routeStarted + 300L) break
             SystemClock.sleep(10)
         }
         val waitMs = SystemClock.elapsedRealtime() - routeStarted
-        val confirmed = confirmedCallUplink(routedType)
+        val confirmed = if (samsung == null) confirmedCallUplink(routedType) else monoResult == UplinkStart.CONFIRMED
+        val empty = monoResult == UplinkStart.EMPTY
         val prefillTrace = if (prefillBeforePlay) {
             val playbackHead = active.withTrack { runCatching { it.playbackHeadPosition.toUInt() } }
                 ?.getOrNull()
             " start_threshold_frames=$startThresholdFrames buffer_frames=$bufferFrames playback_head_frames=$playbackHead"
         } else ""
         // Retire before the optional system query so diagnostics cannot hold the call bridge open.
-        if (!confirmed) revoke(active, "uplink_route_rejected_type_$routedType")
-        val routeDetails = if (confirmed) "" else active.retiredRouteDetails()
+        if (!confirmed && !empty) revoke(active, "uplink_route_rejected_type_$routedType")
+        val routeDetails = when {
+            confirmed -> ""
+            empty -> " routed_types=[]"
+            else -> active.retiredRouteDetails()
+        }
         trace("route start token=${active.token} offer=${active.offer} requested_rate=$rate routed_type=$routedType " +
             "primed_bytes=$primed expected_bytes=${silence.size} wait_ms=$waitMs prefill_before_play=$prefillBeforePlay " +
             "prefill_bytes=$primedBeforePlay after_play_result=$afterPlay primed_frames=${primed / 2}$prefillTrace$routeDetails")
+        if (empty) return UplinkStart.EMPTY
         if (!confirmed) {
             traceInputRoutes(manager, active.token, active.offer)
             Log.w("HyperCar", "CALL-AUDIO: shell uplink route rejected actualType=$routedType rate=$rate")
             error("telephony uplink route unavailable")
         }
-        return true
+        return UplinkStart.CONFIRMED
     }
 
     private fun startDownlink(active: Session, rate: Int, fd: FileDescriptor,
-                              bluetoothReady: () -> Boolean, safeCall: () -> Boolean) {
+                              bluetoothReady: () -> Boolean, safeCall: () -> Boolean, plan: SamsungUplink?) {
+        fun recheckRoute(): Boolean {
+            val samsung = active.samsungTarget ?: return true
+            val verified = active.withTrack(startBefore = Long.MAX_VALUE) { track ->
+                runCatching {
+                    active.route(track, samsung) == TelephonyMusic.Route.CONFIRMED
+                }.getOrDefault(false)
+            } ?: return false
+            // Both Telecom and the track's route query can block. Check SCO last,
+            // outside the audio lock, even when the old route has just disappeared.
+            if (!bluetoothReady()) return false
+            if (verified) return true
+            val reason = if (plan?.monoRetried == true) "samsung_mono_retry_route_lost" else SAMSUNG_ROUTE_LOST_BEFORE_READY
+            active.endpoint.runWhileAuthorized {
+                musicAttempts.failed(samsung.key)
+                active.endReason.compareAndSet(null, reason)
+            }
+            trace("route samsung_unconfirmed_before_ready token=${active.token} offer=${active.offer} reason=$reason")
+            return false
+        }
         Thread({
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
             var reason = "downlink_call_no_longer_eligible"
@@ -1777,13 +1951,16 @@ internal class ShellCallAudio(
                         // A partial startup write never carries the trailing READY byte.
                         val startup = ByteBuffer.allocate(count + 3).putShort(count.toShort())
                             .put(buffer, 0, count).put(1).array()
-                        if (!callIdentity.confirmsAfterRouteCheck(active.callId, bluetoothReady) { deadline ->
+                        if (!callIdentity.confirmsAfterRouteCheck(active.callId, bluetoothReady, ::recheckRoute) { deadline ->
                                 active.endpoint.writeFirstFrame(deadline) {
-                                    socketOpen(fd) && Os.sendto(fd, startup, 0, startup.size,
+                                    val sent = socketOpen(fd) && Os.sendto(fd, startup, 0, startup.size,
                                         MSG_DONTWAIT or MSG_NOSIGNAL, null, 0) == startup.size
+                                    if (sent) active.samsungStartup = null
+                                    sent
                                 }
                             }) {
                             reason = OPEN_IDENTITY_UNCONFIRMED
+                            if (plan != null) recordDeniedLease(active, plan.startupDenial)
                             break
                         }
                         ready = true
@@ -1802,6 +1979,21 @@ internal class ShellCallAudio(
         val buffer = ByteArray(0x7ffe)
         val converter = music?.let { CallMusicPcm(rate) }
         val output = converter?.let { ByteArray(it.capacity(buffer.size)) } ?: buffer
+        val samsung = active.samsungTarget
+        val monoBudget = if (samsung != null && music == null) SamsungMonoWriteBudget(SystemClock::elapsedRealtime) else null
+        val progress = if (samsung != null) {
+            fun head() = active.withTrack { runCatching { it.playbackHeadPosition } }?.getOrNull()
+            CallUplinkProgress(
+                frameBytes = if (music == null) 2 else TelephonyMusic.FRAME_BYTES,
+                initialHead = head(), primedFrames = active.primedFrames, readHead = ::head,
+                log = { message ->
+                    if (session === active && active.endpoint.isLive()) {
+                        trace("route samsung_progress token=${active.token} offer=${active.offer} music=${music != null} " +
+                            "track_rate=${if (music == null) rate else TelephonyMusic.RATE} $message")
+                    }
+                },
+            )
+        } else null
         fun failMusic(reason: String) {
             // After READY the socket can contain receipts and partially written PCM.
             // Retire the entire offer. The existing bounded retry uses a fresh mono
@@ -1810,17 +2002,35 @@ internal class ShellCallAudio(
             revoke(active, reason)
             trace("route music_retired token=${active.token} offer=${active.offer} reason=$reason retry=mono")
         }
+        fun failBlockedMono() {
+            // A compatibility receipt may follow this exact packet. Retire the
+            // offer instead of accepting the receipt after dropping its PCM.
+            if (session !== active || !active.endpoint.isLive()) return
+            val reason = "samsung_mono_write_timeout"
+            recordDeniedLease(active, reason)
+            revoke(active, reason)
+            trace("route samsung_retired token=${active.token} offer=${active.offer} reason=${active.endReason.get()}")
+        }
         fun routeReady(): Boolean {
-            if (music == null) return true
-            val verified = active.withTrack { runCatching { TelephonyMusic.route(it, music.target.id) } }
-                ?: return false
+            val target = music ?: samsung ?: return true
+            val verified = active.withTrack { runCatching { active.route(it, target) } } ?: run {
+                if (samsung != null) recordDeniedLease(active)
+                return false
+            }
             if (verified.getOrNull() == TelephonyMusic.Route.CONFIRMED) return true
-            failMusic("music_route_lost_${verified.getOrNull() ?: "unknown"}")
+            val reason = verified.getOrNull() ?: "unknown"
+            if (music != null) failMusic("music_route_lost_$reason") else {
+                revoke(active, "samsung_mono_route_lost_$reason")
+                trace("route samsung_lost token=${active.token} offer=${active.offer} route=$reason")
+            }
             return false
         }
         val readable = arrayOf(StructPollfd().apply { this.fd = fd; events = OsConstants.POLLIN.toShort() })
         while (mayRead()) {
-            if (Os.poll(readable, 100) == 0) continue
+            if (Os.poll(readable, 100) == 0) {
+                progress?.idle(SystemClock.elapsedRealtime())
+                continue
+            }
             if (!mayRead()) return
             val count = try { input.readUnsignedShort() } catch (_: EOFException) { return }
             if (count == STARTED_FRAME) {
@@ -1833,8 +2043,14 @@ internal class ShellCallAudio(
                     if (!routeReady()) return
                     // A live identity may be refreshing. The worker still requires
                     // a fully verified lease before dispatching any volume change.
-                    active.endpoint.runWhileAuthorized {
+                    val received = active.endpoint.receiveReceipt(requireStart = samsung != null) {
                         active.outputMute.receiveReceipt(validUntil)
+                    }
+                    // A receipt before STARTED is simply ignored. A lease lost
+                    // during the route check instead retires the whole offer.
+                    if (!received && samsung != null) {
+                        recordDeniedLease(active)
+                        if (active.endReason.get() != null || !active.endpoint.isLive()) return
                     }
                 }
                 continue
@@ -1846,8 +2062,10 @@ internal class ShellCallAudio(
             var offset = 0
             val bytes = converter?.convert(buffer, count, output, manager.isMicrophoneMute) ?: count
             var stalledSince = 0L
+            monoBudget?.beginFrame()
             while (offset < bytes) {
-                if (music == null) {
+                if (monoBudget?.expired() == true) return failBlockedMono()
+                if (music == null && samsung == null) {
                     if (manager.isMicrophoneMute) break
                     var routedType: Int? = null
                     if (active.withTrack { routedType = it.routedDevice?.type } == null) return
@@ -1860,13 +2078,16 @@ internal class ShellCallAudio(
                     }
                 }
                 if (!ownsEndpoint()) return
-                if (music != null) {
+                if (music != null || samsung != null) {
                     if (!routeReady()) return
-                    if (manager.isMicrophoneMute) {
+                    val muted = manager.isMicrophoneMute
+                    // Eligibility, routing and microphone IPC can span the deadline.
+                    if (monoBudget?.expired() == true) return failBlockedMono()
+                    if (muted) {
                         converter?.reset()
                         break
                     }
-                    if (stalledSince != 0L && SystemClock.elapsedRealtime() - stalledSince >= 100) {
+                    if (music != null && stalledSince != 0L && SystemClock.elapsedRealtime() - stalledSince >= 100) {
                         failMusic("music_write_timeout")
                         return
                     }
@@ -1884,9 +2105,15 @@ internal class ShellCallAudio(
                     return
                 }
                 check(written >= 0) { "call track write=$written" }
+                // Start the deadline before telemetry. A final successful write
+                // that returned too late cannot authorize a following receipt.
+                val retryDelay = if (monoBudget != null) {
+                    monoBudget.afterWrite(written) ?: return failBlockedMono()
+                } else 5L
+                progress?.record(written, SystemClock.elapsedRealtime())
                 if (written == 0) {
                     if (music != null && stalledSince == 0L) stalledSince = SystemClock.elapsedRealtime()
-                    SystemClock.sleep(5)
+                    SystemClock.sleep(retryDelay)
                 } else stalledSince = 0L
                 offset += written
             }
@@ -1894,8 +2121,7 @@ internal class ShellCallAudio(
     }
 
     private fun recordDeniedLease(active: Session, fallback: String? = null) {
-        val reason = if (!callIdentity.matchesCached(active.callId)) "$IDENTITY_LOST${callIdentity.diagnosticStatus()}"
-            else fallback
+        val reason = active.endpoint.denialReason(fallback)
         if (reason != null) active.endReason.compareAndSet(null, reason)
     }
 
@@ -1950,11 +2176,14 @@ internal class ShellCallAudio(
     @Synchronized
     private fun close(active: Session, reason: String) {
         if (session !== active) return
+        // A platform exception or socket close can win the race with the
+        // identity watchdog. Preserve an explicit controller/route decision.
+        if (active.samsungTarget != null && active.endReason.get() == null) recordDeniedLease(active)
         active.eligibility?.stop()
         active.endpoint.retire {
             runCatching { Os.shutdown(active.socket.fileDescriptor, OsConstants.SHUT_RDWR) }
         }
-        status = active.endReason.get() ?: reason
+        status = active.outcome(active.endReason.get() ?: reason)
         val outcome = "identity=${callIdentity.diagnosticStatus()} endpoint=$status"
         synchronized(closedOffers) {
             if (closedOffers.size == 8) closedOffers.removeFirst()
@@ -1964,7 +2193,7 @@ internal class ShellCallAudio(
         session = null
         runCatching { active.socket.close() }
         // Stop any MEDIA output before a potentially blocking recorder shutdown.
-        if (active.music != null) active.detachTrack()?.let { runCatching { releaseTrack(it) } }
+        if (active.music != null || active.samsungTarget != null) active.detachTrack()?.let { runCatching { releaseTrack(it) } }
         runCatching { active.record.stop() }
         active.detachTrack()?.let { runCatching { releaseTrack(it) } }
         runCatching { active.record.release() }
@@ -1982,6 +2211,9 @@ internal class ShellCallAudio(
         private const val STARTED_FRAME = 0x8001
         private val SOCKET_HANGUP = OsConstants.POLLHUP or OsConstants.POLLERR or OsConstants.POLLNVAL
         const val OPEN_IDENTITY_UNCONFIRMED = "open_identity_unconfirmed"
+        const val SAMSUNG_ROUTE_LOST_BEFORE_READY = "samsung_route_lost_before_ready"
+        const val SAMSUNG_START_BUDGET = "samsung_start_budget"
+        const val SAMSUNG_FALLBACK_TIMEOUT = "samsung_fallback_timeout"
         const val IDENTITY_REVOKED = "identity_revoked_"
         const val IDENTITY_LOST = "identity_lost_"
         const val CONTROLLER_REVOKED = "controller_revoked"

@@ -1,5 +1,6 @@
 //! AirPlay HID controls, scoped to the device, application collection and report ID.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use crate::bplist::Value;
 
 #[derive(Clone, Default)]
@@ -750,6 +751,7 @@ mod tests {
     }
     #[test] fn session_summary_counts_track_edges_separately_from_reports() {
         let mut h = registry();
+        let mut diagnostic = h.observe_track_hid();
         let device = Value::int(0);
         h.report(Some(&device), &[4]);
         h.report(Some(&device), &[4]);
@@ -758,6 +760,9 @@ mod tests {
         assert!(summary.contains("uuid=0 track_descriptor=both reports=2 next=1 previous=0"));
         assert!(summary.contains("uuid=1 track_descriptor=both reports=0 next=0 previous=0"));
         assert!(summary.contains("unmatched_reports=1"));
+        diagnostic.sample(false, Some(0));
+        assert_eq!(serde_json::to_value(&diagnostic).unwrap()["ready_generation"], 0);
+        assert_eq!((diagnostic.descriptor, diagnostic.next, diagnostic.previous), ("both", 1, 0));
         assert!(registry().diagnostic_summary().contains("uuid=0 track_descriptor=both reports=0 next=0 previous=0"));
     }
     #[test] fn session_summary_keeps_bmw_knob_and_touch_separate_from_track_keys() {
@@ -765,11 +770,26 @@ mod tests {
             Value::dict(vec![("uuid", Value::int(0)), ("hidDescriptor", Value::Data(MGU_KNOB.to_vec()))]),
             Value::dict(vec![("uuid", Value::int(1)), ("hidDescriptor", Value::Data(MGU_TOUCH.to_vec()))]),
         ]))]));
+        let mut diagnostic = hid.observe_track_hid();
         assert_eq!(hid.report(Some(&Value::int(0)), &[0, 0, 0, 2]), Some(vec![CONSOLE_NEXT; 2]));
         assert_eq!(hid.report(Some(&Value::int(1)), &[1, 0, 0, 0, 0]), None);
+        diagnostic.sample(true, None);
+        assert_eq!((diagnostic.descriptor, diagnostic.next, diagnostic.previous), ("none", 0, 0));
+        assert!(diagnostic.silent_peer);
         let summary = hid.diagnostic_summary();
         assert!(summary.contains("uuid=0 track_descriptor=none reports=1 next=0 previous=0"));
         assert!(summary.contains("uuid=1 track_descriptor=none reports=1 next=0 previous=0"));
+        // Raw coordinate and wheel bytes can equal Consumer usages without
+        // representing either a Next or a Previous press.
+        for value in [0xb5, 0xb6] {
+            let wheel = hid.report(Some(&Value::int(0)), &[0, 0, 0, value]).unwrap();
+            assert!(!wheel.is_empty() && wheel.iter().all(|key| *key == CONSOLE_PREV));
+            assert_eq!(hid.report(Some(&Value::int(1)), &[1, value, 0, value, 0]), None);
+            assert_eq!(hid.report(Some(&Value::int(1)), &[value]), None);
+            assert_eq!(hid.report(None, &[value]), Some(vec![]));
+        }
+        diagnostic.sample(false, Some(1));
+        assert_eq!((diagnostic.next, diagnostic.previous), (0, 0));
     }
     #[test] fn bitmap_padding_and_array_indices_are_different() {
         let mut b=Device::parse(&bitmap(false)).unwrap();
@@ -829,6 +849,24 @@ mod tests {
         assert_eq!(h.report(None,&[0]),Some(vec![]));
         assert_eq!(h.report(None,&[0xb5,0]),Some(vec![0xb5]));
         assert_eq!(h.report(None,&[4]),Some(vec![]));
+    }
+    #[test] fn bmw_track_samples_include_direct_usages_and_never_follow_a_replaced_session() {
+        let mut old = ConsumerHid::default();
+        let mut first = old.observe_track_hid();
+        let mut current = registry();
+        let mut live = current.observe_track_hid();
+        assert_eq!(old.report(None, &[0xb6]), Some(vec![0xb6]));
+        first.sample(true, None);
+        live.sample(false, Some(0));
+        assert_eq!((first.descriptor, first.previous), ("unknown", 1));
+        assert_eq!((live.next, live.previous), (0, 0));
+        let mut pipeline = crate::pipeline::Pipeline::new();
+        assert!(serde_json::to_value(&pipeline).unwrap().get("bmw_track_hid").is_none());
+        pipeline.bmw_track_hid = Some(first);
+        let json = serde_json::to_value(&pipeline).unwrap();
+        assert_eq!(json["bmw_track_hid"], serde_json::json!({
+            "descriptor": "unknown", "next": 0, "previous": 1, "silent_peer": true
+        }));
     }
     #[test] fn usage_ranges_and_logical_minimum_are_respected() {
         let descriptor=[0x05,0x0c,0x09,1,0xa1,1,0x15,1,0x25,2,0x19,0xb5,0x29,0xb6,0x75,8,0x95,1,0x81,0,0xc0];
@@ -1108,6 +1146,33 @@ struct ReportCounts {
     previous: u64,
 }
 
+#[derive(Debug, Default)]
+struct TrackPresses {
+    next: AtomicU64,
+    previous: AtomicU64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct TrackHid {
+    #[serde(skip)]
+    presses: Arc<TrackPresses>,
+    pub descriptor: &'static str,
+    pub next: u64,
+    pub previous: u64,
+    pub silent_peer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ready_generation: Option<u64>,
+}
+
+impl TrackHid {
+    pub(crate) fn sample(&mut self, silent_peer: bool, ready_generation: Option<u64>) {
+        self.next = self.presses.next.load(Ordering::Relaxed);
+        self.previous = self.presses.previous.load(Ordering::Relaxed);
+        self.silent_peer = silent_peer;
+        self.ready_generation = ready_generation;
+    }
+}
+
 #[derive(Default)]
 pub struct ConsumerHid {
     devices: HashMap<String, Device>,
@@ -1122,6 +1187,7 @@ pub struct ConsumerHid {
     session_id: Option<u64>,
     counts: BTreeMap<String, ReportCounts>,
     unmatched: ReportCounts,
+    track_presses: Option<Arc<TrackPresses>>,
     main_display: Option<String>,
     call_control_trace: Option<CallControlTrace>,
     local_phone_dedup: bool,
@@ -1227,6 +1293,20 @@ impl ConsumerHid {
         }
         crate::emit_hid_log(&format!("HID-KEY: registered input devices={}",result.devices.len()));
         result
+    }
+    // One observer per AirPlay session, independent of the dispatch queue.
+    pub(crate) fn observe_track_hid(&mut self) -> TrackHid {
+        let descriptor = match (self.declares_usage(0xc00b5), self.declares_usage(0xc00b6)) {
+            (true, true) => "both",
+            (true, false) => "next",
+            (false, true) => "previous",
+            _ if self.devices.is_empty() || self.devices.len() != self.counts.len()
+                || self.advertised.contains(&None) => "unknown",
+            _ => "none",
+        };
+        let presses = Arc::default();
+        self.track_presses = Some(Arc::clone(&presses));
+        TrackHid { descriptor, presses, next: 0, previous: 0, silent_peer: false, ready_generation: None }
     }
     fn diagnostic_summary(&self) -> String {
         let mut devices = Vec::new();
@@ -1393,8 +1473,14 @@ impl ConsumerHid {
         counts.reports += 1;
         for key in keys.iter().flatten() {
             match key {
-                0xb5 => counts.next += 1,
-                0xb6 => counts.previous += 1,
+                0xb5 => {
+                    counts.next += 1;
+                    if let Some(p) = &self.track_presses { p.next.fetch_add(1, Ordering::Relaxed); }
+                }
+                0xb6 => {
+                    counts.previous += 1;
+                    if let Some(p) = &self.track_presses { p.previous.fetch_add(1, Ordering::Relaxed); }
+                }
                 _ => {}
             }
         }

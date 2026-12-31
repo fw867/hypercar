@@ -1113,6 +1113,33 @@ class ShellCallAudioTest {
         }
     }
 
+    @Test fun samsungRetirementDuringJournalPublicationDoesNotMuteOrUnmuteTheNewCall() {
+        for (expired in listOf(false, true)) {
+            val journal = JournalDisk().open()
+            val owner = Any()
+            var now = 0L
+            var active = true
+            val writes = mutableListOf<Boolean>()
+            val output = LocalCallMute({ now }, { true }, { false }, { writes += it },
+                persist = { journal.arm(owner, firstCall) },
+                dispatchAccess = { access(active) },
+                commitDispatch = { check ->
+                    journal.commitArm(owner, {
+                        check().also { if (expired) now = 350L else active = false }
+                    }, recheck = true)
+                },
+                cancelUndispatched = { assertTrue(journal.abortArm(owner)) })
+            output.receiveReceipt(Long.MIN_VALUE or 350L)
+            output.confirmPending(approveMute)
+            output.requestRestore(retire = true)
+            output.writeRestore()
+            assertTrue(writes.isEmpty())
+            assertFalse(output.needsRestore())
+            assertEquals(CallOutputJournal.State.CLEAR, journal.current().state)
+            assertTrue(journal.dispatch(Any(), nextCall))
+        }
+    }
+
     @Test fun refreshDuringJournalWriteRollsBackAndChecksRouteAndOriginalDeadlineBeforeRetry() {
         for (scenario in listOf("ready", "route", "expired", "retired")) {
             var now = 0L

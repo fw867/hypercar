@@ -335,9 +335,10 @@ pub(crate) fn route_display_key(
     if let Some(code) = crate::media_key::skip::hard_key(key) {
         if let Some((hub, engine)) = gateway {
             let action = if hub.is_system_source() {
-                crate::prepare_samsung_track(key, input.received_at)
+                crate::prepare_samsung_track(key, input.received_at, input.track_guard.as_ref())
             } else { None };
-            let route = hub.track_key(engine, code, input.received_at, input.source, action.as_ref().map(|(id, _)| *id));
+            let route = hub.track_key(engine, code, input.received_at, input.source,
+                action.as_ref().map(|(id, _)| *id), input.track_guard.map(crate::track_input_guard));
             if route == "Samsung" {
                 if let Some((_, action)) = action { crate::run_media_key(action); }
             }
@@ -792,7 +793,11 @@ pub async fn run_engine(
                     last_audio_tick.elapsed().as_secs_f64().max(0.001) / 1000.0).round() as u64;
                 last_audio_bytes=payload_bytes;
                 last_audio_tick=tokio::time::Instant::now();
-                snapshot.wifi_iap2=crate::wifi_iap2::phase(snapshot.wifi_id);
+                let (phase, ready_generation, silent_peer) = crate::wifi_iap2::diagnostic_phase(snapshot.wifi_id);
+                snapshot.wifi_iap2 = phase;
+                if let Some(hid) = snapshot.bmw_track_hid.as_mut() {
+                    hid.sample(silent_peer, ready_generation);
+                }
                 let now_ms=crate::timing::monotonic_nanos()/1_000_000;
                 if let Some(report) = queue_report { report.log(snapshot.generation, now_ms); }
                 if let Some(stats) = &snapshot.source_cadence {
@@ -4568,17 +4573,27 @@ mod main_audio_command_tests {
                 owner.publish_with_gate(&gate, false);
                 owner.publish_with_gate(&gate, true);
                 if !queued { enqueue(-902, 4096, before); }
-                enqueue(300, 4096, Instant::now());
+                // 4096 stereo samples last only 42.7 ms. A late mixer tick can
+                // legitimately expire that entire block. Model a playing source
+                // without resubmitting old PCM or accumulating missed intervals.
+                let mut last_fresh = Instant::now();
+                enqueue(300, 4096, last_fresh);
 
                 tokio::time::timeout(Duration::from_secs(1), async {
                     loop {
                         let n = peer.recv(&mut wire).await.unwrap();
                         let samples = decode(&wire[..n]);
-                        assert!(samples.iter().all(|&s| matches!(s, 0 | 300)),
+                        // Recovery may fade in from zero. Both stale markers are
+                        // negative and full-level fresh audio is still required.
+                        assert!(samples.iter().all(|s| (0..=300).contains(s)),
                             "stale media reached type {kind} after handover (queued={queued})");
                         if samples.contains(&300) { break; }
+                        if last_fresh.elapsed() >= Duration::from_millis(40) {
+                            last_fresh = Instant::now();
+                            enqueue(300, 4096, last_fresh);
+                        }
                     }
-                }).await.expect("fresh playback must resume");
+                }).await.unwrap_or_else(|_| panic!("fresh playback must resume on type {kind} (queued={queued})"));
                 task.abort();
                 let _ = task.await;
             }
